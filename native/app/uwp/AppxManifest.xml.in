@@ -10,7 +10,7 @@
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="uap rescap">
 
-  <Identity Name="GamerDad.xbased" Publisher="CN=GamerDad" Version="@XBASED_VERSION@.1" ProcessorArchitecture="x64" />
+  <Identity Name="GamerDad.xbased" Publisher="CN=GamerDad" Version="@XBASED_VERSION@.2" ProcessorArchitecture="x64" />
 
   <Properties>
     <DisplayName>Game Vault · Xbox (xbased)</DisplayName>
@@ -52,6 +52,16 @@
     <Capability Name="codeGeneration" />
     <uap:Capability Name="removableStorage" />
     <rescap:Capability Name="broadFileSystemAccess" />
+    <rescap:Capability Name="expandedResources" />
     <DeviceCapability Name="microphone" />
   </Capabilities>
+  <!-- Game Vault: the games it copied from the network or unpacked live in its publisher folder "games", which this
+       build (same publisher as Game Vault) may read -->
+  <Extensions>
+    <Extension Category="windows.publisherCacheFolders">
+      <PublisherCacheFolders>
+        <Folder Name="games" />
+      </PublisherCacheFolders>
+    </Extension>
+  </Extensions>
 </Package>
