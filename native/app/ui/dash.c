@@ -3414,6 +3414,9 @@ static void ready_signal(void)
 #endif
 }
 
+#ifdef XBASED_UWP
+void gv_link_poll(void);     /* win_main.c: a Game Vault link's game */
+#endif
 int dash_run(SDL_Window *win, const char *exe)
 {
     memset(&D, 0, sizeof(D));
@@ -3470,6 +3473,9 @@ int dash_run(SDL_Window *win, const char *exe)
     bool was_child = false;
     double pads_at = 0;
     while (!D.quit) {
+#ifdef XBASED_UWP
+        gv_link_poll();     /* Game Vault brought this app back with a game */
+#endif
         lib_set_busy(child_running());  /* the scan goes on while a game plays, gently */
         if (child_running()) {
             was_child = true;

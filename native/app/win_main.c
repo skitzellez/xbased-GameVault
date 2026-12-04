@@ -400,6 +400,92 @@ static void saves_finish(void);
 static bool g_uwp_closed;
 #endif
 
+#ifdef XBASED_UWP
+/* ---- Game Vault (xbased for Game Vault) ----
+ * Game Vault starts a game with the link xbased-gv:?disc=<path>&launchOnExit=<link>
+ * (our SDL3-uwp puts the link in the hint SDL_WINRT_ACTIVATION_URI). The game
+ * runs as xbased's own runs do (the app started again with the disc); the
+ * link back is kept in XBASED_GVRET, which the runs' notes carry, and opened
+ * when the game ends instead of xbased's dashboard. */
+extern SDL_DECLSPEC bool SDLCALL SDL_WinRTLaunchUriWait(const char *url, int timeout_ms);
+static char g_gv_seen[2048];
+
+static int gv_hex(int c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* the value of key in the link's query, %XX and + decoded */
+static bool gv_query(const char *uri, const char *key, char *out, size_t n)
+{
+    const char *q = strchr(uri, '?');
+    const size_t kl = strlen(key);
+    out[0] = 0;
+    while (q) {
+        q++;
+        if (!strncmp(q, key, kl) && q[kl] == '=') {
+            const char *v = q + kl + 1;
+            size_t o = 0;
+            while (*v && *v != '&' && o + 1 < n) {
+                if (*v == '%' && gv_hex(v[1]) >= 0 && gv_hex(v[2]) >= 0) {
+                    out[o++] = (char)(gv_hex(v[1]) * 16 + gv_hex(v[2]));
+                    v += 3;
+                } else {
+                    out[o++] = *v == '+' ? ' ' : *v;
+                    v++;
+                }
+            }
+            out[o] = 0;
+            return true;
+        }
+        q = strchr(q, '&');
+    }
+    return false;
+}
+
+/* A Game Vault link not seen before (the app's start, or brought back to the
+ * front with a new one): the app started again with its game. Returns only
+ * when there is none (or the restart was refused). */
+void gv_link_poll(void)
+{
+    if (!g_gv_seen[0]) {
+        /* a run Game Vault's link started: that link is this game's */
+        GetEnvironmentVariableA("XBASED_GVLINK", g_gv_seen, sizeof(g_gv_seen));
+    }
+    const char *u = SDL_GetHint("SDL_WINRT_ACTIVATION_URI");
+    if (!u || SDL_strncasecmp(u, "xbased-gv:", 10) || !strcmp(u, g_gv_seen)) {
+        return;
+    }
+    snprintf(g_gv_seen, sizeof(g_gv_seen), "%s", u);
+    char disc[1024], back[1024];
+    if (!gv_query(u, "disc", disc, sizeof(disc)) || !disc[0]) {
+        return;
+    }
+    gv_query(u, "launchOnExit", back, sizeof(back));
+    nc_log("xbased-app", "Game Vault: %s", disc);
+    SetEnvironmentVariableA("XBASED_GVRET", back[0] ? back : NULL);
+    SetEnvironmentVariableA("XBASED_GVLINK", u);
+    const char *av[1] = {disc};
+    uwp_restart(1, av);
+    nc_log("xbased-app", "Game Vault: the restart was refused");
+}
+
+/* the game ends: Game Vault's link back opened (true), the note's copy dropped */
+static bool gv_return(void)
+{
+    char back[1024];
+    const DWORD n = GetEnvironmentVariableA("XBASED_GVRET", back, sizeof(back));
+    SetEnvironmentVariableA("XBASED_GVRET", NULL);
+    SetEnvironmentVariableA("XBASED_GVLINK", NULL);
+    if (!n || n >= sizeof(back)) {
+        return false;
+    }
+    nc_log("xbased-app", "back to Game Vault: %s", back);
+    fflush(NULL);
+    return SDL_WinRTLaunchUriWait(back, 3000);
+}
+#endif
+
 static _Noreturn void exit_now(int code)
 {
     saves_finish();         /* a savestate being written: whole first */
@@ -410,6 +496,11 @@ static _Noreturn void exit_now(int code)
      * again with no game; closed (the console's Quit, xbased's Quit), the
      * session's note kept for the dashboard's next start (its time played) */
     fflush(NULL);
+    if (!g_uwp_closed && !(code & 0x40000000) && gv_return()) {
+        /* Game Vault started this game: back to it, not to xbased's dashboard */
+        uwp_note_next(0, NULL, 30 * 24 * 3600);
+        TerminateProcess(GetCurrentProcess(), (UINT)code);
+    }
     if (!g_uwp_closed && code != DASH_EXIT_CLOSE && !(code & 0x40000000)) {
         uwp_restart(0, NULL);
     }
@@ -2555,6 +2646,7 @@ int main(int argc, char *argv[])
         SDL_PumpEvents();
         SDL_Delay(5);
     }
+    gv_link_poll();     /* started by Game Vault's link: its game */
 #endif
     {
         char db[MAX_PATH + 32];
@@ -3144,6 +3236,9 @@ int main(int argc, char *argv[])
         }
         overlay_tick();
         reload_poll();
+#ifdef XBASED_UWP
+        gv_link_poll();     /* Game Vault brought this app back with another game */
+#endif
         if (minimized || g_nw.width <= 0 || !nc_present_frame(&g_nw)) {
             SDL_Delay(8); /* nothing to wait for the display on */
         }

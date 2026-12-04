@@ -10,11 +10,11 @@
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="uap rescap">
 
-  <Identity Name="xbased" Publisher="CN=xbased" Version="@XBASED_VERSION@.0" ProcessorArchitecture="x64" />
+  <Identity Name="GamerDad.xbased" Publisher="CN=GamerDad" Version="@XBASED_VERSION@.1" ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>xbased</DisplayName>
-    <PublisherDisplayName>crazyriddler</PublisherDisplayName>
+    <DisplayName>Game Vault · Xbox (xbased)</DisplayName>
+    <PublisherDisplayName>crazyriddler (Game Vault build: Skitzelles)</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
 
@@ -30,12 +30,18 @@
 
   <Applications>
     <Application Id="App" Executable="xbased.exe" EntryPoint="xbased.App">
-      <uap:VisualElements DisplayName="xbased" Description="Original Xbox emulator"
+      <uap:VisualElements DisplayName="Game Vault · Xbox (xbased)" Description="Original Xbox emulator (xbased by crazyriddler), Game Vault build"
         BackgroundColor="#101410" Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" ShortName="xbased" />
         <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#101410" />
       </uap:VisualElements>
+      <Extensions>
+        <!-- Game Vault starts a game with xbased-gv:?disc=<path>&launchOnExit=<link back> -->
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="xbased-gv" />
+        </uap:Extension>
+      </Extensions>
     </Application>
   </Applications>
 
