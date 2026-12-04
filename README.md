@@ -1,4 +1,62 @@
 <p align="center">
+  <img src="https://raw.githubusercontent.com/skitzellez/xbox-game-vault/main/GameVault/art/logo-banner.png" alt="Game Vault" width="720">
+</p>
+
+<h3 align="center">Game Vault · Xbox (xbased) · Beta</h3>
+
+<p align="center">
+  <b>Another way to play original Xbox games in Game Vault.</b><br>
+  <a href="https://github.com/crazyriddler/xbased">xbased</a> by crazyriddler, built for <a href="https://github.com/skitzellez/xbox-game-vault">Game Vault</a> on <b>Xbox Series X|S</b> in Dev Mode.
+</p>
+
+<!-- gv-buttons:start -->
+<p align="center">
+  <a href="https://github.com/skitzellez/xbased-GameVault/releases/latest"><img alt="DOWNLOAD xbased" src="https://img.shields.io/badge/DOWNLOAD-xbased-107C10?style=for-the-badge&logo=xbox&logoColor=white"></a>
+  &nbsp;
+  <a href="https://github.com/skitzellez/xbox-game-vault"><img alt="Get Game Vault" src="https://img.shields.io/badge/GET-Game%20Vault-107C10?style=for-the-badge&logo=xbox&logoColor=white"></a>
+  &nbsp;
+  <a href="https://discord.gg/RmhhWgguvw"><img alt="Join the Game Vault Discord" src="https://img.shields.io/badge/JOIN-Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
+  &nbsp;
+  <a href="https://www.patreon.com/Skitzelles"><img alt="Support on Patreon" src="https://img.shields.io/badge/SUPPORT-Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white"></a>
+</p>
+<!-- gv-buttons:end -->
+
+<p align="center">
+  <img src="xbox/art/options.png" alt="Options, Systems, Xbox Emulator in Game Vault" width="720">
+</p>
+
+## 🎮 What it is
+
+Game Vault plays original Xbox games with xemu. This app adds a second choice, xbased, as a beta. It is off until you pick it, and you can switch back any time.
+
+**No games or Xbox system files are included.** Only play games you own.
+
+## 1️⃣ 2️⃣ 3️⃣ How to try it
+
+| | |
+|---|---|
+| **1** | In [Game Vault](https://github.com/skitzellez/xbox-game-vault), open **Options > Systems > Xbox Emulator** and pick **Xbased**. |
+| **2** | Press **RT** to add this app, or install the `.appx` from [Releases](https://github.com/skitzellez/xbased-GameVault/releases/latest) with the Device Portal. |
+| **3** | Start an Xbox game. When it ends you are back in Game Vault. |
+
+- The first time you start a game here, its xemu saves come along.
+- Games on a network share are copied to the console first.
+- Pick **Xemu** again to go back.
+
+## 🙏 Credits
+
+- **xbased** by [crazyriddler](https://github.com/crazyriddler/xbased) and its contributors (GPL-3.0). This repository is a fork with the changes Game Vault needs: start from Game Vault's link, return to it, read its games folder, bring xemu saves along.
+- **OXOS** free Xbox BIOS by [kooscode](https://github.com/kooscode/oxos) and the OXOS team (GPL-2.0), shipped unchanged in `oxos/` with its licences.
+- **SDL3** (zlib), **Mesa Dozen** (MIT) and the other libraries listed in xbased's own notes below.
+
+## 📜 Licence
+
+GPL-3.0, the same as xbased (see `COPYING` and `LICENSE`). The full source of every release is in this repository.
+
+<details>
+<summary><b>xbased's own README</b></summary>
+
+<p align="center">
   <img src="docs/media/banner.jpg" alt="xbased" width="820">
 </p>
 
@@ -403,3 +461,5 @@ licenses ([LICENSE](LICENSE), [licenses/](licenses/)).
 
 <sub>xbased is not affiliated with or endorsed by Microsoft. Xbox is a trademark
 of Microsoft Corporation. Game names and box art shown here belong to their owners.</sub>
+
+</details>
