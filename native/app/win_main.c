@@ -462,12 +462,63 @@ void gv_link_poll(void)
         return;
     }
     gv_query(u, "launchOnExit", back, sizeof(back));
+    char toml[1100];
+    gv_query(u, "xemutoml", toml, sizeof(toml));
+    SetEnvironmentVariableA("XBASED_GVTOML", toml[0] ? toml : NULL);
     nc_log("xbased-app", "Game Vault: %s", disc);
     SetEnvironmentVariableA("XBASED_GVRET", back[0] ? back : NULL);
     SetEnvironmentVariableA("XBASED_GVLINK", u);
     const char *av[1] = {disc};
     uwp_restart(1, av);
     nc_log("xbased-app", "Game Vault: the restart was refused");
+}
+
+/* xemu's saves for this game, the first time it starts here (xemu_import.c, xi_start_title): Game Vault names
+ * xemu's files (XBASED_GVTOML, its xbased-xemu.toml); only while xbased has no saves of this game, so nothing
+ * made here is ever replaced. Waits for the copy (a game's saves: a moment). */
+static bool gv_dir_has(const char *dir)
+{
+    int n = 0;
+    char **e = SDL_GlobDirectory(dir, NULL, 0, &n);
+    SDL_free(e);
+    return n > 0;
+}
+
+static void gv_import_saves(const char *hdd, const char *disc)
+{
+    char toml[1100];
+    const DWORD tn = GetEnvironmentVariableA("XBASED_GVTOML", toml, sizeof(toml));
+    if (!tn || tn >= sizeof(toml) || !disc || !strcmp(disc, "none")) {
+        return;
+    }
+    XdGame g;
+    const bool read = xd_read_game(disc, &g);
+    const uint32_t id = read ? g.title_id : 0;
+    xd_free_game(&g);
+    if (!id) {
+        return;
+    }
+    char ud[1200], lo[1200];
+    snprintf(ud, sizeof(ud), "%s/Partition1/UDATA/%08X", hdd, id);
+    snprintf(lo, sizeof(lo), "%s/Partition1/UDATA/%08x", hdd, id);
+    if (gv_dir_has(ud) || gv_dir_has(lo)) {
+        return;     /* saves of xbased's own: kept */
+    }
+    nc_log("xbased-app", "Game Vault: xemu's saves of %08X, from %s", id, toml);
+    xi_start_title(toml, hdd, id, disc);
+    const uint64_t t0 = SDL_GetTicks();
+    while (xi_running() && SDL_GetTicks() - t0 < 60000) {
+        SDL_Delay(20);
+    }
+    XiReport r;
+    if (xi_take_report(&r)) {
+        if (r.ok) {
+            nc_log("xbased-app", "Game Vault: xemu's saves: %d files, %d signatures replaced, %d without one, BIOS key %s",
+                   r.files, r.resigned, r.unsigned_files, r.no_cert ? "missing" : "found");
+        } else {
+            nc_log("xbased-app", "Game Vault: xemu's saves not brought in: %s", r.error);
+        }
+    }
 }
 
 /* the game ends: Game Vault's link back opened (true), the note's copy dropped */
@@ -477,6 +528,7 @@ static bool gv_return(void)
     const DWORD n = GetEnvironmentVariableA("XBASED_GVRET", back, sizeof(back));
     SetEnvironmentVariableA("XBASED_GVRET", NULL);
     SetEnvironmentVariableA("XBASED_GVLINK", NULL);
+    SetEnvironmentVariableA("XBASED_GVTOML", NULL);
     if (!n || n >= sizeof(back)) {
         return false;
     }
@@ -2741,6 +2793,9 @@ int main(int argc, char *argv[])
         snprintf(hdd, sizeof(hdd), "%shdd", g_data_dir);
     }
     make_hdd(hdd);
+#ifdef XBASED_UWP
+    gv_import_saves(hdd, disc);     /* Game Vault: xemu's saves of this game, the first time */
+#endif
     {
         /* cache.clear=1: the cache partitions emptied before each game, as
          * a console's cache cleared (the game's files from the disc again,

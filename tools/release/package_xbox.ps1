@@ -26,7 +26,7 @@ $makeappx = $kit.FullName
 $signtool = Join-Path $kit.DirectoryName "signtool.exe"
 $manifest = Join-Path $Build "AppxManifest.xml"
 if (-not (Test-Path $manifest)) { throw "no AppxManifest.xml in $Build (a build with -DXBASED_UWP=ON)" }
-if ((Select-String -Path $manifest -Pattern "Version=`"$([regex]::Escape($Version)).2`"" -Quiet) -ne $true) {
+if ((Select-String -Path $manifest -Pattern "Version=`"$([regex]::Escape($Version)).4`"" -Quiet) -ne $true) {
     throw "the build's manifest isn't version $Version (build it again)"
 }
 foreach ($f in "SDL3.dll", "vulkan_dzn.dll", "dxil.dll") {
@@ -51,6 +51,8 @@ if ($LASTEXITCODE) { throw "llvm-strip failed" }
 Copy-Item -Recurse (Join-Path $repo "native\app\ui\fonts") (Join-Path $dst "fonts")
 Copy-Item -Recurse (Join-Path $repo "mods") (Join-Path $dst "mods")
 Copy-Item -Recurse (Join-Path $repo "cheats") (Join-Path $dst "cheats")
+# Game Vault: the free OXOS BIOS (GPL-2.0, kooscode/oxos), for the keys of saves made in Game Vault's xemu with it
+Copy-Item -Recurse (Join-Path (Split-Path $Deps) "oxos") (Join-Path $dst "oxos")
 Move-Item (Join-Path $dst "mods\README.md") (Join-Path $dst "MODS.md") -Force
 Copy-Item (Join-Path $repo "README.md") $dst
 Copy-Item (Join-Path $repo "COPYING") $dst

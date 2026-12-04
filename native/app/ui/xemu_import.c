@@ -54,6 +54,10 @@
 #define MAX_TITLES 512
 #define MAX_FILES 8192
 
+/* xbased for Game Vault (xi_start_title): one title only, and the disc that gives its key */
+static uint32_t g_only_title;
+static char g_extra_game[1100];
+
 static uint32_t rd32le(const uint8_t *p)
 {
     return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
@@ -165,6 +169,40 @@ static bool bios_cert_key(const uint8_t *mcpx, size_t mn, const uint8_t *flash, 
 /* xbased's kernel's HD key for the EEPROM it keeps as <hdd>/eeprom.bin (ex.c):
  * its encrypted section's; for an image that kept the section in the clear,
  * its bytes 0x36-0x45; before its first run, the one it will be made with. */
+/* xbased for Game Vault: OXOS (github.com/kooscode/oxos, the free BIOS Game Vault's xemu uses) has no 2BL of the
+ * stock kind and needs no boot ROM: its kernel takes the retail certificate key from the key block its boot
+ * payload names (kernel/boot/bl.h XK_BOOT_PAYLOAD 'OXKP' at bank offset 0x6000 of the top 256 KiB; the key at
+ * bytes 16-31 of the block, kernel/src/core/startup.cpp), so saves made under it are signed as on a retail console. */
+static bool oxos_cert_key(const uint8_t *flash, size_t fn, uint8_t key[16])
+{
+    if (!flash || fn < 0x40000) {
+        return false;
+    }
+    const uint8_t *bank = flash + fn - 0x40000, *p = bank + 0x6000;
+    if (rd32le(p) != 0x504B584Fu) {     /* 'OXKP' */
+        return false;
+    }
+    const uint32_t off = rd32le(p + 16), size = rd32le(p + 20);
+    if (size < 32 || off > 0x40000 - 32 || off + size > 0x40000) {
+        return false;
+    }
+    bool any = false;
+    for (int i = 0; i < 16; i++) {
+        key[i] = bank[off + 16 + i];
+        any |= key[i] != 0;
+    }
+    return any;
+}
+
+/* the certificate key from a stock BIOS (with its boot ROM) or from OXOS */
+static bool cert_key_any(const uint8_t *mcpx, size_t mn, const uint8_t *flash, size_t fn, uint8_t key[16])
+{
+    if (mcpx && flash && bios_cert_key(mcpx, mn, flash, fn, key)) {
+        return true;
+    }
+    return oxos_cert_key(flash, fn, key);
+}
+
 static void native_hd_key(const char *hdd, uint8_t key[16])
 {
     static const uint8_t legacy[16] = {'0', '0', '0', '0', '0', '0', '0', '0', '0', '1', 0x00, 0x50, 0xF2, 0x00,
@@ -597,6 +635,21 @@ static void title_keys(Run *r, Keys *k)
 {
     k->n = r->ntitles;
     memcpy(k->ids, r->titles, sizeof(uint32_t) * (size_t)r->ntitles);
+    if (g_extra_game[0]) {
+        /* xbased for Game Vault: the disc being started, which needn't be in xbased's library */
+        XdGame g;
+        if (xd_read_game(g_extra_game, &g) && g.has_keys) {
+            for (int i = 0; i < k->n; i++) {
+                uint8_t mac[20];
+                if (!k->have[i] && g.title_id == k->ids[i]) {
+                    hmac(k->cert, 16, g.sig_key, 16, mac);
+                    memcpy(k->auth[i], mac, 16);
+                    k->have[i] = true;
+                }
+            }
+        }
+        xd_free_game(&g);
+    }
     bool alt_have[MAX_TITLES] = {0};
     uint8_t alt[MAX_TITLES][16];
     for (int pass = 0; pass < 2; pass++) {
@@ -1054,6 +1107,18 @@ static bool toml_value(const char *text, const char *key, char *out, size_t n)
                 out[m++] = *v;
             }
             out[m] = 0;
+            if (!strcmp(key, "flashrom_path") && (!SDL_strcasecmp(out, "oxos") || !SDL_strcasecmp(out, "spiritboot"))) {
+                /* xbased for Game Vault: xemu's free BIOS, OXOS (as xemu.toml names it): the copy in this package */
+                const char *base = SDL_GetBasePath();
+                char dir[1024];
+                snprintf(dir, sizeof(dir), "%soxos", base ? base : "");
+                int k = 0;
+                char **f = SDL_GlobDirectory(dir, "bios*.bin", 0, &k);
+                if (f && k > 0) {
+                    snprintf(out, n, "%s/%s", dir, f[0]);
+                }
+                SDL_free(f);
+            }
             return m > 0;
         }
         s = strchr(s, '\n');
@@ -1150,7 +1215,7 @@ static int import_thread(void *arg)
     SDL_free(ee);
     uint8_t *mcpx = mcpxp[0] ? SDL_LoadFile(mcpxp, &mn) : NULL;
     uint8_t *flash = flashp[0] ? SDL_LoadFile(flashp, &fn) : NULL;
-    k->have_cert = mcpx && flash && bios_cert_key(mcpx, mn, flash, fn, k->cert);
+    k->have_cert = cert_key_any(mcpx, mn, flash, fn, k->cert);
     SDL_free(mcpx);
     SDL_free(flash);
     rep.no_cert = !k->have_cert;
@@ -1183,6 +1248,9 @@ static int import_thread(void *arg)
             const uint32_t id = (uint32_t)strtoul(ts[t].name, &endp, 16);
             if (!(ts[t].attr & 0x10) || strlen(ts[t].name) != 8 || *endp || !name_ok(ts[t].name)) {
                 continue;
+            }
+            if (g_only_title && id != g_only_title) {
+                continue;   /* xbased for Game Vault: only the game being started (xi_start_title) */
             }
             char to[1400], rel[64];
             snprintf(to, sizeof(to), "%s/%s", area, ts[t].name);
@@ -1385,7 +1453,7 @@ static int folder_thread(void *arg)
     size_t mn = 0, fn = 0;
     uint8_t *mcpx = mcpxp[0] ? SDL_LoadFile(mcpxp, &mn) : NULL;
     uint8_t *flash = flashp[0] ? SDL_LoadFile(flashp, &fn) : NULL;
-    k->have_cert = mcpx && flash && bios_cert_key(mcpx, mn, flash, fn, k->cert);
+    k->have_cert = cert_key_any(mcpx, mn, flash, fn, k->cert);
     SDL_free(mcpx);
     SDL_free(flash);
     rep.no_cert = !k->have_cert;
@@ -1698,6 +1766,25 @@ void xi_start(const char *toml, const char *hdd)
     if (!SDL_CompareAndSwapAtomicInt(&g_running, 0, 1)) {
         return;
     }
+    g_only_title = 0;
+    g_extra_game[0] = 0;
+    snprintf(g_toml, sizeof(g_toml), "%s", toml);
+    snprintf(g_hdd, sizeof(g_hdd), "%s", hdd);
+    SDL_Thread *t = SDL_CreateThread(import_thread, "xemu-import", NULL);
+    if (t) {
+        SDL_DetachThread(t);
+    } else {
+        SDL_SetAtomicInt(&g_running, 0);
+    }
+}
+
+void xi_start_title(const char *toml, const char *hdd, uint32_t title_id, const char *disc)
+{
+    if (!SDL_CompareAndSwapAtomicInt(&g_running, 0, 1)) {
+        return;
+    }
+    g_only_title = title_id;
+    snprintf(g_extra_game, sizeof(g_extra_game), "%s", disc ? disc : "");
     snprintf(g_toml, sizeof(g_toml), "%s", toml);
     snprintf(g_hdd, sizeof(g_hdd), "%s", hdd);
     SDL_Thread *t = SDL_CreateThread(import_thread, "xemu-import", NULL);
@@ -1842,7 +1929,7 @@ static bool xemu_keys(const char *tomlp, const char *hdd, Keys *k)
     }
     uint8_t *mcpx = mcpxp[0] ? SDL_LoadFile(mcpxp, &mn) : NULL;
     uint8_t *flash = flashp[0] ? SDL_LoadFile(flashp, &fn) : NULL;
-    k->have_cert = mcpx && flash && bios_cert_key(mcpx, mn, flash, fn, k->cert);
+    k->have_cert = cert_key_any(mcpx, mn, flash, fn, k->cert);
     SDL_free(mcpx);
     SDL_free(flash);
     native_hd_key(hdd, k->dst_hd);

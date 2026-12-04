@@ -35,6 +35,9 @@ bool xi_find_toml(char *out, size_t n);
  * hard disk folder hdd (its Partition1 the E: drive). */
 void xi_start(const char *toml, const char *hdd);
 bool xi_running(void);
+/* xbased for Game Vault: xi_start for one title only (title_id), its key taken from the disc being started
+ * (disc, which needn't be in the library) */
+void xi_start_title(const char *toml, const char *hdd, uint32_t title_id, const char *disc);
 /* Saves copied from an Xbox or xemu into a folder (its UDATA / TDATA, or
  * title folders), copied in and re-signed with the keys of xemu's files
  * (toml) and, for saves locked to another console, that console's
