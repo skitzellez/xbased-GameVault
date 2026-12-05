@@ -473,6 +473,10 @@ void gv_link_poll(void)
     nc_log("xbased-app", "Game Vault: the restart was refused");
 }
 
+#endif
+
+/* (also on Windows: XBASED_GVLINK and XBASED_GVTOML set by hand, a test of Game Vault's path on a computer) */
+#ifdef _WIN32
 /* xemu's saves for this disc's games, the first time each starts here (xemu_import.c, xi_start_titles): Game Vault names
  * xemu's files (XBASED_GVTOML, its xbased-xemu.toml); only while xbased has no saves of that game, so nothing
  * made here is ever replaced. Waits for the copy (a game's saves: a moment). */
@@ -583,6 +587,9 @@ static void gv_net_default(void)
     }
 }
 
+#endif
+
+#ifdef XBASED_UWP
 /* the game ends: Game Vault's link back opened (true), the note's copy dropped */
 static bool gv_return(void)
 {
@@ -2689,7 +2696,7 @@ int main(int argc, char *argv[])
         SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1", false);
     }
     exe_dir();
-#ifdef XBASED_UWP
+#ifdef _WIN32
     gv_net_default();
 #endif
     read_ini();
@@ -2858,7 +2865,7 @@ int main(int argc, char *argv[])
         snprintf(hdd, sizeof(hdd), "%shdd", g_data_dir);
     }
     make_hdd(hdd);
-#ifdef XBASED_UWP
+#ifdef _WIN32
     gv_import_saves(hdd, disc);     /* Game Vault: xemu's saves of this game, the first time */
     if (xi_gv_keys_on(hdd)) {
         /* a console Game Vault made xemu's: a retail kernel's title keys, in every run (its saves are xemu's kind) */
