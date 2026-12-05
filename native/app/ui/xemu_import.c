@@ -640,6 +640,16 @@ typedef struct Keys {
 
 static const uint8_t k_zero[16];
 
+/* xbased for Game Vault (xi_gv_prepare): this console signs as a retail one, its title keys the certificate key's
+ * (the kernel's nc_kernel_set_cert_key) and its EEPROM xemu's, so its keys are xemu's console's. g_xb_mode: -1 as
+ * the hard disk folder says (its gv-keys.txt), 0 / 1 the zero keys / the retail ones (a migration's source). */
+static int g_xb_mode = -1;
+static bool gv_keys_on(const char *hdd);
+static char g_toml[1100], g_hdd[1100];
+
+/* the title key xbased's saves of title ti are signed with */
+static const uint8_t *xb_auth(const struct Keys *k, int ti);
+
 static void hmac(const uint8_t *key, size_t kl, const uint8_t *d, size_t n, uint8_t out[20])
 {
     nc_hmac_sha1(key, kl, d, n, NULL, 0, out);
@@ -1028,7 +1038,7 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
             continue;
         }
         Hit h;
-        const uint8_t *auth = to_xemu ? k_zero : k->auth[ti], *hd = to_xemu ? k->dst_hd : k->src_hd;
+        const uint8_t *auth = to_xemu ? xb_auth(k, ti) : k->auth[ti], *hd = to_xemu ? k->dst_hd : k->src_hd;
         bool found = find_sig(r, root, fi, d, (uint32_t)n, auth, hd, &h);
         const int nhead = find_header_sigs(fi, d, (uint32_t)n, auth, hd, found ? &h : NULL, hits + nh);
         for (int i = 0; i < nhead; i++) {
@@ -1075,7 +1085,8 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
                 continue;
             }
             uint8_t sig[20], nr[20];
-            hmac(to_xemu ? k->auth[hits[i].title] : k_zero, 16, d + hits[i].a, hits[i].b - hits[i].a, sig);
+            hmac(to_xemu ? k->auth[hits[i].title] : xb_auth(k, hits[i].title), 16, d + hits[i].a, hits[i].b - hits[i].a,
+                 sig);
             if (hits[i].kind == NOROAM) {
                 hmac(to_xemu ? k->src_hd : k->dst_hd, 16, sig, 20, nr);
                 memcpy(sig, nr, 20);
@@ -1185,7 +1196,6 @@ bool xi_find_toml(char *out, size_t n)
 
 static SDL_AtomicInt g_running, g_have_report;
 static XiReport g_report;
-static char g_toml[1100], g_hdd[1100];
 
 /* Partition1's folder for a FATX top-level name, as the disk folder has it
  * already (any case), else the name. */
@@ -2329,4 +2339,391 @@ void xi_start_mu_import(const char *img, const char *toml, const char *hdd)
 void xi_start_mu_export(const char *img, const char *toml, const char *hdd)
 {
     mu_start(img, toml, hdd, mu_export_thread);
+}
+
+/* ------------------------------------------------------------ Game Vault: xemu's keys */
+
+/* xbased for Game Vault: the console becomes xemu's (Pitfall3D, SamuraiLegion 12-05: every imported profile
+ * "damaged", the Insignia account not there). A save is checked with the keys of the console that runs the game,
+ * and xbased's were its own (zero title keys, its own HD key), so a copied save was good only where the importer
+ * found its signature to re-sign (not PGR2's or Forza's profiles). Now, once Game Vault starts a game here:
+ *   - the kernel's title keys are a retail kernel's (OXOS's certificate key, the one Game Vault's xemu uses);
+ *   - <hdd>/eeprom.bin is xemu's (its HD key, serial, MAC and online key), xbased's own kept as
+ *     eeprom.bin.before-xemu: the saves and the Xbox Live (Insignia) accounts are the same console's;
+ *   - the hard disk's config area (its first 512 KiB, the Xbox Live accounts' sectors) is xemu's whenever xemu's
+ *     changed (raw-partition0.bin, the kernel's copy of them);
+ *   - a game's saves made here before are re-signed from the old keys to these as the game starts (a copy of
+ *     them in <data>/saves-before-xemu-keys first), once (gv-keys.txt lists the games done).
+ * Saves then go between xemu and xbased as they are. */
+
+#define GV_KEYS_FILE "gv-keys.txt"
+#define GV_CONFIG_AREA 0x80000u     /* the kernel's RAW_KEEP: sectors 0-1023 */
+
+static const uint8_t *xb_auth(const Keys *k, int ti)
+{
+    const bool retail = g_xb_mode >= 0 ? g_xb_mode != 0 : gv_keys_on(g_hdd);
+    return retail && ti >= 0 ? k->auth[ti] : k_zero;
+}
+
+static bool gv_keys_on(const char *hdd)
+{
+    char p[1200];
+    snprintf(p, sizeof(p), "%s/" GV_KEYS_FILE, hdd);
+    SDL_PathInfo pi;
+    return hdd[0] && SDL_GetPathInfo(p, &pi) && pi.type == SDL_PATHTYPE_FILE;
+}
+
+bool xi_gv_keys_on(const char *hdd)
+{
+    return hdd && gv_keys_on(hdd);
+}
+
+bool xi_gv_cert_key(uint8_t key[16])
+{
+    const char *base = SDL_GetBasePath();
+    char dir[1024];
+    snprintf(dir, sizeof(dir), "%soxos", base ? base : "");
+    int n = 0;
+    char **f = SDL_GlobDirectory(dir, "bios*.bin", 0, &n);
+    bool ok = false;
+    if (f && n > 0) {
+        char p[1300];
+        snprintf(p, sizeof(p), "%s/%s", dir, f[0]);
+        size_t fn = 0;
+        uint8_t *flash = SDL_LoadFile(p, &fn);
+        ok = oxos_cert_key(flash, fn, key);
+        SDL_free(flash);
+    }
+    SDL_free(f);
+    return ok;
+}
+
+static void hex16(const uint8_t k[16], char out[33])
+{
+    for (int i = 0; i < 16; i++) {
+        snprintf(out + 2 * i, 3, "%02x", k[i]);
+    }
+}
+
+static bool unhex16(const char *s, uint8_t k[16])
+{
+    for (int i = 0; i < 16; i++) {
+        unsigned v;
+        if (!isxdigit((unsigned char)s[2 * i]) || !isxdigit((unsigned char)s[2 * i + 1]) || sscanf(s + 2 * i, "%2x", &v) != 1) {
+            return false;
+        }
+        k[i] = (uint8_t)v;
+    }
+    return true;
+}
+
+/* gv-keys.txt: "old <the HD key before xemu's>", "from zero|retail" (the title keys before), "done <title id>"... */
+typedef struct GvState {
+    uint8_t old_hd[16];
+    bool from_retail;
+    uint32_t done[1024];
+    int ndone;
+} GvState;
+
+static bool gv_state_load(const char *hdd, GvState *s)
+{
+    memset(s, 0, sizeof(*s));
+    char p[1200];
+    snprintf(p, sizeof(p), "%s/" GV_KEYS_FILE, hdd);
+    size_t n = 0;
+    char *t = SDL_LoadFile(p, &n);
+    if (!t) {
+        return false;
+    }
+    for (char *l = t; l && *l;) {
+        char *nl = strchr(l, '\n');
+        if (nl) {
+            *nl = 0;
+        }
+        if (!strncmp(l, "old ", 4)) {
+            unhex16(l + 4, s->old_hd);
+        } else if (!strncmp(l, "from ", 5)) {
+            s->from_retail = !strncmp(l + 5, "retail", 6);
+        } else if (!strncmp(l, "done ", 5) && s->ndone < 1024) {
+            s->done[s->ndone++] = (uint32_t)strtoul(l + 5, NULL, 16);
+        }
+        l = nl ? nl + 1 : NULL;
+    }
+    SDL_free(t);
+    return true;
+}
+
+static bool gv_state_save(const char *hdd, const GvState *s)
+{
+    char p[1200], hx[33];
+    snprintf(p, sizeof(p), "%s/" GV_KEYS_FILE, hdd);
+    hex16(s->old_hd, hx);
+    size_t cap = 128 + (size_t)s->ndone * 16, o = 0;
+    char *t = malloc(cap);
+    if (!t) {
+        return false;
+    }
+    o += (size_t)snprintf(t + o, cap - o, "old %s\nfrom %s\n", hx, s->from_retail ? "retail" : "zero");
+    for (int i = 0; i < s->ndone; i++) {
+        o += (size_t)snprintf(t + o, cap - o, "done %08x\n", s->done[i]);
+    }
+    const bool ok = SDL_SaveFile(p, t, o);
+    free(t);
+    return ok;
+}
+
+static bool gv_done(const GvState *s, uint32_t id)
+{
+    for (int i = 0; i < s->ndone; i++) {
+        if (s->done[i] == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* the console's identity in an EEPROM image: its encrypted section and its factory one (HD key, serial, MAC, online
+ * key); the user section (language, video...) a run's settings change */
+static bool same_console(const uint8_t *a, size_t an, const uint8_t *b, size_t bn)
+{
+    return a && b && an >= 0x60 && bn >= 0x60 && !memcmp(a, b, 0x60);
+}
+
+/* the HD key an image (a file) gives, as the kernel takes it (native_hd_key's) */
+static void file_hd_key(const char *path, uint8_t key[16])
+{
+    static const uint8_t legacy[16] = {'0', '0', '0', '0', '0', '0', '0', '0', '0', '1', 0x00, 0x50, 0xF2, 0x00,
+                                       0x00, 0x01};
+    size_t n = 0;
+    uint8_t *e = SDL_LoadFile(path, &n);
+    if (!e || n < 0x46) {
+        memcpy(key, legacy, 16);
+    } else if (!eeprom_hd_key(e, key)) {
+        memcpy(key, e + 0x36, 16);
+    }
+    SDL_free(e);
+}
+
+/* a title's folder in Partition1/<area> (either case), "" when there is none */
+static void title_dir(const char *p1, const char *area, uint32_t id, char *out, size_t n)
+{
+    char ad[1300];
+    area_dir(p1, area, ad, sizeof(ad));
+    out[0] = 0;
+    for (int c = 0; c < 2 && !out[0]; c++) {
+        char p[1400];
+        snprintf(p, sizeof(p), c ? "%s/%08X" : "%s/%08x", ad, id);
+        if (is_dir(p)) {
+            snprintf(out, n, "%s", p);
+        }
+    }
+}
+
+/* One title's saves made here before (UDATA and TDATA) re-signed from the old keys to xemu's console's; a copy of
+ * them in <data>/saves-before-xemu-keys first. */
+static void gv_migrate_title(const char *hdd, const GvState *st, uint32_t id, const char *disc, const uint8_t cert[16],
+                             const uint8_t new_hd[16], FILE *log)
+{
+    char p1[1200];
+    snprintf(p1, sizeof(p1), "%s/Partition1", hdd);
+    Run *r = calloc(1, sizeof(Run));
+    Keys *k = calloc(1, sizeof(Keys));
+    if (!r || !k) {
+        free(r);
+        free(k);
+        return;
+    }
+    static const char *areas[2] = {"UDATA", "TDATA"};
+    for (int a = 0; a < 2; a++) {
+        char src[1400];
+        title_dir(p1, areas[a], id, src, sizeof(src));
+        if (!src[0]) {
+            continue;
+        }
+        char bk[1400], rel[64];
+        snprintf(bk, sizeof(bk), "%ssaves-before-xemu-keys/%s/%s", cfg_data_dir(), areas[a], base_name(src));
+        /* the list's paths are Partition1's ("UDATA/4d53004b/..."): the area's folder as it is named there */
+        char ad[1300];
+        area_dir(p1, areas[a], ad, sizeof(ad));
+        snprintf(rel, sizeof(rel), "%s/%s", base_name(ad), base_name(src));
+        SDL_CreateDirectory(bk);
+        copy_host_tree(r, src, bk, rel, 0);     /* the copy, and the list of the title's files */
+    }
+    if (r->failed || !r->nfiles) {
+        if (r->failed && log) {
+            fprintf(log, "%08x: its saves can't be copied aside (%s): left as they are\n", id, r->err);
+        }
+        free(r);
+        free(k);
+        return;
+    }
+    add_title(r, id);
+    memcpy(k->cert, cert, 16);
+    k->have_cert = true;
+    memcpy(k->src_hd, new_hd, 16);          /* written with: xemu's console's */
+    memcpy(k->dst_hd, st->old_hd, 16);      /* found with: the old one's */
+    g_disc_n = disc && disc[0] ? xd_disc_titles(disc, g_disc_ids, g_disc_keys, MAX_ONLY) : 0;
+    snprintf(g_extra_game, sizeof(g_extra_game), "%s", disc ? disc : "");
+    title_keys(r, k);
+    r->log = log;
+    XiReport rep = {0};
+    g_xb_mode = st->from_retail ? 1 : 0;    /* the keys they were signed with */
+    resign(r, p1, k, &rep, true);
+    g_xb_mode = -1;
+    if (log) {
+        fprintf(log, "%08x: %d files made here before, %d signatures moved to xemu's console's keys, %d without one "
+                     "found%s\n", id, r->nfiles, rep.resigned, rep.unsigned_files, rep.no_key ? " (no key: not its disc)" : "");
+    }
+    SDL_Log("Game Vault keys: %08x: %d files, %d signatures moved, %d without one found", id, r->nfiles, rep.resigned,
+            rep.unsigned_files);
+    memset(k, 0, sizeof(*k));
+    free(r);
+    free(k);
+}
+
+void xi_gv_prepare(const char *tomlp, const char *hdd, const uint32_t *ids, int n, const char *disc)
+{
+    uint8_t cert[16];
+    if (!xi_gv_cert_key(cert)) {
+        SDL_Log("Game Vault keys: no OXOS certificate key in the package: xbased keeps its own keys");
+        return;
+    }
+    size_t tn = 0;
+    char *toml = tomlp && tomlp[0] ? SDL_LoadFile(tomlp, &tn) : NULL;
+    char eep[1100] = "", hddp[1100] = "";
+    if (toml) {
+        toml_value(toml, "eeprom_path", eep, sizeof(eep));
+        toml_value(toml, "hdd_path", hddp, sizeof(hddp));
+    }
+    SDL_free(toml);
+    char lp[1200];
+    snprintf(lp, sizeof(lp), "%sgv_keys.log", cfg_data_dir());
+    FILE *log = fopen(lp, "a");
+    if (log) {
+        const time_t now = time(NULL);
+        fprintf(log, "---- %s", ctime(&now));
+    }
+    snprintf(g_hdd, sizeof(g_hdd), "%s", hdd);
+    GvState *st = calloc(1, sizeof(GvState));
+    if (!st) {
+        if (log) {
+            fclose(log);
+        }
+        return;
+    }
+    const bool had = gv_state_load(hdd, st);
+    bool changed = false;
+    /* 1. xemu's console: its EEPROM */
+    char ours[1200];
+    snprintf(ours, sizeof(ours), "%s/eeprom.bin", hdd);
+    size_t xn = 0, on = 0;
+    uint8_t *xe = eep[0] ? SDL_LoadFile(eep, &xn) : NULL;
+    uint8_t *oe = SDL_LoadFile(ours, &on);
+    uint8_t xhd[16];
+    const bool xemu_ok = xe && xn == 256 && eeprom_hd_key(xe, xhd);
+    if (xemu_ok && !same_console(xe, xn, oe, on)) {
+        file_hd_key(ours, st->old_hd);      /* the keys this console's saves have now */
+        st->from_retail = had;
+        st->ndone = 0;
+        char keep[1300];
+        snprintf(keep, sizeof(keep), "%s/eeprom.bin.before-xemu", hdd);
+        SDL_PathInfo pi;
+        if (oe && !SDL_GetPathInfo(keep, &pi)) {
+            SDL_SaveFile(keep, oe, on);
+        }
+        if (SDL_SaveFile(ours, xe, xn)) {
+            changed = true;
+            /* the app's language and video settings stay this console's (console_cfg.c: an EEPROM without its record
+             * takes the settings, written into its user section; the identity, 0x00-0x5F, is not touched) */
+            char sync[1300];
+            snprintf(sync, sizeof(sync), "%s/eeprom.sync", hdd);
+            SDL_RemovePath(sync);
+            if (log) {
+                fprintf(log, "this console is now xemu's (%s); its own EEPROM kept as eeprom.bin.before-xemu\n", eep);
+            }
+            SDL_Log("Game Vault keys: the console is xemu's now (its EEPROM)");
+        }
+    } else if (!had) {
+        /* no xemu EEPROM to take: the retail title keys alone, the HD key this one's */
+        file_hd_key(ours, st->old_hd);
+        st->from_retail = false;
+        changed = true;
+        if (log) {
+            fprintf(log, "retail title keys, this console's own EEPROM (%s)\n", xemu_ok ? "already xemu's" : "no xemu EEPROM");
+        }
+    }
+    SDL_free(oe);
+    if (changed) {
+        gv_state_save(hdd, st);
+    }
+    /* 2. the Xbox Live accounts: xemu's config area, when it changed */
+    if (xemu_ok && hddp[0]) {
+        Disk d;
+        memset(&d, 0, sizeof(d));
+        uint8_t *area = malloc(GV_CONFIG_AREA);
+        if (area && disk_open(&d, hddp) && disk_read(&d, 0, area, GV_CONFIG_AREA)) {
+            char last[1200], raw[1200];
+            snprintf(last, sizeof(last), "%s/gv-xemu-config.bin", hdd);
+            snprintf(raw, sizeof(raw), "%s/raw-partition0.bin", hdd);
+            size_t ln = 0;
+            uint8_t *prev = SDL_LoadFile(last, &ln);
+            if (!prev || ln != GV_CONFIG_AREA || memcmp(prev, area, GV_CONFIG_AREA)) {
+                size_t rn = 0;
+                uint8_t *cur = SDL_LoadFile(raw, &rn);
+                if (cur) {
+                    char keep[1300];
+                    snprintf(keep, sizeof(keep), "%s/raw-partition0.bin.old", hdd);
+                    SDL_SaveFile(keep, cur, rn);
+                }
+                SDL_free(cur);
+                if (SDL_SaveFile(raw, area, GV_CONFIG_AREA)) {
+                    SDL_SaveFile(last, area, GV_CONFIG_AREA);
+                    if (log) {
+                        fprintf(log, "xemu's Xbox Live accounts (its hard disk's config area) brought in\n");
+                    }
+                    SDL_Log("Game Vault keys: xemu's config area (Xbox Live accounts) brought in");
+                }
+            }
+            SDL_free(prev);
+        } else if (log) {
+            fprintf(log, "xemu's hard disk (%s) can't be read: the accounts not brought in\n", hddp);
+        }
+        disk_close(&d);
+        free(area);
+    }
+    SDL_free(xe);
+    if (log && disc && disc[0]) {
+        /* the key the kernel will give the game (its "signs as a retail console" line shows the same two bytes) */
+        XdGame g;
+        if (xd_read_game(disc, &g) && g.has_keys) {
+            uint8_t mac[20];
+            hmac(cert, 16, g.sig_key, 16, mac);
+            fprintf(log, "%08X: its key %02x%02x...\n", g.title_id, mac[0], mac[1]);
+        }
+        xd_free_game(&g);
+    }
+    /* 3. this disc's games' saves made here before */
+    uint8_t new_hd[16];
+    file_hd_key(ours, new_hd);
+    bool save = false;
+    for (int i = 0; i < n; i++) {
+        if (gv_done(st, ids[i])) {
+            continue;
+        }
+        if (memcmp(new_hd, st->old_hd, 16) || !st->from_retail) {
+            gv_migrate_title(hdd, st, ids[i], disc, cert, new_hd, log);
+        }
+        if (st->ndone < 1024) {
+            st->done[st->ndone++] = ids[i];
+            save = true;
+        }
+    }
+    if (save) {
+        gv_state_save(hdd, st);
+    }
+    memset(cert, 0, sizeof(cert));
+    free(st);
+    if (log) {
+        fclose(log);
+    }
 }

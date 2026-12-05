@@ -501,9 +501,15 @@ static bool gv_has_saves(const char *hdd, uint32_t id)
 
 static void gv_import_saves(const char *hdd, const char *disc)
 {
-    char toml[1100];
-    const DWORD tn = GetEnvironmentVariableA("XBASED_GVTOML", toml, sizeof(toml));
-    if (!tn || tn >= sizeof(toml) || !disc || !strcmp(disc, "none")) {
+    char toml[1100], link[16];
+    DWORD tn = GetEnvironmentVariableA("XBASED_GVTOML", toml, sizeof(toml));
+    if (!tn || tn >= sizeof(toml)) {
+        toml[0] = 0;
+        tn = 0;
+    }
+    /* a run Game Vault started (its link), with or without xemu's files */
+    const DWORD ln = GetEnvironmentVariableA("XBASED_GVLINK", link, sizeof(link));
+    if ((!ln && !tn) || !disc || !strcmp(disc, "none")) {
         return;
     }
     /* the disc's games: its default.xbe's, and every other XBE's (a 2-in-1 disc: the menu, then each game's own) */
@@ -524,6 +530,12 @@ static void gv_import_saves(const char *hdd, const char *disc)
         if (!dup) {
             all[na++] = more[i];
         }
+    }
+    /* the console made xemu's (its EEPROM, its Xbox Live accounts, retail title keys), this disc's games' saves made
+     * here before moved to those keys (xemu_import.c) */
+    xi_gv_prepare(toml, hdd, all, na, disc);
+    if (!tn) {
+        return;
     }
     for (int i = 0; i < na; i++) {
         if (gv_has_saves(hdd, all[i])) {
@@ -549,6 +561,24 @@ static void gv_import_saves(const char *hdd, const char *disc)
                    r.files, r.resigned, r.unsigned_files, r.no_cert ? "missing" : "found");
         } else {
             nc_log("xbased-app", "Game Vault: xemu's saves not brought in: %s", r.error);
+        }
+    }
+}
+
+/* A game Game Vault started: the network Insignia's (net=nat, its DNS server xbased's default) while the player never
+ * chose one here, as Game Vault's xemu plays online (SamuraiLegion 12-05: off, he had to find it in the settings) */
+static void gv_net_default(void)
+{
+    char link[16];
+    if (!GetEnvironmentVariableA("XBASED_GVLINK", link, sizeof(link))) {
+        return;
+    }
+    Config c;
+    cfg_load(&c, cfg_global_path());
+    if (!cfg_get(&c, "net")) {
+        cfg_set(&c, "net", "nat");
+        if (cfg_save(&c)) {
+            nc_log("xbased-app", "Game Vault: network set to Insignia (net=nat), none chosen before");
         }
     }
 }
@@ -2659,6 +2689,9 @@ int main(int argc, char *argv[])
         SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1", false);
     }
     exe_dir();
+#ifdef XBASED_UWP
+    gv_net_default();
+#endif
     read_ini();
     g_ncfg_args = g_nargs;
     const char *disc = NULL;
@@ -2827,6 +2860,15 @@ int main(int argc, char *argv[])
     make_hdd(hdd);
 #ifdef XBASED_UWP
     gv_import_saves(hdd, disc);     /* Game Vault: xemu's saves of this game, the first time */
+    if (xi_gv_keys_on(hdd)) {
+        /* a console Game Vault made xemu's: a retail kernel's title keys, in every run (its saves are xemu's kind) */
+        uint8_t ck[16];
+        if (xi_gv_cert_key(ck)) {
+            nc_kernel_set_cert_key(ck);
+            nc_log("xbased-app", "Game Vault: retail title keys (xemu's console)");
+        }
+        memset(ck, 0, sizeof(ck));
+    }
 #endif
     {
         /* cache.clear=1: the cache partitions emptied before each game, as

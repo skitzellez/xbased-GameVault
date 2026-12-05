@@ -514,6 +514,10 @@ void nc_kernel_title_loaded(NcKernel *k, const struct NcDisc *disc, const struct
  * saves to it (SaveResigner). Set at each title's start, and after a state
  * load (the state holds its run's kernel memory). */
 void nc_kernel_set_hd_key(NcKernel *k);
+/* xbased for Game Vault: the certificate key a retail Xbox's kernel has (Game Vault's xemu's, the OXOS BIOS's), so a
+ * title's signature keys are a retail console's (HMAC-SHA1(it, the XBE certificate's keys)[0:16]) and saves move
+ * between xemu and xbased as they are; NULL: the zero keys xbased signs with. Before the title starts. */
+void nc_kernel_set_cert_key(const uint8_t key[16]);
 
 /* XLaunchNewImage: a title quick-reboots (HalReturnToFirmware 2) into another
  * XBE with a launch data page. The page goes to the file at nc_kernel_relaunch_file;

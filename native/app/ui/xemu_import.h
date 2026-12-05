@@ -70,4 +70,13 @@ bool xi_take_report(XiReport *out);
  * key), a game called them damaged. Returns how many were re-signed. */
 int xi_resign_downloads(const char *hdd, uint32_t title_id);
 
+/* xbased for Game Vault: the console made xemu's console (its EEPROM, its Xbox Live accounts, retail title keys) and
+ * this disc's games' saves made here before moved to those keys, as Game Vault starts a game (xemu_import.c).
+ * toml: Game Vault's xbased-xemu.toml (NULL / "": the retail title keys alone). */
+void xi_gv_prepare(const char *toml, const char *hdd, const uint32_t *ids, int n, const char *disc);
+/* the hard disk folder's console signs as a retail one (xi_gv_prepare ran on it) */
+bool xi_gv_keys_on(const char *hdd);
+/* the retail certificate key, from the OXOS BIOS in the package */
+bool xi_gv_cert_key(uint8_t key[16]);
+
 #endif

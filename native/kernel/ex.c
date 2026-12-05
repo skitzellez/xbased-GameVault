@@ -1415,6 +1415,54 @@ void nc_kernel_title_loaded(NcKernel *k, const NcDisc *disc, const NcDiscFile *x
     nc_kernel_set_hd_key(k);
 }
 
+static uint8_t g_cert_key[16];
+static bool g_have_cert_key;
+
+void nc_kernel_set_cert_key(const uint8_t key[16])
+{
+    g_have_cert_key = key != NULL;
+    memset(g_cert_key, 0, sizeof(g_cert_key));
+    if (key) {
+        memcpy(g_cert_key, key, sizeof(g_cert_key));
+    }
+}
+
+/* xbased for Game Vault: the running title's signature keys as a retail kernel sets them when it loads the XBE:
+ * XboxSignatureKey = HMAC-SHA1(certificate key, certificate +0xC0)[0:16], the 16 XboxAlternateSignatureKeys from
+ * +0xD0 the same way (XboxLANKey stays: system link with other xbased consoles) */
+static void set_signature_keys(NcKernel *k)
+{
+    if (!g_have_cert_key || !k->xbe_base) {
+        return;
+    }
+    const uint32_t cert = nc_vm_rd32(k->vm, k->xbe_base + 0x118);
+    if (nc_vm_phys(k->vm, cert + 0xC0) == UINT32_MAX || nc_vm_phys(k->vm, cert + 0x1CF) == UINT32_MAX) {
+        return;
+    }
+    uint8_t key[16], mac[20];
+    const uint32_t sig = data_va(k, "XboxSignatureKey"), alt = data_va(k, "XboxAlternateSignatureKeys");
+    for (int i = -1; i < 16; i++) {
+        const uint32_t va = i < 0 ? sig : alt ? alt + 16u * (uint32_t)i : 0;
+        if (!va) {
+            continue;
+        }
+        for (int b = 0; b < 16; b += 4) {   /* (word reads: the range may cross a page) */
+            const uint32_t w = nc_vm_rd32(k->vm, cert + (i < 0 ? 0xC0u : 0xD0u + 16u * (uint32_t)i) + (uint32_t)b);
+            memcpy(key + b, &w, 4);
+        }
+        nc_hmac_sha1(g_cert_key, 16, key, 16, NULL, 0, mac);
+        memcpy(nc_vm_host(k->vm, va), mac, 16);
+        if (i < 0) {
+            static uint32_t logged;
+            if (logged != k->title_id) {
+                logged = k->title_id;
+                nc_log("xbased-native", "ex: %08X signs as a retail console (its key %02x%02x...)", k->title_id, mac[0],
+                       mac[1]);
+            }
+        }
+    }
+}
+
 void nc_kernel_set_hd_key(NcKernel *k)
 {
     const uint32_t va = data_va(k, "XboxHDKey");
@@ -1422,6 +1470,7 @@ void nc_kernel_set_hd_key(NcKernel *k)
         const uint8_t *e = eeprom(k);
         memcpy(nc_vm_host(k->vm, va), g_sec_plain ? e + 0x36 : g_sec + 0x1C, 16);
     }
+    set_signature_keys(k);
     /* The AV pack the system controller reported at boot, which XAPI's
      * XGetAVPack returns (and XGetVideoFlags keeps the HD modes by): left 0,
      * SCART, X-Men Legends never took 720p and drew 4:3 with widescreen on. */
