@@ -473,15 +473,30 @@ void gv_link_poll(void)
     nc_log("xbased-app", "Game Vault: the restart was refused");
 }
 
-/* xemu's saves for this game, the first time it starts here (xemu_import.c, xi_start_title): Game Vault names
- * xemu's files (XBASED_GVTOML, its xbased-xemu.toml); only while xbased has no saves of this game, so nothing
+/* xemu's saves for this disc's games, the first time each starts here (xemu_import.c, xi_start_titles): Game Vault names
+ * xemu's files (XBASED_GVTOML, its xbased-xemu.toml); only while xbased has no saves of that game, so nothing
  * made here is ever replaced. Waits for the copy (a game's saves: a moment). */
-static bool gv_dir_has(const char *dir)
+/* xbased's own saves of a title: a save folder in its UDATA folder (the title's own files, TitleMeta.xbx and its
+ * image, some games write as they start, before any save) */
+static bool gv_has_saves(const char *hdd, uint32_t id)
 {
-    int n = 0;
-    char **e = SDL_GlobDirectory(dir, NULL, 0, &n);
-    SDL_free(e);
-    return n > 0;
+    char ud[1200];
+    for (int c = 0; c < 2; c++) {
+        snprintf(ud, sizeof(ud), c ? "%s/Partition1/UDATA/%08x" : "%s/Partition1/UDATA/%08X", hdd, id);
+        int n = 0;
+        char **e = SDL_GlobDirectory(ud, NULL, 0, &n);
+        for (int i = 0; e && i < n; i++) {
+            char p[1400];
+            SDL_PathInfo pi;
+            snprintf(p, sizeof(p), "%s/%s", ud, e[i]);
+            if (SDL_GetPathInfo(p, &pi) && pi.type == SDL_PATHTYPE_DIRECTORY) {
+                SDL_free(e);
+                return true;
+            }
+        }
+        SDL_free(e);
+    }
+    return false;
 }
 
 static void gv_import_saves(const char *hdd, const char *disc)
@@ -491,21 +506,38 @@ static void gv_import_saves(const char *hdd, const char *disc)
     if (!tn || tn >= sizeof(toml) || !disc || !strcmp(disc, "none")) {
         return;
     }
+    /* the disc's games: its default.xbe's, and every other XBE's (a 2-in-1 disc: the menu, then each game's own) */
+    uint32_t all[64], ids[64];
+    int na = 0, n = 0;
     XdGame g;
-    const bool read = xd_read_game(disc, &g);
-    const uint32_t id = read ? g.title_id : 0;
+    if (xd_read_game(disc, &g) && g.title_id) {
+        all[na++] = g.title_id;
+    }
     xd_free_game(&g);
-    if (!id) {
+    uint32_t more[64];
+    const int nm = xi_disc_titles(disc, more, 64);
+    for (int i = 0; i < nm && na < 64; i++) {
+        bool dup = false;
+        for (int j = 0; j < na; j++) {
+            dup |= all[j] == more[i];
+        }
+        if (!dup) {
+            all[na++] = more[i];
+        }
+    }
+    for (int i = 0; i < na; i++) {
+        if (gv_has_saves(hdd, all[i])) {
+            nc_log("xbased-app", "Game Vault: %08X has saves here: kept, xemu's not brought in", all[i]);
+        } else {
+            ids[n++] = all[i];
+        }
+    }
+    if (!n) {
         return;
     }
-    char ud[1200], lo[1200];
-    snprintf(ud, sizeof(ud), "%s/Partition1/UDATA/%08X", hdd, id);
-    snprintf(lo, sizeof(lo), "%s/Partition1/UDATA/%08x", hdd, id);
-    if (gv_dir_has(ud) || gv_dir_has(lo)) {
-        return;     /* saves of xbased's own: kept */
-    }
-    nc_log("xbased-app", "Game Vault: xemu's saves of %08X, from %s", id, toml);
-    xi_start_title(toml, hdd, id, disc);
+    const uint32_t id = ids[0];
+    nc_log("xbased-app", "Game Vault: xemu's saves of %08X (%d titles on the disc), from %s", id, n, toml);
+    xi_start_titles(toml, hdd, ids, n, disc);
     const uint64_t t0 = SDL_GetTicks();
     while (xi_running() && SDL_GetTicks() - t0 < 60000) {
         SDL_Delay(20);

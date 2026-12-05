@@ -38,6 +38,10 @@ bool xi_running(void);
 /* xbased for Game Vault: xi_start for one title only (title_id), its key taken from the disc being started
  * (disc, which needn't be in the library) */
 void xi_start_title(const char *toml, const char *hdd, uint32_t title_id, const char *disc);
+/* the same for several titles: a disc's games (xi_disc_titles: every XBE's on it, a 2-in-1 disc's games beside its
+ * menu; up to max, the count) */
+void xi_start_titles(const char *toml, const char *hdd, const uint32_t *ids, int n, const char *disc);
+int xi_disc_titles(const char *disc, uint32_t *ids, int max);
 /* Saves copied from an Xbox or xemu into a folder (its UDATA / TDATA, or
  * title folders), copied in and re-signed with the keys of xemu's files
  * (toml) and, for saves locked to another console, that console's

@@ -33,6 +33,10 @@ typedef struct XdGame {
  * False when it isn't one; the title is the file's name then. */
 bool xd_read_game(const char *path, XdGame *g);
 void xd_free_game(XdGame *g);
+/* Every XBE's titles on a disc image (XISO, or a full dump's game partition; a 2-in-1 disc's games each have their
+ * own, beside its menu's default.xbe): each XBE's own title and its alternate titles, with their save signing keys.
+ * Up to max, each title once; the count. */
+int xd_disc_titles(const char *path, uint32_t *ids, uint8_t (*keys)[16], int max);
 /* A file's name without its folders, extension and (...) [...] groups. */
 void xd_clean_name(const char *path, char *out, size_t n);
 

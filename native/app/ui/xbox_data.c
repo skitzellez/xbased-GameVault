@@ -375,6 +375,133 @@ void xd_free_game(XdGame *g)
     g->icon = NULL;
 }
 
+/* ------------------------------------------------------------ a disc's titles */
+
+typedef struct {
+    uint32_t *ids;
+    uint8_t (*keys)[16];
+    int n, max;
+} TitleList;
+
+static void title_add(TitleList *l, uint32_t id, const uint8_t key[16])
+{
+    if (!id) {
+        return;
+    }
+    for (int i = 0; i < l->n; i++) {
+        if (l->ids[i] == id) {
+            return;
+        }
+    }
+    if (l->n < l->max) {
+        l->ids[l->n] = id;
+        memcpy(l->keys[l->n], key, 16);
+        l->n++;
+    }
+}
+
+/* An XBE at sector sec (size bytes): its certificate's titles and keys. */
+static void xbe_titles(Disc *d, uint32_t sec, uint32_t size, TitleList *l)
+{
+    uint8_t h0[0x200];
+    if (size < 0x200 || !rd_at(d, (int64_t)sec * 2048, h0, sizeof(h0)) || memcmp(h0, "XBEH", 4)) {
+        return;
+    }
+    uint32_t hs = rd32(h0 + 0x108);
+    hs = hs < 0x200 ? 0x200 : hs > size ? size : hs > (4u << 20) ? 4u << 20 : hs;
+    uint8_t *x = malloc(hs);
+    if (x && rd_at(d, (int64_t)sec * 2048, x, hs)) {
+        const uint32_t cert = rd32(x + 0x118) - rd32(x + 0x104);
+        if (cert < hs && hs - cert >= 0x1D0) {
+            title_add(l, rd32(x + cert + 8), x + cert + 0xC0);
+            for (int i = 0; i < 16; i++) {
+                title_add(l, rd32(x + cert + 0x5C + i * 4), x + cert + 0xD0 + i * 16);
+            }
+        }
+    }
+    free(x);
+}
+
+/* A directory's table (and its folders', depth levels down): its XBEs' titles. */
+static void dir_titles(Disc *d, uint32_t sec, uint32_t size, int depth, int *budget, TitleList *l)
+{
+    if (!size || size > 4u << 20 || depth > 6 || --*budget < 0) {
+        return;
+    }
+    uint8_t *t = malloc(size);
+    if (!t || !rd_at(d, (int64_t)sec * 2048, t, size)) {
+        free(t);
+        return;
+    }
+    uint32_t stack[64], sp = 0, steps = 0;
+    stack[sp++] = 0;
+    while (sp && steps++ < size / 14) {
+        const uint32_t o = stack[--sp] * 4;
+        if (o + 14 > size) {
+            continue;
+        }
+        const uint16_t lo = rd16(t + o), ro = rd16(t + o + 2);
+        if (lo == 0xFFFF) {
+            continue;
+        }
+        const uint8_t nl = t[o + 13];
+        if (o + 14 + nl <= size && nl) {
+            const char *name = (const char *)t + o + 14;
+            const uint32_t fsec = rd32(t + o + 4), fsize = rd32(t + o + 8);
+            if (t[o + 12] & 0x10) {
+                if (!(nl == 13 && !SDL_strncasecmp(name, "$SystemUpdate", 13))) {
+                    dir_titles(d, fsec, fsize, depth + 1, budget, l);
+                }
+            } else if (nl > 4 && !SDL_strncasecmp(name + nl - 4, ".xbe", 4)) {
+                xbe_titles(d, fsec, fsize, l);
+            }
+        }
+        if (lo && sp < 64) {
+            stack[sp++] = lo;
+        }
+        if (ro && sp < 64) {
+            stack[sp++] = ro;
+        }
+    }
+    free(t);
+}
+
+int xd_disc_titles(const char *path, uint32_t *ids, uint8_t (*keys)[16], int max)
+{
+    TitleList l = {ids, keys, 0, max};
+    char xbe[1024];
+    if (nc_fold_xbe_path(path, xbe, sizeof(xbe))) {
+        return 0;       /* an extracted game: its default.xbe alone (xd_read_game) */
+    }
+    Disc d = {NULL, 0, open(path, O_RDONLY | O_BINARY)};
+    if (d.chd >= 0 && !nc_chd_attach(d.chd) && !nc_nbd_attach(d.chd)) {
+        close(d.chd);
+        d.chd = -1;
+    }
+    if (d.chd < 0 && !(d.f = fopen(path, "rb"))) {
+        return 0;
+    }
+    static const int64_t k_bases[] = {0, 0x18300000, 0xFD90000, 0x2080000, 0x30600000};
+    uint8_t vd[0x20];
+    bool found = false;
+    for (size_t i = 0; i < sizeof(k_bases) / sizeof(k_bases[0]) && !found; i++) {
+        d.base = k_bases[i];
+        found = rd_at(&d, 0x10000, vd, sizeof(vd)) && !memcmp(vd, "MICROSOFT*XBOX*MEDIA", 20);
+    }
+    if (found) {
+        int budget = 256;   /* folders read at most */
+        dir_titles(&d, rd32(vd + 20), rd32(vd + 24), 0, &budget, &l);
+    }
+    if (d.chd >= 0) {
+        nc_chd_detach(d.chd);
+        nc_nbd_detach(d.chd);
+        close(d.chd);
+    } else {
+        fclose(d.f);
+    }
+    return l.n;
+}
+
 /* ------------------------------------------------------------ XPR0 */
 
 static uint32_t c565(uint32_t v)

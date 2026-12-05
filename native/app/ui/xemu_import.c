@@ -54,9 +54,25 @@
 #define MAX_TITLES 512
 #define MAX_FILES 8192
 
-/* xbased for Game Vault (xi_start_title): one title only, and the disc that gives its key */
-static uint32_t g_only_title;
+/* xbased for Game Vault (xi_start_titles): those titles only (the disc's games: a 2-in-1 disc's each have their own),
+ * and the disc that gives their keys (every XBE's on it, xd_disc_titles) */
+#define MAX_ONLY 64
+static uint32_t g_only[MAX_ONLY];
+static int g_only_n;
 static char g_extra_game[1100];
+static uint32_t g_disc_ids[MAX_ONLY];
+static uint8_t g_disc_keys[MAX_ONLY][16];
+static int g_disc_n;
+
+static bool only_has(uint32_t id)
+{
+    for (int i = 0; i < g_only_n; i++) {
+        if (g_only[i] == id) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static uint32_t rd32le(const uint8_t *p)
 {
@@ -649,6 +665,17 @@ static void title_keys(Run *r, Keys *k)
             }
         }
         xd_free_game(&g);
+        /* every XBE's on the disc (a 2-in-1 disc's games, beside its menu) */
+        for (int i = 0; i < k->n; i++) {
+            for (int j = 0; j < g_disc_n && !k->have[i]; j++) {
+                if (g_disc_ids[j] == k->ids[i]) {
+                    uint8_t mac[20];
+                    hmac(k->cert, 16, g_disc_keys[j], 16, mac);
+                    memcpy(k->auth[i], mac, 16);
+                    k->have[i] = true;
+                }
+            }
+        }
     }
     bool alt_have[MAX_TITLES] = {0};
     uint8_t alt[MAX_TITLES][16];
@@ -1249,7 +1276,7 @@ static int import_thread(void *arg)
             if (!(ts[t].attr & 0x10) || strlen(ts[t].name) != 8 || *endp || !name_ok(ts[t].name)) {
                 continue;
             }
-            if (g_only_title && id != g_only_title) {
+            if (g_only_n && !only_has(id)) {
                 continue;   /* xbased for Game Vault: only the game being started (xi_start_title) */
             }
             char to[1400], rel[64];
@@ -1766,7 +1793,8 @@ void xi_start(const char *toml, const char *hdd)
     if (!SDL_CompareAndSwapAtomicInt(&g_running, 0, 1)) {
         return;
     }
-    g_only_title = 0;
+    g_only_n = 0;
+    g_disc_n = 0;
     g_extra_game[0] = 0;
     snprintf(g_toml, sizeof(g_toml), "%s", toml);
     snprintf(g_hdd, sizeof(g_hdd), "%s", hdd);
@@ -1778,12 +1806,27 @@ void xi_start(const char *toml, const char *hdd)
     }
 }
 
+int xi_disc_titles(const char *disc, uint32_t *ids, int max)
+{
+    uint8_t (*keys)[16] = malloc((size_t)(max > 0 ? max : 1) * 16);
+    const int n = keys ? xd_disc_titles(disc, ids, keys, max) : 0;
+    free(keys);
+    return n;
+}
+
 void xi_start_title(const char *toml, const char *hdd, uint32_t title_id, const char *disc)
 {
-    if (!SDL_CompareAndSwapAtomicInt(&g_running, 0, 1)) {
+    xi_start_titles(toml, hdd, &title_id, 1, disc);
+}
+
+void xi_start_titles(const char *toml, const char *hdd, const uint32_t *ids, int n, const char *disc)
+{
+    if (n <= 0 || !SDL_CompareAndSwapAtomicInt(&g_running, 0, 1)) {
         return;
     }
-    g_only_title = title_id;
+    g_only_n = n < MAX_ONLY ? n : MAX_ONLY;
+    memcpy(g_only, ids, sizeof(uint32_t) * (size_t)g_only_n);
+    g_disc_n = disc && disc[0] ? xd_disc_titles(disc, g_disc_ids, g_disc_keys, MAX_ONLY) : 0;
     snprintf(g_extra_game, sizeof(g_extra_game), "%s", disc ? disc : "");
     snprintf(g_toml, sizeof(g_toml), "%s", toml);
     snprintf(g_hdd, sizeof(g_hdd), "%s", hdd);
