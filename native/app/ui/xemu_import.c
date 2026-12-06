@@ -2581,6 +2581,59 @@ static void gv_migrate_title(const char *hdd, const GvState *st, uint32_t id, co
     free(k);
 }
 
+/* xemu's Xbox dashboard (SamuraiLegion 12-06: Online › Open the Xbox dashboard said "Not installed" though his
+ * xemu disk has it): xbased runs the dashboard from <hdd>/Partition2 (the C: drive as files), never from xemu's
+ * image. When xbased has no xboxdash.xbe there, xemu's C: partition is copied in, once (a copy that failed half
+ * way leaves no xboxdash.xbe, so the next start tries again). */
+#define C_OFFSET 0x8CA80000ull      /* the C: partition (Partition2) on the disk */
+#define C_SIZE 0x1F400000ull
+
+static void gv_copy_dashboard(const char *hddp, const char *hdd, FILE *log)
+{
+    char dash[1200], part[1200];
+    snprintf(part, sizeof(part), "%s/Partition2", hdd);
+    snprintf(dash, sizeof(dash), "%s/xboxdash.xbe", part);
+    SDL_PathInfo pi;
+    if (SDL_GetPathInfo(dash, &pi)) {
+        return;     /* xbased has a dashboard: kept */
+    }
+    Run *r = calloc(1, sizeof(Run));
+    if (!r) {
+        return;
+    }
+    Disk d;
+    memset(&d, 0, sizeof(d));
+    bool has = false;
+    if (disk_open(&d, hddp) && d.size >= C_OFFSET + C_SIZE && fatx_open(&r->fx, &d, C_OFFSET, C_SIZE)) {
+        int n = 0;
+        FxEntry *e = fatx_list(&r->fx, r->fx.root, &n);
+        for (int i = 0; e && i < n; i++) {
+            if (!(e[i].attr & 0x10) && !SDL_strcasecmp(e[i].name, "xboxdash.xbe")) {
+                has = true;
+            }
+        }
+        free(e);
+        if (has) {
+            copy_tree(r, r->fx.root, part, "C:", 0);
+            if (r->failed) {
+                SDL_RemovePath(dash);
+            }
+            if (log) {
+                fprintf(log, "xemu's Xbox dashboard (its C: drive, %d files) %s%s\n", r->nfiles,
+                        r->failed ? "NOT copied: " : "copied in", r->failed ? r->err : "");
+            }
+            SDL_Log("Game Vault: xemu's Xbox dashboard %s (%d files)", r->failed ? "not copied" : "copied in", r->nfiles);
+        } else if (log) {
+            fprintf(log, "xemu's hard disk has no Xbox dashboard (no xboxdash.xbe on C:)\n");
+        }
+    } else if (log) {
+        fprintf(log, "xemu's hard disk (%s): no C: drive read, the dashboard not brought in\n", hddp);
+    }
+    free(r->fx.fat);
+    disk_close(&d);
+    free(r);
+}
+
 void xi_gv_prepare(const char *tomlp, const char *hdd, const uint32_t *ids, int n, const char *disc)
 {
     uint8_t cert[16];
@@ -2690,6 +2743,10 @@ void xi_gv_prepare(const char *tomlp, const char *hdd, const uint32_t *ids, int 
         }
         disk_close(&d);
         free(area);
+    }
+    /* 2b. xemu's Xbox dashboard, when xbased has none */
+    if (hddp[0]) {
+        gv_copy_dashboard(hddp, hdd, log);
     }
     SDL_free(xe);
     if (log && disc && disc[0]) {
