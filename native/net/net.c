@@ -106,6 +106,31 @@ static void parse_peers(const char *v)
     }
 }
 
+/* fwd=udp:3074,tcp:3074:3075 (a protocol, this machine's port, the Xbox's: the same if left out): nat's port forwards,
+ * as xemu's Port Forwarding, so the players' consoles reach the game (Insignia: UDP 3074); "fwd=" none */
+static void parse_fwd(const char *s)
+{
+    g_net.cfg.nfwd = 0;
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", s);
+    for (char *t = strtok(buf, ", "); t && g_net.cfg.nfwd < 16; t = strtok(NULL, ", ")) {
+        int udp = 1;
+        if (!strncmp(t, "udp:", 4) || !strncmp(t, "tcp:", 4)) {
+            udp = t[0] == 'u';
+            t += 4;
+        }
+        const int h = atoi(t);
+        const char *c = strchr(t, ':');
+        const int g = c ? atoi(c + 1) : h;
+        if (h > 0 && h < 65536 && g > 0 && g < 65536) {
+            const unsigned i = g_net.cfg.nfwd++;
+            g_net.cfg.fwd_udp[i] = (uint8_t)udp;
+            g_net.cfg.fwd_host[i] = (uint16_t)h;
+            g_net.cfg.fwd_guest[i] = (uint16_t)g;
+        }
+    }
+}
+
 bool nc_net_option(const char *arg)
 {
     if (!strncmp(arg, "net=", 4)) {
@@ -152,6 +177,8 @@ bool nc_net_option(const char *arg)
         snprintf(g_net.cfg.kai_host, sizeof(g_net.cfg.kai_host), "%s", buf);
         g_net.cfg.kai_ip = 0;
         parse_ip(buf, &g_net.cfg.kai_ip);       /* else a name, looked up as it connects */
+    } else if (!strncmp(arg, "fwd=", 4)) {
+        parse_fwd(arg + 4);
     } else if (!strncmp(arg, "pcap=", 5)) {
         snprintf(g_net.pcap_path, sizeof(g_net.pcap_path), "%s", arg + 5);
     } else {

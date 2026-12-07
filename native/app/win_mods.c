@@ -55,6 +55,44 @@ static bool opt_has(char **opts, int n, const char *kind, const char *value)
     return false;
 }
 
+/* Game Vault's Patches choice for this game (its link's patches=, kept in XBASED_GVPATCHES: "60fps,widescreen" or
+ * "none"): the same patches as Game Vault's xemu, which come from these files (gv-patches/import_ips.py names them by
+ * the file's name: "60 FPS.ips" is 60fps, the widescreen database's widescreen). Returns whether the kind is chosen. */
+static const char *gv_kind(const char *id)
+{
+    static const struct { const char *start, *kind; } k[] = {
+        {"60 fps", "60fps"}, {"120 fps", "120fps"}, {"widescreen", "widescreen"}, {"480p", "480p"},
+        {"draw distance", "draw-distance"}, {"invert camera", "invert-camera"}, {"force high lod", "high-lod"},
+    };
+    if (!strcmp(id, "widescreen-db")) {
+        return "widescreen";
+    }
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        if (!strncasecmp(id, k[i].start, strlen(k[i].start))) {
+            return k[i].kind;
+        }
+    }
+    return NULL;
+}
+
+static bool gv_chosen(const char *id)
+{
+    const char *list = getenv("XBASED_GVPATCHES"), *kind = gv_kind(id);
+    if (!list || !kind) {
+        return false;
+    }
+    const size_t n = strlen(kind);
+    for (const char *p = list; *p;) {
+        const char *e = strchr(p, ',');
+        const size_t l = e ? (size_t)(e - p) : strlen(p);
+        if (l == n && !strncmp(p, kind, n)) {
+            return true;
+        }
+        p += l + (e ? 1 : 0);
+    }
+    return false;
+}
+
 /* The disc's game key: title ID and certificate version (54430006.6). */
 static bool game_key(int disc_fd, char *key, size_t n)
 {
@@ -632,6 +670,17 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
     /* the files of the mods on first (patches read the files they patch) */
     for (int i = 0; i < n; i++) {
         mods[i].on = opt_has(opts, nopts, "mod", mods[i].id);
+        if (!mods[i].on && (mods[i].ips || mods[i].jmp) && gv_chosen(mods[i].id)) {
+            /* one patch of a kind (a 60 FPS .ips, not also each release's .jmp of the same) */
+            bool have = false;
+            for (int j = 0; j < i; j++) {
+                have |= mods[j].on && gv_kind(mods[j].id) && !strcmp(gv_kind(mods[j].id), gv_kind(mods[i].id));
+            }
+            mods[i].on = !have;
+            if (mods[i].on) {
+                nc_log("xbased-mods", "%s mod %s: on (Game Vault's Patches: %s)", key, mods[i].id, gv_kind(mods[i].id));
+            }
+        }
         snprintf(mods[i].name, sizeof(mods[i].name), "%s", mods[i].id);
         mods[i].refresh = 0;
         on += mods[i].on;
@@ -716,7 +765,7 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
     }
     free(xbe);
     if (have_ws) {
-        const bool won = opt_has(opts, nopts, "mod", "widescreen-db");
+        const bool won = opt_has(opts, nopts, "mod", "widescreen-db") || gv_chosen("widescreen-db");
         const int hits = widescreen_patches(out, disc_fd, &ws, "widescreen-db", won);
         on += won;
         nc_log("xbased-mods", "%s widescreen database: %d of its %d patterns' matches in default.xbe: %s", key, hits,

@@ -147,6 +147,15 @@ static bool nat_init(void)
     char b[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &dns, b, sizeof(b));
     nc_log("xbased-native-net", "nat: libslirp %s, 10.0.2.0/24, DNS %s", slirp_version_string(), b);
+    /* the port forwards (fwd=): the other players' packets to this machine's port reach the Xbox's, and stay open
+     * (an unforwarded game's port is closed again after a quiet moment: the online game drops) */
+    struct in_addr any = { .s_addr = 0 }, guest;
+    inet_pton(AF_INET, "10.0.2.15", &guest);
+    for (unsigned i = 0; i < c->nfwd; i++) {
+        const int r = slirp_add_hostfwd(g_nat.slirp, c->fwd_udp[i], any, c->fwd_host[i], guest, c->fwd_guest[i]);
+        nc_log("xbased-native-net", "nat: forward %s %u -> Xbox %u%s", c->fwd_udp[i] ? "UDP" : "TCP", c->fwd_host[i],
+               c->fwd_guest[i], r < 0 ? ": FAILED (the port is taken?)" : "");
+    }
     return true;
 }
 

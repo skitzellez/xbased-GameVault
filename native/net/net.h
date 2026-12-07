@@ -122,6 +122,10 @@ typedef struct NcNetConfig {
     char kai_host[64];                  /* as given, "" none */
     uint32_t kai_ip;                    /* network order, 0: kai_host is a name */
     uint16_t kai_port;
+    unsigned nfwd;                      /* nat's port forwards (fwd=), as xemu's Port Forwarding */
+    uint8_t fwd_udp[16];                /* 1 UDP, 0 TCP */
+    uint16_t fwd_host[16];              /* this machine's port */
+    uint16_t fwd_guest[16];             /* the Xbox's */
 } NcNetConfig;
 const NcNetConfig *nc_net_config(void);
 

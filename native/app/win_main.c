@@ -462,6 +462,10 @@ void gv_link_poll(void)
         return;
     }
     gv_query(u, "launchOnExit", back, sizeof(back));
+    /* Game Vault's Patches choice for the game (60fps,widescreen / none: win_mods.c) */
+    char patches[256];
+    gv_query(u, "patches", patches, sizeof(patches));
+    SetEnvironmentVariableA("XBASED_GVPATCHES", patches[0] ? patches : NULL);
     char toml[1100];
     gv_query(u, "xemutoml", toml, sizeof(toml));
     SetEnvironmentVariableA("XBASED_GVTOML", toml[0] ? toml : NULL);
@@ -583,6 +587,14 @@ static void gv_net_default(void)
         cfg_set(&c, "net", "nat");
         if (cfg_save(&c)) {
             nc_log("xbased-app", "Game Vault: network set to Insignia (net=nat), none chosen before");
+        }
+    }
+    /* Xbox Live's port forwarded (UDP 3074), as players set it in xemu for Insignia (RobotsWake 12-06: Halo 2 online
+     * kept dropping); a fwd= of the player's own (even "fwd=" none) is kept */
+    if (!cfg_get(&c, "fwd")) {
+        cfg_set(&c, "fwd", "udp:3074");
+        if (cfg_save(&c)) {
+            nc_log("xbased-app", "Game Vault: UDP 3074 forwarded (fwd=udp:3074), none chosen before");
         }
     }
 }
@@ -3012,6 +3024,21 @@ int main(int argc, char *argv[])
             snprintf(g_reload_tmp, sizeof(g_reload_tmp), "%s", ls);
         }
     }
+#ifdef _WIN32
+    {
+        /* Game Vault's widescreen patch on: the console set to widescreen too (the game draws 16:9 only then), and
+         * the picture 16:9, as Game Vault's xemu does */
+        const char *gp = getenv("XBASED_GVPATCHES");
+        if (!g_online && gp && strstr(gp, "widescreen")) {
+            const int64_t had = opt.video;
+            opt.video = (opt.video >= 0 ? opt.video : (int64_t)(NC_VIDEO_480P | NC_VIDEO_720P)) | NC_VIDEO_WIDESCREEN;
+            if (had != opt.video) {
+                nc_options_apply(&opt);
+                nc_log("xbased-app", "Game Vault: widescreen patch on, the console set to widescreen");
+            }
+        }
+    }
+#endif
     nc_present_set_widescreen(opt.video >= 0 && (opt.video & NC_VIDEO_WIDESCREEN));
     nc_log("xbased-app", "native core: disc %s, hdd %s%s", g_disc, hdd, opt.uncap ? ", frame rate uncapped" : "");
 
