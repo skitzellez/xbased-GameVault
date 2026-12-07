@@ -303,8 +303,57 @@ static bool tables_write_all(Node *dir, uint8_t *meta)
     return true;
 }
 
-/* The folder of an open file: its path, from the descriptor */
+/* The last game folder's default.xbe nc_fold_xbe_path named: the folder
+ * itself when the descriptor's own path can't be read back (on the Xbox,
+ * D:\DevelopmentFiles\... came back as a path its folder couldn't be
+ * opened from, and the game "isn't an Xbox disc") */
+static char g_last_xbe[1024];
+
+static bool dir_of(const char *path, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s", path);
+    char *slash = strrchr(out, '/'), *bs = strrchr(out, '\\');
+    if (bs > slash) {
+        slash = bs;
+    }
+    if (!slash) {
+        return false;
+    }
+    *slash = 0;
+    return true;
+}
+
+static bool dir_readable(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (d) {
+        closedir(d);
+    }
+    return d != NULL;
+}
+
+static bool fd_dir_os(int fd, char *out, size_t cap);
+
+/* The folder of an open file: its path, from the descriptor (else the
+ * folder nc_fold_xbe_path named last) */
 static bool fd_dir(int fd, char *out, size_t cap)
+{
+    const bool os = fd_dir_os(fd, out, cap);
+    if (os && dir_readable(out)) {
+        return true;
+    }
+    char last[1024];
+    if (g_last_xbe[0] && dir_of(g_last_xbe, last, sizeof(last)) && dir_readable(last)) {
+        nc_log("xbased-native", "disc: the game folder from its path %s (the file's own: %s)", last,
+               os ? out : "none");
+        snprintf(out, cap, "%s", last);
+        return true;
+    }
+    nc_log("xbased-native", "disc: the game folder's path %s can't be opened", os ? out : "(none)");
+    return false;
+}
+
+static bool fd_dir_os(int fd, char *out, size_t cap)
 {
 #ifdef _WIN32
     HANDLE h = (HANDLE)_get_osfhandle(fd);
@@ -604,5 +653,6 @@ bool nc_fold_xbe_path(const char *path, char *out, size_t cap)
         snprintf(p, sizeof(p), "%s", path);
     }
     snprintf(out, cap, "%s", p);
+    snprintf(g_last_xbe, sizeof(g_last_xbe), "%s", p);
     return true;
 }
