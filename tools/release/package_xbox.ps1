@@ -26,7 +26,7 @@ $makeappx = $kit.FullName
 $signtool = Join-Path $kit.DirectoryName "signtool.exe"
 $manifest = Join-Path $Build "AppxManifest.xml"
 if (-not (Test-Path $manifest)) { throw "no AppxManifest.xml in $Build (a build with -DXBASED_UWP=ON)" }
-if ((Select-String -Path $manifest -Pattern "Version=`"$([regex]::Escape($Version)).9`"" -Quiet) -ne $true) {
+if ((Select-String -Path $manifest -Pattern "Version=`"$([regex]::Escape($Version)).11`"" -Quiet) -ne $true) {
     throw "the build's manifest isn't version $Version (build it again)"
 }
 foreach ($f in "SDL3.dll", "vulkan_dzn.dll", "dxil.dll") {
