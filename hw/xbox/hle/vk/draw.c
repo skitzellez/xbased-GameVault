@@ -2006,12 +2006,17 @@ static uint32_t sampler_index(const uint32_t *tss, uint32_t lod_down, bool d16)
     const float lim = g_hvk.caps.max_lod_bias;
     bias = MAX(MIN(bias, lim), -lim);
     /* Without format-less custom border colours for every sampler, or any:
-     * the nearest of Vulkan's three */
+     * the nearest of Vulkan's three. Transparent white (0x00FFFFFF), which
+     * none of them is, as opaque white: its colour, not its alpha. Halo 2's
+     * player shadows are a 128x128 texture projected around the player with
+     * that border and multiplied over the ground; as transparent black (the
+     * Xbox Series consoles' driver has no custom border colours) everything
+     * past the texture's square went dark, a box around each player. */
     VkBorderColor border = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
     if (!g_hvk.caps.cbc_any) {
         const float *f = cbc.customBorderColor.float32;
         border = d16 ? (f[0] < 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE) :
-                 f[3] < 0.5f ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK :
+                 f[3] < 0.5f && f[0] + f[1] + f[2] < 2.9f ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK :
                  f[0] + f[1] + f[2] < 1.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK :
                                              VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
     }
