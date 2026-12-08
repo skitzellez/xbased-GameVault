@@ -3363,6 +3363,31 @@ int main(int argc, char *argv[])
             }
         }
         update_pads(focused);
+        /* Game Vault 12-08 (bizzle6791 10-28: one combo back to Game Vault in
+         * every emulator): Menu + LB + RB without View, held 2 s, in a game
+         * Game Vault started: back to it (as the in-game menu's Close) */
+        if (gv_return()) {
+            static Uint64 quick_since;
+            bool held = false;
+            for (int i = 0; i < 4; i++) {
+                SDL_Gamepad *q = g_pads[i];
+                if (q && SDL_GetGamepadButton(q, SDL_GAMEPAD_BUTTON_START) &&
+                    SDL_GetGamepadButton(q, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) &&
+                    SDL_GetGamepadButton(q, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) &&
+                    !SDL_GetGamepadButton(q, SDL_GAMEPAD_BUTTON_BACK)) {
+                    held = true;
+                }
+            }
+            const Uint64 now_q = SDL_GetTicks();
+            if (!held) {
+                quick_since = 0;
+            } else if (!quick_since) {
+                quick_since = now_q;
+            } else if (now_q - quick_since > 2000) {
+                nc_log("xbased-app", "Menu + LB + RB held 2 s: back to Game Vault");
+                close_xbased(win);
+            }
+        }
         state_request_poll();
 
         /* the GPU can't draw the game (no Vulkan device, a driver lacking
