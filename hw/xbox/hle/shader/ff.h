@@ -302,6 +302,22 @@ static inline const char *hle_push_glsl(void)
     "  float wDepth = clamp(wN, 0.0, 1.0);\n"
 #define HLE_WBUF_STORE_GLSL "  gl_FragDepth = wDepth;\n"
 
+/* A transparent white border (0x00FFFFFF) where the device has no custom
+ * border colours (Xbox Series' driver): the stage's sampler has a transparent
+ * black one and pc.tex's top bit (draw.c sampler_index HLE_SMP_BORDER_WHITE)
+ * asks for the white this adds back, by how much of the filtered sample lies
+ * outside the texture (bilinear: 1 a texel past the edge, 0 a half texel
+ * in). The alpha stays 0 there, as the console's. Halo 2's player shadows
+ * are a 128x128 texture with it, projected around each player: as black,
+ * the ground past its square went dark, a box around the player. */
+#define HLE_BORDER_WHITE_GLSL \
+    "vec4 bwhite(uint s, uint ti, vec2 uv, vec4 c) {\n" \
+    "  if ((pc.tex[s] & 0x80000000u) == 0u) return c;\n" \
+    "  vec2 z = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0)), p = uv * z;\n" \
+    "  vec2 w = clamp(min(p + 0.5, z + 0.5 - p), 0.0, 1.0);\n" \
+    "  return vec4(c.rgb + (1.0 - w.x * w.y), c.a);\n" \
+    "}\n"
+
 /* NV2A's projective texture division: coordinates times 1/q, with 1/0 the
  * largest float and 0 times it 0, so q = 0 projects (0, 0, 0) to 0, never
  * NaN. NGB writes oT0 = 0 to turn far shadow receivers' lookups off (lit);

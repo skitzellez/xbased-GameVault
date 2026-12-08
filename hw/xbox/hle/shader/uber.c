@@ -508,6 +508,7 @@ static const char k_fs_head[] =
     "uint cw(uint i) { return u[i >> 2][i & 3u]; }\n"
     "vec4 col(uint c) { return unpackUnorm4x8(c).zyxw; }\n"
     HLE_NVPROJ_GLSL
+    HLE_BORDER_WHITE_GLSL
     HLE_NVRECT_GLSL
     HLE_UNSNAP_GLSL
     "uint gVb;\n"                       /* the key's vol (HLE_PSH_RECT, HLE_PSH_RECT4) */
@@ -526,12 +527,12 @@ static const char k_fs_head[] =
     "}\n"
     /* psh.c samp: Xbox linear textures by texel coordinates */
     "vec4 samp(uint s, vec2 uv) {\n"
-    "  uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n"
+    "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x7FFFu;\n"
     "  uv = rect(s, uv);\n"
     "  if ((pc.flags & (1u << s)) != 0u)\n"
     "    uv /= vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0)) /\n"
     "          ((pc.flags & (256u << s)) != 0u ? float(pc.flags >> 24) : 1.0);\n"
-    "  return texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv);\n"
+    "  return bwhite(s, ti, uv, texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv));\n"
     "}\n"
     /* psh.c sfun: the signed channels converted, then filtered */
     "vec4 sgn4(vec4 c) {\n"
@@ -553,7 +554,7 @@ static const char k_fs_head[] =
     "  return vec4(bil(c[0], w), bil(c[1], w), bil(c[2], w), bil(c[3], w));\n"
     "}\n"
     "vec4 samps(uint s, vec2 uv, vec4 f, bvec4 m, bool pt) {\n"
-    "  uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n"
+    "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x7FFFu;\n"
     "  uv = rect(s, uv);\n"
     "  if ((pc.flags & (1u << s)) != 0u)\n"
     "    uv /= vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0)) /\n"
@@ -593,12 +594,12 @@ static const char k_fs_head[] =
     "  return mix(v, v - 256.0, greaterThanEqual(v, vec2(128.0))) / 127.0;\n"
     "}\n"
     "vec4 samp3(uint s, vec3 uvw) {\n"
-    "  uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n"
+    "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x7FFFu;\n"
     "  return texture(sampler3D(uTex3D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uvw);\n"
     "}\n"
     "vec4 sampc(uint s, vec3 dir) {\n"
     "  if (dir == vec3(0.0)) return vec4(0.0, 0.0, 0.0, 1.0);\n"
-    "  uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n"
+    "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x7FFFu;\n"
     "  return texture(samplerCube(uTexCube[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), dir);\n"
     "}\n"
     /* psh.c: the other kind of texture than a mode fetches (HLE_PSH_TKIND) */
@@ -609,7 +610,7 @@ static const char k_fs_head[] =
     "  return vec2(d.z > 0.0 ? d.x : -d.x, d.y) / a.z;\n"
     "}\n"
     "vec4 samp2(uint s, vec2 uv) {\n"
-    "  uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n"
+    "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x7FFFu;\n"
     "  return texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv);\n"
     "}\n"
     /* a shadow buffer (psh.c shadow_sample): the stored depth against r by the
@@ -617,7 +618,7 @@ static const char k_fs_head[] =
     "vec4 shsamp(uint s, vec4 tc, bool p3, uint shw) {\n"
     "  uint fn = (shw >> 4) & 7u, fmt = (shw >> (8u + 2u * s)) & 3u;\n"
     "  if (fn == 0u || fn == 7u) return vec4(fn != 0u ? 1.0 : 0.0);\n"
-    "  uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n"
+    "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x7FFFu;\n"
     "  vec3 pq = nvproj(tc);\n"
     "  vec2 uv = pq.xy;\n"
     "  vec2 sz = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0));\n"
@@ -808,7 +809,7 @@ static const char k_fs_main[] =
     "    } else if (m == 13u) t = tk ? samp2(s, vec2(dt1, dt2)) : samp3(s, vec3(dt1, dt2, dt3));\n"
     "    else if (m == 15u || m == 16u) {\n"
     "      vec4 ti = gTR(ins);\n"
-    "      uint xi = pc.tex[s] & 0xFFFFu, xs = pc.tex[s] >> 16;\n"
+    "      uint xi = pc.tex[s] & 0xFFFFu, xs = (pc.tex[s] >> 16) & 0x7FFFu;\n"
     "      t = texture(sampler2D(uTex2D[nonuniformEXT(xi)], uSmp[nonuniformEXT(xs)]), m == 15u ? ti.ar : ti.gb);\n"
     "    } else if (m == 17u) t = vec4(0.0);\n"
     "    else if (m == 8u || m == 10u) t = samp(s, nvproj(tc).xy);\n"
