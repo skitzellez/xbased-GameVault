@@ -626,6 +626,12 @@ static bool gv_return(void)
     fflush(NULL);
     return SDL_WinRTLaunchUriWait(back, 3000);
 }
+
+/* a game Game Vault started (its link back kept): only asked, nothing opened */
+static bool gv_started(void)
+{
+    return GetEnvironmentVariableA("XBASED_GVRET", NULL, 0) > 0;
+}
 #endif
 
 #ifdef XBASED_UWP
@@ -3470,7 +3476,8 @@ int main(int argc, char *argv[])
         /* Game Vault 12-08 (bizzle6791 10-28: one combo back to Game Vault in
          * every emulator): Menu + LB + RB without View, held 2 s, in a game
          * Game Vault started: back to it (as the in-game menu's Close) */
-        if (gv_return()) {
+#ifdef XBASED_UWP
+        if (gv_started()) {
             static Uint64 quick_since;
             bool held = false;
             for (int i = 0; i < 4; i++) {
@@ -3492,6 +3499,7 @@ int main(int argc, char *argv[])
                 close_xbased(win);
             }
         }
+#endif
         state_request_poll();
 
         /* the GPU can't draw the game (no Vulkan device, a driver lacking
