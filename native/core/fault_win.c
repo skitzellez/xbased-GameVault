@@ -68,7 +68,8 @@ static LONG CALLBACK on_exception(PEXCEPTION_POINTERS ep)
 static LONG WINAPI on_crash(PEXCEPTION_POINTERS ep)
 {
     const EXCEPTION_RECORD *er = ep->ExceptionRecord;
-    HMODULE self = GetModuleHandleW(NULL);
+    extern IMAGE_DOS_HEADER __ImageBase;
+    HMODULE self = (HMODULE)&__ImageBase;     /* this module (also when it is not the .exe) */
     CONTEXT c = *ep->ContextRecord;
     if (nc_crash_hook) {
         nc_crash_hook();                /* a driver crash in a shader build: noted (precision.h) */
@@ -116,6 +117,12 @@ void nc_core_fault_install(NcCore *c)
         handler = AddVectoredExceptionHandler(1, on_exception);
 #ifdef _WIN32
         SetUnhandledExceptionFilter(on_crash);
+#ifdef XBASED_UWP
+        {
+            extern void xb_gv_use_crash_filter(LONG(WINAPI * filter)(EXCEPTION_POINTERS *));
+            xb_gv_use_crash_filter(on_crash);
+        }
+#endif
 #endif
     }
 }

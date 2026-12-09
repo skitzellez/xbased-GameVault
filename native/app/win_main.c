@@ -619,11 +619,77 @@ static bool gv_return(void)
 }
 #endif
 
+#ifdef XBASED_UWP
+/* A launcher in the package may start xbased from this module (xbased_top_main,
+ * beside main) and pass this table. */
+typedef struct {
+    uint32_t size, version;
+    void (*log)(const wchar_t *line);
+    const char *(*av_version_info)(void);
+    const wchar_t *local_folder;
+    uint8_t *top_base;
+    uint64_t top_size;
+    const wchar_t *top_version;
+    const wchar_t *top_from;
+    void (*mark_good)(void);
+    void (*set_crash_filter)(long (*filter)(void *exception_pointers));
+} XbBaseApi;
+static const XbBaseApi *g_gv_base;
+
+/* how the last run ended (LocalState\\run_state.txt): running, closed, suspended or crashed */
+static void gv_run_state(const char *state)
+{
+    if (!g_gv_base || !g_gv_base->local_folder) {
+        return;
+    }
+    wchar_t path[MAX_PATH * 2];
+    _snwprintf(path, MAX_PATH * 2, L"%ls\\run_state.txt", g_gv_base->local_folder);
+    path[MAX_PATH * 2 - 1] = 0;
+    HANDLE f = CreateFile2(path, GENERIC_WRITE, 0, CREATE_ALWAYS, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    DWORD written = 0;
+    WriteFile(f, state, (DWORD)strlen(state), &written, NULL);
+    FlushFileBuffers(f);
+    CloseHandle(f);
+}
+
+/* core/fault_win.c's crash filter: Windows skips a filter in this module when
+ * the launcher loaded it, so the launcher's own filter calls it */
+static LONG(WINAPI *g_gv_crash)(EXCEPTION_POINTERS *);
+static long gv_crash_filter(void *ep)
+{
+    gv_run_state("crashed");
+    return g_gv_crash ? g_gv_crash((EXCEPTION_POINTERS *)ep) : EXCEPTION_CONTINUE_SEARCH;
+}
+
+void xb_gv_use_crash_filter(LONG(WINAPI *filter)(EXCEPTION_POINTERS *))
+{
+    g_gv_crash = filter;
+    if (g_gv_base && g_gv_base->version >= 2 && g_gv_base->set_crash_filter) {
+        g_gv_base->set_crash_filter(gv_crash_filter);
+    }
+}
+
+static bool SDLCALL gv_lifecycle(void *data, SDL_Event *e)
+{
+    (void)data;
+    if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+        gv_run_state("suspended");
+    } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        gv_run_state("running");
+    }
+    return true;
+}
+#endif
+
 static _Noreturn void exit_now(int code)
 {
     saves_finish();         /* a savestate being written: whole first */
     paused_note();
 #ifdef XBASED_UWP
+    gv_run_state("closed");
     dash_save_wait();       /* the settings the in-game menu saved: written */
     /* one process for all (uwp.h): back to the dashboard is the app started
      * again with no game; closed (the console's Quit, xbased's Quit), the
@@ -2680,6 +2746,34 @@ int main(int argc, char *argv[])
     return SDL_RunApp(g_uwp_argc, g_uwp_argv, uwp_app_main, NULL);
 }
 
+static DWORD WINAPI gv_mark_good(void *unused)
+{
+    (void)unused;
+    Sleep(45000);
+    g_gv_base->mark_good();
+    return 0;
+}
+
+__declspec(dllexport) int xbased_top_main(const XbBaseApi *api)
+{
+    static char exe[] = "xbased.exe";
+    static char *argv[] = {exe, NULL};
+    g_gv_base = api;
+    if (api->version >= 2) {
+        gv_run_state("running");
+        if (api->set_crash_filter) {
+            api->set_crash_filter(gv_crash_filter);
+        }
+        if (api->mark_good) {
+            HANDLE t = CreateThread(NULL, 0, gv_mark_good, NULL, 0, NULL);
+            if (t) {
+                CloseHandle(t);
+            }
+        }
+    }
+    return main(1, argv);
+}
+
 static int xb_main(int argc, char *argv[])
 #else
 int main(int argc, char *argv[])
@@ -2774,6 +2868,7 @@ int main(int argc, char *argv[])
         return 1;
     }
 #ifdef XBASED_UWP
+    SDL_AddEventWatch(gv_lifecycle, NULL);
     /* the app's activation comes as an event: SDL activates its CoreWindow
      * (the console's splash screen goes) only as events are taken. Taken
      * here, before anything waits (the dashboard's sound device opening
