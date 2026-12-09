@@ -469,6 +469,15 @@ void gv_link_poll(void)
     char toml[1100];
     gv_query(u, "xemutoml", toml, sizeof(toml));
     SetEnvironmentVariableA("XBASED_GVTOML", toml[0] ? toml : NULL);
+    /* (tests on a console: autocmd=1 reads scripted inputs from auto_cmd.txt in the data folder as it grows, win_auto.c;
+     * pictures in its shots folder. Game Vault never sends it) */
+    char ac[8], acp[MAX_PATH + 32];
+    if (gv_query(u, "autocmd", ac, sizeof(ac)) && ac[0] == '1') {
+        snprintf(acp, sizeof(acp), "%sauto_cmd.txt", g_data_dir);
+        SetEnvironmentVariableA("XBASED_AUTO_CMD", acp);
+        snprintf(acp, sizeof(acp), "%sshots", g_data_dir);
+        SetEnvironmentVariableA("XBASED_AUTO_DIR", acp);
+    }
     nc_log("xbased-app", "Game Vault: %s", disc);
     SetEnvironmentVariableA("XBASED_GVRET", back[0] ? back : NULL);
     SetEnvironmentVariableA("XBASED_GVLINK", u);

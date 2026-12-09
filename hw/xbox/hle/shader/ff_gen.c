@@ -503,7 +503,7 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
     if (k->wbuf) {
         put(&b, HLE_WBUF_IN_GLSL);
     }
-    put(&b, "layout(location = 0) out vec4 oColor;\n" HLE_NVPROJ_GLSL "%s", k->two_d ? HLE_UNSNAP_GLSL : "");
+    put(&b, "layout(location = 0) out vec4 oColor;\n" HLE_NVPROJ_GLSL HLE_BORDER_WHITE_GLSL "%s", k->two_d ? HLE_UNSNAP_GLSL : "");
     if (k->sblend || k->fbfetch) {
         put(&b, "layout(input_attachment_index = 0, set = 2, binding = 0) "
                 "uniform subpassInput uFb;\n");
@@ -543,8 +543,9 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
                     s, s, 1u << s, s, s, 256u << s);
             }
             put(&b, "  vec4 t%u = texture(sampler2D(uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], "
-                    "uSmp[nonuniformEXT(pc.tex[%u] >> 16)]), uv%u);\n",
+                    "uSmp[nonuniformEXT((pc.tex[%u] >> 16) & 0x7FFFu)]), uv%u);\n",
                 s, s, s, s);
+            put(&b, "  t%u = bwhite(%uu, pc.tex[%u] & 0xFFFFu, uv%u, t%u);\n", s, s, s, s, s);
             if (st->alpha_kill) {               /* D3DTSS_ALPHAKILL */
                 put(&b, "  if (t%u.a == 0.0) discard;\n", s);
             }

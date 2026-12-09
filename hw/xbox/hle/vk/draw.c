@@ -1937,7 +1937,7 @@ static VkSamplerAddressMode addr_mode(uint32_t a)
  * source surface's resolution scale over the target's, as log2 in 1/16ths);
  * d16: the stage's texture a D16 shadow buffer (shadow_fmt 2), whose border
  * is a depth word. */
-static uint32_t sampler_index(const uint32_t *tss, uint32_t lod_down, bool d16)
+static uint32_t sampler_index_of(const uint32_t *tss, uint32_t lod_down, bool d16)
 {
     uint32_t base = MIN(tss[TSS_MAXMIPLEVEL], 15u);
     uint64_t key = (uint64_t)(tss[TSS_ADDRESSU] & 7) | (uint64_t)(tss[TSS_ADDRESSV] & 7) << 3 |
@@ -2063,6 +2063,30 @@ static uint32_t sampler_index(const uint32_t *tss, uint32_t lod_down, bool d16)
         T.vkUpdateDescriptorSets(g_hvk.dev, 1, &w, 0, NULL);
     }
     return i;
+}
+
+/* A stage's sampler, as pc.tex's top half has it: its index, and the top bit
+ * (HLE_SMP_BORDER_WHITE, of pc.tex) where its border is a transparent white
+ * the device can't make (no custom border colours, the Xbox Series' driver):
+ * its sampler's transparent black border, and the shaders' bwhite (ff.h
+ * HLE_BORDER_WHITE_GLSL) adds the white past the texture's edges, the alpha
+ * kept. As opaque white instead (1.2.30.12) the alpha was 1 there too. */
+#define HLE_SMP_BORDER_WHITE 0x8000u
+static uint32_t sampler_index(const uint32_t *tss, uint32_t lod_down, bool d16)
+{
+    const uint32_t i = sampler_index_of(tss, lod_down, d16);
+    const uint32_t bc = tss[TSS_BORDERCOLOR];
+    const bool white = !g_hvk.caps.cbc_any && !d16 && (bc >> 24) < 0x80u && (bc & 0xFFFFFFu) == 0xFFFFFFu &&
+                       (tss[TSS_ADDRESSU] & 7) == 4 && (tss[TSS_ADDRESSV] & 7) == 4;
+    if (white) {
+        static bool told;
+        if (!told) {
+            told = true;
+            hle_log("xbased-hle-back", "samplers: a transparent white border, made in the shaders "
+                    "(no custom border colours)");
+        }
+    }
+    return i | (white ? HLE_SMP_BORDER_WHITE : 0);
 }
 
 /* ---- pipelines ----------------------------------------------------------------- */
@@ -5346,10 +5370,10 @@ static void fixed_bind(VkCommandBuffer cb, HleFfPush *pc)
     FixedKey k;
     memset(&k, 0, sizeof(k));
     for (unsigned s = 0; s < HLE_FF_STAGES; s++) {
-        uint32_t slot = pc->tex[s] & 0xFFFFu, smp = pc->tex[s] >> 16;
+        uint32_t slot = pc->tex[s] & 0xFFFFu, smp = (pc->tex[s] >> 16) & 0x7FFFu;
         k.img[s] = g_dr.mirror[MIN(slot, HLE_MAX_IMAGES - 1u)];
         k.smp[s] = g_dr.smp[smp < g_dr.nsmp ? smp : 0].s;
-        pc->tex[s] = s | (1u + s) << 16;
+        pc->tex[s] = s | (1u + s) << 16 | (pc->tex[s] & 0x80000000u);   /* HLE_SMP_BORDER_WHITE kept */
     }
     VkDescriptorSet set = fixed_set(&k);
     if (set && (!g_rec.valid || g_rec.set0 != set)) {
