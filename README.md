@@ -468,7 +468,7 @@ xbased builds with clang and CMake on Windows (MSYS2 CLANG64) and on Linux.
   code (CC0).
 - SDL3, Zydis, libslirp, libchdr, xxHash, volk, Vulkan Memory Allocator, glslang,
   SPIRV-Reflect and the other components are listed in [LICENSE](LICENSE).
-- On the Xbox, [SDL3-uwp](https://github.com/XboxEmulationHub/SDL3-uwp) runs
+- On the Xbox, [SDL3-uwp](https://github.com/XboxEmulationHub/SDL3-uwp) by SternXD (XboxEmulationHub) runs
   SDL3 as a console app, and [Mesa](https://mesa3d.org)'s Dozen
   runs the Vulkan renderer over Direct3D 12.
 
