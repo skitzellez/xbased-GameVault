@@ -367,7 +367,7 @@ static bool dir_readable(const char *dir)
 }
 
 /* An open file's path, from the descriptor */
-static bool fd_path(int fd, char *out, size_t cap)
+static bool fd_path_os(int fd, char *out, size_t cap)
 {
 #ifdef _WIN32
     HANDLE h = (HANDLE)_get_osfhandle(fd);
@@ -395,6 +395,38 @@ static bool fd_path(int fd, char *out, size_t cap)
     out[n] = 0;
 #endif
     return true;
+}
+
+/* Game Vault: the disc's path as the app was given it (nc_fold_note_disc).
+ * On the Xbox a file's path from its handle can't be had or opened again
+ * (as for the game folders, fd_dir), so a Chihiro GD-ROM (.chd, .gdi, .cue)
+ * went for an Xbox disc: "no XDVDFS volume found", boot failed (Ghost Squad,
+ * Series X, 12-10). */
+static char g_disc_named[1024];
+
+void nc_fold_note_disc(const char *path)
+{
+    snprintf(g_disc_named, sizeof(g_disc_named), "%s", path ? path : "");
+}
+
+static bool same_file_size(int fd, const char *path)
+{
+    struct stat a, b;
+    return fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_size == b.st_size;
+}
+
+/* An open file's path: from the descriptor, else the disc's path the app
+ * named (the same size: that file) */
+static bool fd_path(int fd, char *out, size_t cap)
+{
+    if (fd_path_os(fd, out, cap) && same_file_size(fd, out)) {
+        return true;
+    }
+    if (g_disc_named[0] && same_file_size(fd, g_disc_named)) {
+        snprintf(out, cap, "%s", g_disc_named);
+        return true;
+    }
+    return false;
 }
 
 /* The folder of an open file, from its descriptor */

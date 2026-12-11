@@ -21,6 +21,9 @@ extern "C" {
  * through it. False: not an XBE (a disc image), or a folder that can't be
  * read. */
 bool nc_fold_attach(int fd);
+/* Game Vault: the disc's path as the app was given it, for nc_fold_attach where a
+ * descriptor's own path can't be read back (the Xbox) */
+void nc_fold_note_disc(const char *path);
 void nc_fold_detach(int fd);
 /* fd registered as a folder */
 bool nc_fold_is(int fd);

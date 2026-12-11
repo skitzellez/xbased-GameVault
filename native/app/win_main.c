@@ -3858,6 +3858,7 @@ int main(int argc, char *argv[])
         }
         /* an extracted game: its folder (or default.xbe) read as the disc it makes */
         char xbe[MAX_PATH * 2];
+        nc_fold_note_disc(g_disc);  /* Game Vault: a Chihiro GD-ROM's path, where its handle's can't be read */
         g_disc_fd = open(nc_fold_xbe_path(g_disc, xbe, sizeof(xbe)) ? xbe : g_disc, O_RDONLY | O_BINARY);
         if (g_disc_fd < 0) {
             nc_log("xbased-app", "can't open the disc %s", g_disc);
