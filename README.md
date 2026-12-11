@@ -43,6 +43,16 @@ Game Vault plays original Xbox games with xemu. This app adds a second choice, x
 - Games on a network share are copied to the console first.
 - Pick **Xemu** again to go back.
 
+## 🕹️ Sega Chihiro arcade games
+
+xbased plays the Chihiro games crazyriddler added in xbased 1.3.0: Ghost Squad, The House of the Dead III, Virtua Cop 3, OutRun 2, OutRun 2 Special Tours, Crazy Taxi High Roller, Ollie King and Wangan Midnight Maximum Tune 1 and 2. Game Vault starts them in xbased whichever Xbox emulator you picked.
+
+| | |
+|---|---|
+| **1** | Put the game's MAME zip on your USB drive, for example `ghostsqu.zip`. It holds the game's key. |
+| **2** | Next to it, make a folder with the same name (`ghostsqu`) and put the disc image in it (`.chd`, `.gdi` or `.cue`). Unzip it first if it came zipped. |
+| **3** | Start it from the ARCADE tab. Back puts in a coin, the right stick aims and RT fires. |
+
 ## 🙏 Credits
 
 - **xbased** by [crazyriddler](https://github.com/crazyriddler/xbased) and its contributors (GPL-3.0). This repository is a fork with the changes Game Vault needs: start from Game Vault's link, return to it, read its games folder, bring xemu saves along.
