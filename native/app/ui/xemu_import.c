@@ -3028,7 +3028,7 @@ static void gv_copy_dashboard(const char *hddp, const char *hdd, FILE *log)
     Disk d;
     memset(&d, 0, sizeof(d));
     bool has = false;
-    if (disk_open(&d, hddp) && d.size >= C_OFFSET + C_SIZE && fatx_open(&r->fx, &d, C_OFFSET, C_SIZE)) {
+    if (disk_open(&d, hddp) && d.size >= C_OFFSET + C_SIZE && fatx_open(&r->fx, &d, C_OFFSET, C_SIZE, 512)) {
         int n = 0;
         FxEntry *e = fatx_list(&r->fx, r->fx.root, &n);
         for (int i = 0; e && i < n; i++) {
