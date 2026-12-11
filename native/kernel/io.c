@@ -13,6 +13,7 @@
  * caller's thread, a completion port's packet to its port.
  */
 #include "native/kernel/kernel.h"
+#include "native/arcade/chihiro.h"
 #include "native/core/irq.h"
 #include "native/core/xdvdfs.h"
 
@@ -69,7 +70,11 @@
 
 #define DISC_TIME 0x01C0739BEB8F8000ull /* 2001-01-01 */
 
-enum FileKind { F_DISC, F_HOST, F_VOLUME, F_LINK };
+/* F_MBCOM: a Chihiro's media board communication area (\??\mbcom:), its
+ * offsets the board's registers and mailboxes (arcade/chihiro.c) */
+enum FileKind { F_DISC, F_HOST, F_VOLUME, F_LINK, F_MBCOM };
+#define DEV_MBCOM (-3)
+#define MBCOM_DEVICE "\\Device\\MediaBoard\\Partition1"
 struct DirEntry;
 
 typedef struct NcFile {
@@ -420,11 +425,17 @@ static bool canon(const char *in, char *out, size_t cap)
 }
 
 /* Which device a canonical path is on: -1 the disc, 0..9 a partition,
- * PART_MU the memory unit, -2 unknown. rel receives the path inside the
- * device ("" for its root). */
+ * PART_MU the memory unit, DEV_MBCOM a Chihiro's media board communication
+ * area, -2 unknown. rel receives the path inside the device ("" for its
+ * root). */
 static int device_of(const char *path, const char **rel)
 {
     static const char cd[] = "\\Device\\CdRom0";
+    static const char mb[] = MBCOM_DEVICE;
+    if (nc_chihiro_on() && !strcasecmp(path, mb)) {
+        *rel = path + sizeof(mb) - 1;
+        return DEV_MBCOM;
+    }
     static const char hd[] = "\\Device\\Harddisk0\\Partition";
     static const char mu[] = "\\Device\\MU_";
     if (prefix_ci(path, mu) && isdigit((unsigned char)path[sizeof(mu) - 1]) && mu_on()) {
@@ -1134,6 +1145,8 @@ typedef struct DiscJob {
     uint32_t thread_id;      /* its id then: the slot may hold another thread by the end */
     bool sync;               /* a synchronous handle's: the thread waits for it (nc_ke_block) */
     bool write;              /* a hard disk file's write from the buffer (write_data), not a read */
+    uint8_t *data;           /* a write's bytes, taken from the buffer when it was asked (write_snapshot) */
+    uint64_t id;             /* its place on its drive (Reader.landed) */
     uint64_t seq;            /* an overlapped one's place among them all (io_complete_done), 0: a synchronous one */
     unsigned slot;           /* its file's slot (g_files), counted in g_file_jobs till it completes */
     bool ok;
@@ -1154,10 +1167,14 @@ typedef struct Reader {
     unsigned ndone;
     unsigned busy;           /* queued, reading or done: at most DISC_JOBS */
     bool started;
+    uint64_t next_id;        /* the ids its jobs get, in order */
+    uint64_t landed;         /* the last job whose data moved */
+    const DiscJob *cur;      /* the job moving its data (the reader's copy), till it landed */
+    pthread_cond_t landed_cv;
 } Reader;
 
-static Reader g_readers[2] = {{PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER},
-                              {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER}};
+static Reader g_readers[2] = {{PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, .landed_cv = PTHREAD_COND_INITIALIZER},
+                              {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, .landed_cv = PTHREAD_COND_INITIALIZER}};
 static unsigned g_file_jobs[MAX_FILES];    /* each file's jobs queued and not yet completed (the guest CPU's) */
 static uint64_t g_async_seq, g_async_done; /* overlapped jobs queued, and completed in that order (the guest CPU's) */
 static bool g_io_hurry;      /* a savestate's drain: no drive time left to wait (atomic) */
@@ -1192,6 +1209,7 @@ static void *reader_thread(void *arg)
         DiscJob j = r->q[r->head];
         r->head = (r->head + 1) % DISC_JOBS;
         r->n--;
+        r->cur = &j;
         pthread_mutex_unlock(&r->mu);
         const uint64_t due = mono_ns() + (uint64_t)j.dev_us * 1000;
         if (j.gpu && nc_vm_dma.wait) {
@@ -1200,26 +1218,25 @@ static void *reader_thread(void *arg)
         errno = 0;
         j.ok = true;
         uint64_t o = j.off;
-        /* a write in one piece: the buffer's runs are its pages, and a drive
-         * that writes each call through (a USB disk) took one per page */
-        uint8_t *whole = j.write && j.nseg > 1 ? malloc(j.n) : NULL;
-        if (whole) {
-            uint32_t at = 0;
-            for (unsigned i = 0; i < j.nseg; i++) {
-                memcpy(whole + at, j.seg[i].host, j.seg[i].len);
-                at += j.seg[i].len;
-            }
-            j.ok = pwrite(j.fd, whole, at, (off_t)o) == (ssize_t)at;
-            free(whole);
+        if (j.write) {
+            /* in one piece: a drive that writes each call through (a USB
+             * disk) took one per page */
+            j.ok = pwrite(j.fd, j.data, j.n, (off_t)o) == (ssize_t)j.n;
         }
-        for (unsigned i = 0; !whole && j.ok && i < j.nseg; i++) {
+        for (unsigned i = 0; !j.write && j.ok && i < j.nseg; i++) {
             const struct DmaSeg *g = &j.seg[i];
-            j.ok = j.write    ? pwrite(j.fd, g->host, g->len, (off_t)o) == (ssize_t)g->len
-                   : j.fd >= 0 ? pread(j.fd, g->host, g->len, (off_t)o) == (ssize_t)g->len
-                               : nc_disc_read_file(j.disc, &j.file, o, g->host, g->len);
+            j.ok = j.fd >= 0 ? pread(j.fd, g->host, g->len, (off_t)o) == (ssize_t)g->len
+                             : nc_disc_read_file(j.disc, &j.file, o, g->host, g->len);
             o += g->len;
         }
         j.err = j.ok ? 0 : errno;
+        free(j.data);
+        j.data = NULL;
+        pthread_mutex_lock(&r->mu);
+        r->landed = j.id;
+        r->cur = NULL;
+        pthread_cond_broadcast(&r->landed_cv);
+        pthread_mutex_unlock(&r->mu);
         if (j.dev_us) {
             drive_wait(due);
         }
@@ -1244,6 +1261,69 @@ static void pin_buffer(NcKernel *k, const DiscJob *j, int lock)
             nc_vm_pin(k->vm, p, false, lock);
         }
     }
+}
+
+/* Two jobs' buffers share a byte of RAM. */
+static bool segs_overlap(const struct DmaSeg *a, unsigned na, const struct DmaSeg *b, unsigned nb)
+{
+    for (unsigned i = 0; i < na; i++) {
+        for (unsigned m = 0; m < nb; m++) {
+            if (a[i].pa < b[m].pa + b[m].len && b[m].pa < a[i].pa + a[i].len) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* The reads a drive was asked for before now into any of these pages, landed
+ * (in the guest CPU's thread, a moment: no drive time). */
+static void reads_landed(Reader *r, const struct DmaSeg *seg, unsigned nseg)
+{
+    pthread_mutex_lock(&r->mu);
+    uint64_t last = 0;
+    if (r->cur && !r->cur->write && segs_overlap(seg, nseg, r->cur->seg, r->cur->nseg)) {
+        last = r->cur->id;
+    }
+    for (unsigned i = 0; i < r->n; i++) {
+        const DiscJob *q = &r->q[(r->head + i) % DISC_JOBS];
+        if (!q->write && q->id > last && segs_overlap(seg, nseg, q->seg, q->nseg)) {
+            last = q->id;
+        }
+    }
+    while (r->landed < last) {
+        pthread_cond_wait(&r->landed_cv, &r->mu);
+    }
+    pthread_mutex_unlock(&r->mu);
+}
+
+/* A write's bytes, taken from its buffer as it is asked for: the console's
+ * drive moves them from those physical pages, which nothing else gets till
+ * the title frees and the memory manager hands them out again, by then long
+ * written. Here the hard disk's thread read the buffer later, when the
+ * title might have it for something else already. Rally Fusion: Race of
+ * Champions copies its level packs from the disc to the cache drive with
+ * an overlapped write it never waits for: it frees the 9 MiB buffer at once
+ * and allocates the next pack's there; the copy kept what the buffer held
+ * by then from 0x7d7000 on, and the first race's load decompressed that
+ * past its buffer (#584). The reads asked before it into those pages land
+ * first, as the console's channel serves them in order. */
+static uint8_t *write_snapshot(DiscJob *j)
+{
+    for (unsigned d = 0; d < 2; d++) {
+        reads_landed(&g_readers[d], j->seg, j->nseg);
+    }
+    if (j->gpu && nc_vm_dma.wait) {
+        nc_vm_dma.wait(j->gpu);
+        j->gpu = 0;
+    }
+    uint8_t *data = malloc(j->n ? j->n : 1);
+    uint32_t at = 0;
+    for (unsigned i = 0; data && i < j->nseg; i++) {
+        memcpy(data + at, j->seg[i].host, j->seg[i].len);
+        at += j->seg[i].len;
+    }
+    return data;
 }
 
 /* Queues a read of n bytes at off into the buffer's runs (resident and
@@ -1317,6 +1397,11 @@ static bool disc_read_later(NcKernel *k, const NcFile *nf, const uint32_t *a, co
         const uint64_t v = nc_vm_dma.fence(j.seg[i].pa, j.seg[i].len);
         j.gpu = v > j.gpu ? v : j.gpu;
     }
+    if (write && !(j.data = write_snapshot(&j))) {
+        close(j.fd);
+        free(j.seg);
+        return false;
+    }
     Reader *const r = &g_readers[j.fd >= 0];
     pthread_mutex_lock(&r->mu);
     if (!r->started) {
@@ -1334,6 +1419,7 @@ static bool disc_read_later(NcKernel *k, const NcFile *nf, const uint32_t *a, co
         g_file_jobs[j.slot]++;
         pin_buffer(k, &j, 1);
         j.seq = sync ? 0 : ++g_async_seq;
+        j.id = ++r->next_id;
         r->q[(r->head + r->n++) % DISC_JOBS] = j;
         r->busy++;
         pthread_cond_signal(&r->cv);
@@ -1344,6 +1430,7 @@ static bool disc_read_later(NcKernel *k, const NcFile *nf, const uint32_t *a, co
             close(j.fd);
         }
         free(j.seg);
+        free(j.data);
     }
     if (queued && event) {
         nc_ke_clear_event(k, event);
@@ -1662,7 +1749,10 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
         const size_t at = last ? (size_t)(last - path) : 0;
         const bool in_dir = at == 0 || (at == 3 && !strncmp(path, "\\??", 3)) ||
                             (at == 7 && !strncasecmp(path, "\\Device", 7));
-        nc_log("xbased-native-io", "open %s: unknown device (a missing %s)", path, in_dir ? "name" : "path");
+        static unsigned dev_logged;             /* Sega Golf tries mbsys: on every board read */
+        if (dev_logged++ < 32) {
+            nc_log("xbased-native-io", "open %s: unknown device (a missing %s)", path, in_dir ? "name" : "path");
+        }
         return in_dir ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_OBJECT_PATH_NOT_FOUND;
     }
     if (dev == -1) {
@@ -1718,6 +1808,14 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
         nf->disc = df;
         nf->is_dir = dir;
         *info = 1; /* FILE_OPENED */
+    } else if (dev == DEV_MBCOM) {
+        nf = file_new();
+        if (!nf) {
+            return NC_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        nf->kind = F_MBCOM;
+        nf->partition = -1;
+        *info = 1;
     } else if (dev == 0) {
         /* Partition0 is the whole disk, opened raw for its config sectors:
          * they read as zeros (no refurb or cache records) and writes drop. */
@@ -2209,6 +2307,19 @@ static uint64_t read_runs(NcKernel *k, const uint32_t *a, IoRun *run, unsigned n
         return NC_STATUS_INVALID_HANDLE;
     }
     const uint32_t va0 = nrun ? run[0].va : 0;
+    if (nf->kind == F_MBCOM) {
+        /* the media board's registers and mailboxes, answered at once */
+        if (!runs_resident(k, run, nrun)) {
+            return 0;
+        }
+        uint64_t o = io_offset(k, nf, a[7]);
+        for (unsigned i = 0; i < nrun; i++) {
+            nc_vm_will_write(run[i].va, run[i].len);
+            nc_chihiro_com_read((uint32_t)o, nc_vm_host(k->vm, run[i].va), run[i].len);
+            o += run[i].len;
+        }
+        return io_finish(k, nf, a, NC_STATUS_SUCCESS, len, false);
+    }
     const int raw = nf->kind == F_VOLUME && nf->partition == 0 ? 0
                   : nf->kind == F_HOST && nf->is_dir ? partition_root(nf) : -1;
     if (raw == 0 || raw >= 3) {
@@ -2429,6 +2540,14 @@ static bool handle_can_write(const NcFile *nf, const char *what)
     return false;
 }
 
+/* The guest's memory at va for the media board's answers (its hardware
+ * test writes "TEST OK" where the game asked), NULL if not mapped. */
+static uint8_t *mbcom_host(void *ctx, uint32_t va)
+{
+    NcKernel *k = ctx;
+    return nc_kernel_resident(k, va, 8, true) ? nc_vm_host(k->vm, va) : NULL;
+}
+
 /* NtWriteFile's work for len bytes at src (the guest's, read already): a[]
  * as NtWriteFile takes it, its Buffer and Length aside (va: the Buffer, for
  * the trace). */
@@ -2439,6 +2558,10 @@ static uint64_t write_data(NcKernel *k, const uint32_t *a, const uint8_t *src, u
     NcFile *nf = file_of(k, a[0]);
     if (!nf) {
         return NC_STATUS_INVALID_HANDLE;
+    }
+    if (nf->kind == F_MBCOM) {
+        nc_chihiro_com_write((uint32_t)io_offset(k, nf, a[7]), src, len, mbcom_host, k);
+        return io_finish(k, nf, a, NC_STATUS_SUCCESS, len, false);
     }
     if (nf->kind == F_VOLUME) {
         if (nf->partition == 0) {
@@ -3837,6 +3960,12 @@ void nc_io_register(NcKernel *k)
     g_trace_io = getenv("NC_TRACE_IO") != NULL;
     link_set("\\??\\D:", "\\Device\\CdRom0");
     link_set("\\??\\CdRom0:", "\\Device\\CdRom0");     /* the kernel's own, as on the Xbox (the dashboard's) */
+    if (nc_chihiro_on()) {
+        /* a Chihiro's media board: its file system (the game's folder) and
+         * its communication area */
+        link_set("\\??\\mbfs:", "\\Device\\CdRom0");
+        link_set("\\??\\mbcom:", MBCOM_DEVICE);
+    }
     nc_kernel_impl(k, "ExReadWriteRefurbInfo", ExReadWriteRefurbInfo);
     nc_kernel_impl(k, "IoDismountVolumeByName", IoDismountVolumeByName);
 

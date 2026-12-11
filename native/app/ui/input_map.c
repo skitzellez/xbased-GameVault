@@ -2,6 +2,8 @@
  * xbased front end — controller mapping (input_map.h).
  */
 #include "native/app/ui/input_map.h"
+#include "native/arcade/profiles.h"
+#include "native/dev/usb.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -103,17 +105,9 @@ static void map_key(int player, int input, char *out, size_t n)
     snprintf(out, n, "map.p%d.%s", player + 1, k_name[input]);
 }
 
-/* "<key name>|<pad element>" -> its parts, the defaults where absent */
-static void parse(const Config *c, int player, int input, SDL_Keycode *key, int *pad)
+/* "<key name>|<pad element>" -> its parts */
+static void parse_value(const char *v, SDL_Keycode *key, int *pad)
 {
-    char k[48];
-    map_key(player, input, k, sizeof(k));
-    const char *v = cfg_get(c, k);
-    *key = player == 0 ? k_kb_def[input] : SDLK_UNKNOWN;
-    *pad = k_pad_def[input];
-    if (!v) {
-        return;
-    }
     char kb[64];
     const char *bar = strchr(v, '|');
     snprintf(kb, sizeof(kb), "%.*s", bar ? (int)(bar - v) : (int)strlen(v), v);
@@ -129,16 +123,35 @@ static void parse(const Config *c, int player, int input, SDL_Keycode *key, int 
     }
 }
 
-static void store(Config *c, int player, int input, SDL_Keycode key, int pad)
+static void value_str(SDL_Keycode key, int pad, char *v, size_t n)
 {
-    char k[48], v[96], pe[16] = "";
-    map_key(player, input, k, sizeof(k));
+    char pe[16] = "";
     if (pad >= 1000) {
         snprintf(pe, sizeof(pe), "a%d%c", (pad - 1000) / 2, (pad & 1) ? '-' : '+');
     } else if (pad > 0) {
         snprintf(pe, sizeof(pe), "b%d", pad - 1);
     }
-    snprintf(v, sizeof(v), "%s|%s", key ? key_name(key) : "", pe);
+    snprintf(v, n, "%s|%s", key ? key_name(key) : "", pe);
+}
+
+/* the Duke's input's, the defaults where absent */
+static void parse(const Config *c, int player, int input, SDL_Keycode *key, int *pad)
+{
+    char k[48];
+    map_key(player, input, k, sizeof(k));
+    const char *v = cfg_get(c, k);
+    *key = player == 0 ? k_kb_def[input] : SDLK_UNKNOWN;
+    *pad = k_pad_def[input];
+    if (v) {
+        parse_value(v, key, pad);
+    }
+}
+
+static void store(Config *c, int player, int input, SDL_Keycode key, int pad)
+{
+    char k[48], v[96];
+    map_key(player, input, k, sizeof(k));
+    value_str(key, pad, v, sizeof(v));
     cfg_set(c, k, v);
 }
 
@@ -243,15 +256,17 @@ int im_mode(const Config *c, int player, int input)
     return IM_MODE_NORMAL;
 }
 
-void im_cycle_mode(Config *c, int player, int input, int delta)
+void im_cycle_mode(Config *c, const Config *shown, int player, int input, int delta)
 {
     if (input < 0 || input >= IM_MODES) {
         return;
     }
-    const int m = (im_mode(c, player, input) + (delta < 0 ? IM_MODE_COUNT - 1 : 1)) % IM_MODE_COUNT;
+    const int m = (im_mode(shown, player, input) + (delta < 0 ? IM_MODE_COUNT - 1 : 1)) % IM_MODE_COUNT;
     char k[48];
     mode_key(player, input, k, sizeof(k));
-    if (m == IM_MODE_NORMAL) {
+    if (m == IM_MODE_NORMAL && c != shown) {
+        cfg_set(c, k, k_mode_name[m]);  /* (a game's, over a global one that isn't) */
+    } else if (m == IM_MODE_NORMAL) {
         cfg_unset(c, k);
     } else {
         cfg_set(c, k, k_mode_name[m]);
@@ -291,6 +306,565 @@ void im_copy_map(Config *to, const Config *from, int player)
     }
 }
 
+/* ---- the steering wheel's inputs (#556) ------------------------------------------- */
+
+/* the keyboard's, player 1's (A and D turn, W and S the pedals, Q and E the
+ * gears: X and Y off them), and a gamepad's (its left stick turns, its
+ * triggers the pedals, B and X its gears already) */
+static const SDL_Keycode k_kb_wdef[IW_INPUTS] = {
+    SDLK_A, SDLK_D, SDLK_W, SDLK_S, SDLK_SPACE, SDLK_LSHIFT, SDLK_R, SDLK_F, SDLK_C, SDLK_Z, SDLK_RETURN,
+    SDLK_BACKSPACE, SDLK_UP, SDLK_DOWN, SDLK_LEFT, SDLK_RIGHT, SDLK_E, SDLK_Q};
+static const int k_pad_wdef[IW_INPUTS] = {
+    AX(SDL_GAMEPAD_AXIS_LEFTX, 1), AX(SDL_GAMEPAD_AXIS_LEFTX, 0), AX(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0),
+    AX(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0), B(SDL_GAMEPAD_BUTTON_SOUTH), B(SDL_GAMEPAD_BUTTON_EAST),
+    B(SDL_GAMEPAD_BUTTON_WEST), B(SDL_GAMEPAD_BUTTON_NORTH), B(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER),
+    B(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER), B(SDL_GAMEPAD_BUTTON_START), B(SDL_GAMEPAD_BUTTON_BACK),
+    B(SDL_GAMEPAD_BUTTON_DPAD_UP), B(SDL_GAMEPAD_BUTTON_DPAD_DOWN), B(SDL_GAMEPAD_BUTTON_DPAD_LEFT),
+    B(SDL_GAMEPAD_BUTTON_DPAD_RIGHT), 0, 0};
+
+const char *im_wheel_label(int input)
+{
+    static char buf[96];
+    static const enum UiStr k_dir[4] = {S_DIR_UP, S_DIR_DOWN, S_DIR_LEFT, S_DIR_RIGHT};
+    switch (input) {
+    case IW_STEER_L: return T(S_W_STEER_L);
+    case IW_STEER_R: return T(S_W_STEER_R);
+    case IW_GAS: return T(S_W_GAS);
+    case IW_BRAKE: return T(S_W_BRAKE);
+    case IW_GEAR_UP: return T(S_W_GEAR_UP);
+    case IW_GEAR_DOWN: return T(S_W_GEAR_DOWN);
+    case IW_BLACK: return T(S_IN_BLACK);
+    case IW_WHITE: return T(S_IN_WHITE);
+    default: break;
+    }
+    if (input >= IW_UP && input <= IW_RIGHT) {
+        snprintf(buf, sizeof(buf), "%s %s", T(S_IN_DPAD), T(k_dir[input - IW_UP]));
+        return buf;
+    }
+    return input == IW_START ? k_label[IM_START] : input == IW_BACK ? k_label[IM_BACK]
+           : input >= IW_A && input <= IW_Y ? k_label[IM_A + input - IW_A] : "";
+}
+
+static void wmap_key(int player, int input, char *out, size_t n)
+{
+    snprintf(out, n, "whl.p%d.%s", player + 1, wh_input_key(input));
+}
+
+static void wparse(const Config *c, int player, int input, SDL_Keycode *key, int *pad)
+{
+    char k[48];
+    wmap_key(player, input, k, sizeof(k));
+    const char *v = cfg_get(c, k);
+    *key = player == 0 ? k_kb_wdef[input] : SDLK_UNKNOWN;
+    *pad = k_pad_wdef[input];
+    if (v) {
+        parse_value(v, key, pad);
+    }
+}
+
+static void wstore(Config *c, int player, int input, SDL_Keycode key, int pad)
+{
+    char k[48], v[96];
+    wmap_key(player, input, k, sizeof(k));
+    value_str(key, pad, v, sizeof(v));
+    cfg_set(c, k, v);
+}
+
+/* a wheel's model's key for an input ("deg": its degrees) */
+static void model_key(int wheel, const char *what, char *out, size_t n)
+{
+    char model[16];
+    wh_model(wheel, model, sizeof(model));
+    snprintf(out, n, "wheel.%s.%s", model, what);
+}
+
+static int wheel_code(const Config *c, int wheel, int input)
+{
+    char k[48];
+    model_key(wheel, wh_input_key(input), k, sizeof(k));
+    const int v = wh_code_parse(cfg_get(c, k));
+    return v >= 0 ? v : wh_default(wheel, input);
+}
+
+void im_wbinding_parts(const Config *c, int player, int wheel, int input, char *key, size_t kn, char *el, size_t en)
+{
+    if (wheel >= 0) {
+        snprintf(key, kn, "-");
+        wh_code_name(wheel_code(c, wheel, input), el, en);
+        return;
+    }
+    SDL_Keycode k;
+    int p;
+    wparse(c, player, input, &k, &p);
+    snprintf(key, kn, "%s", k ? key_name(k) : "-");
+    pad_name(p, el, en);
+}
+
+bool im_wgroup_name(const Config *c, int player, int wheel, int input, char *out, size_t n)
+{
+    int e[4];
+    const int ways = input == IW_STEER_L ? 2 : input == IW_UP ? 4 : 0;
+    for (int i = 0; i < ways; i++) {
+        SDL_Keycode k;
+        if (wheel >= 0) {
+            e[i] = wheel_code(c, wheel, input + i);
+        } else {
+            wparse(c, player, input + i, &k, &e[i]);
+        }
+    }
+    if (ways == 2 && wheel >= 0) {
+        /* the steering: one axis's halves, left its negative one */
+        const int a = (e[0] - WH_AXIS) / 4;
+        if (e[0] == WH_AXIS + a * 4 + 2 && e[1] == WH_AXIS + a * 4 + 1 && e[0] >= WH_AXIS && e[0] < WH_HAT) {
+            wh_code_name(WH_AXIS + a * 4, out, n);
+            return true;
+        }
+    } else if (ways == 2) {
+        /* a stick's X (the gamepad's axis 0 or 2), left its negative half */
+        for (int s = 0; s < 2; s++) {
+            if (e[0] == 1000 + s * 4 + 1 && e[1] == 1000 + s * 4) {
+                snprintf(out, n, "%s", T(s ? S_IN_RSTICK : S_IN_LSTICK));
+                return true;
+            }
+        }
+    } else if (ways == 4 && wheel >= 0) {
+        /* one hat's four ways (its codes up, right, down, left) */
+        const int h = (e[0] - WH_HAT) / 4, b = WH_HAT + h * 4;
+        if (e[0] >= WH_HAT && e[0] == b && e[1] == b + 2 && e[2] == b + 3 && e[3] == b + 1) {
+            snprintf(out, n, h ? "%s %d" : "%s", T(S_IN_DPAD), h + 1);
+            return true;
+        }
+    } else if (ways == 4) {
+        if (e[0] == 1 + SDL_GAMEPAD_BUTTON_DPAD_UP && e[1] == 1 + SDL_GAMEPAD_BUTTON_DPAD_DOWN &&
+            e[2] == 1 + SDL_GAMEPAD_BUTTON_DPAD_LEFT && e[3] == 1 + SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
+            snprintf(out, n, "%s", T(S_IN_DPAD));
+            return true;
+        }
+    }
+    return false;
+}
+
+void im_wbind_key(Config *c, int player, int input, SDL_Keycode key)
+{
+    SDL_Keycode k;
+    int p;
+    wparse(c, player, input, &k, &p);
+    wstore(c, player, input, key, p);
+}
+
+void im_wbind_button(Config *c, int player, int input, int button)
+{
+    SDL_Keycode k;
+    int p;
+    wparse(c, player, input, &k, &p);
+    wstore(c, player, input, k, 1 + button);
+}
+
+void im_wbind_axis(Config *c, int player, int input, int sa)
+{
+    SDL_Keycode k;
+    int p;
+    wparse(c, player, input, &k, &p);
+    const int a = (sa < 0 ? -sa : sa) - 1;
+    wstore(c, player, input, k, 1000 + a * 2 + (sa < 0));
+}
+
+void im_wbind_code(Config *c, int wheel, int input, int code)
+{
+    char k[48], v[16];
+    model_key(wheel, wh_input_key(input), k, sizeof(k));
+    wh_code_str(code, v, sizeof(v));
+    cfg_set(c, k, v);
+}
+
+void im_wunbind(Config *c, int player, int wheel, int input)
+{
+    if (wheel >= 0) {
+        im_wbind_code(c, wheel, input, 0);
+    } else {
+        wstore(c, player, input, SDLK_UNKNOWN, 0);
+    }
+}
+
+void im_wclear(Config *c, int player, int wheel)
+{
+    for (int i = 0; i < IW_INPUTS; i++) {
+        char k[48];
+        if (wheel >= 0) {
+            model_key(wheel, wh_input_key(i), k, sizeof(k));
+        } else {
+            wmap_key(player, i, k, sizeof(k));
+        }
+        cfg_unset(c, k);
+    }
+}
+
+int im_wheel_degrees(const Config *c, int wheel)
+{
+    char k[48];
+    model_key(wheel, "deg", k, sizeof(k));
+    const int d = cfg_int(c, k, 270);
+    return d < 90 ? 90 : d > 1080 ? 1080 : d;
+}
+
+void im_set_wheel_degrees(Config *c, int wheel, int deg)
+{
+    char k[48];
+    model_key(wheel, "deg", k, sizeof(k));
+    cfg_set_int(c, k, deg < 90 ? 90 : deg > 1080 ? 1080 : deg);
+}
+
+bool im_wheel_ready(const Config *c, int wheel)
+{
+    if (wh_known(wheel)) {
+        return true;
+    }
+    char k[48];
+    model_key(wheel, "", k, sizeof(k));
+    for (int i = 0; i < c->n; i++) {
+        if (!strncmp(c->key[i], k, strlen(k)) && strcmp(c->key[i] + strlen(k), "deg")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ---- the Steel Battalion controller's inputs (#373) ------------------------------- */
+
+/* The keyboard's, player 1's: the mouse aims and fires (left the main
+ * weapon, right the lock on, the middle one the sub weapon), W and S the
+ * accelerator and the brake, Space the slide step, A and D turn, R and F
+ * the gears, the arrows the sight; the panel's rows on the keys' rows: the
+ * radio's 1 to 5 and the system switches on 6 to 0, the functions on the
+ * bottom row, the dial on Insert and Home (keys every layout has as they
+ * are). A gamepad's: the right stick aims, the left one turns, the
+ * triggers the pedals, the shoulders the gears, the d-pad the sight; A B X
+ * Y fire, Back the panel on the screen for the rest. */
+static const SDL_Keycode k_kb_sdef[ISB_INPUTS] = {
+    [ISB_MAIN_WEAPON] = IM_KEY_MOUSE | SDL_BUTTON_LEFT, [ISB_SUB_WEAPON] = IM_KEY_MOUSE | SDL_BUTTON_MIDDLE,
+    [ISB_LOCK_ON] = IM_KEY_MOUSE | SDL_BUTTON_RIGHT, [ISB_EJECT] = SDLK_END, [ISB_HATCH] = SDLK_H,
+    [ISB_IGNITION] = SDLK_I, [ISB_START] = SDLK_RETURN, [ISB_OPEN_CLOSE] = SDLK_O, [ISB_MAP_ZOOM] = SDLK_P,
+    [ISB_MODE_SELECT] = SDLK_K, [ISB_SUB_MONITOR] = SDLK_L, [ISB_ZOOM_IN] = SDLK_PAGEUP,
+    [ISB_ZOOM_OUT] = SDLK_PAGEDOWN, [ISB_FSS] = SDLK_B, [ISB_MANIPULATOR] = SDLK_M, [ISB_LINE_COLOR] = SDLK_COMMA,
+    [ISB_WASHING] = SDLK_Z, [ISB_EXTINGUISHER] = SDLK_X, [ISB_CHAFF] = SDLK_C, [ISB_TANK_DETACH] = SDLK_DELETE,
+    [ISB_OVERRIDE] = SDLK_PERIOD, [ISB_NIGHT_SCOPE] = SDLK_N, [ISB_F1] = SDLK_T, [ISB_F2] = SDLK_Y,
+    [ISB_F3] = SDLK_U, [ISB_WEAPON_MAIN] = SDLK_Q, [ISB_WEAPON_SUB] = SDLK_E, [ISB_MAGAZINE] = SDLK_G,
+    [ISB_COMM1] = SDLK_1, [ISB_COMM2] = SDLK_2, [ISB_COMM3] = SDLK_3, [ISB_COMM4] = SDLK_4, [ISB_COMM5] = SDLK_5,
+    [ISB_SIGHT_CHANGE] = SDLK_V, [ISB_FILTER] = SDLK_6, [ISB_OXYGEN] = SDLK_7, [ISB_FUEL] = SDLK_8,
+    [ISB_BUFFER] = SDLK_9, [ISB_VT] = SDLK_0, [ISB_ROT_LEFT] = SDLK_A, [ISB_ROT_RIGHT] = SDLK_D,
+    [ISB_SIGHT_UP] = SDLK_UP, [ISB_SIGHT_DOWN] = SDLK_DOWN, [ISB_SIGHT_LEFT] = SDLK_LEFT,
+    [ISB_SIGHT_RIGHT] = SDLK_RIGHT, [ISB_SLIDE] = SDLK_SPACE, [ISB_BRAKE] = SDLK_S, [ISB_ACCEL] = SDLK_W,
+    [ISB_GEAR_UP] = SDLK_R, [ISB_GEAR_DOWN] = SDLK_F, [ISB_TUNER_LEFT] = SDLK_INSERT,
+    [ISB_TUNER_RIGHT] = SDLK_HOME, [ISB_PANEL] = SDLK_BACKSPACE};
+static const int k_pad_sdef[ISB_INPUTS] = {
+    [ISB_MAIN_WEAPON] = B(SDL_GAMEPAD_BUTTON_SOUTH), [ISB_SUB_WEAPON] = B(SDL_GAMEPAD_BUTTON_EAST),
+    [ISB_LOCK_ON] = B(SDL_GAMEPAD_BUTTON_WEST), [ISB_SIGHT_CHANGE] = B(SDL_GAMEPAD_BUTTON_NORTH),
+    [ISB_START] = B(SDL_GAMEPAD_BUTTON_START), [ISB_PANEL] = B(SDL_GAMEPAD_BUTTON_BACK),
+    [ISB_AIM_UP] = AX(SDL_GAMEPAD_AXIS_RIGHTY, 1), [ISB_AIM_DOWN] = AX(SDL_GAMEPAD_AXIS_RIGHTY, 0),
+    [ISB_AIM_LEFT] = AX(SDL_GAMEPAD_AXIS_RIGHTX, 1), [ISB_AIM_RIGHT] = AX(SDL_GAMEPAD_AXIS_RIGHTX, 0),
+    [ISB_ROT_LEFT] = AX(SDL_GAMEPAD_AXIS_LEFTX, 1), [ISB_ROT_RIGHT] = AX(SDL_GAMEPAD_AXIS_LEFTX, 0),
+    [ISB_SIGHT_UP] = B(SDL_GAMEPAD_BUTTON_DPAD_UP), [ISB_SIGHT_DOWN] = B(SDL_GAMEPAD_BUTTON_DPAD_DOWN),
+    [ISB_SIGHT_LEFT] = B(SDL_GAMEPAD_BUTTON_DPAD_LEFT), [ISB_SIGHT_RIGHT] = B(SDL_GAMEPAD_BUTTON_DPAD_RIGHT),
+    [ISB_SLIDE] = B(SDL_GAMEPAD_BUTTON_LEFT_STICK), [ISB_BRAKE] = AX(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0),
+    [ISB_ACCEL] = AX(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0), [ISB_GEAR_UP] = B(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER),
+    [ISB_GEAR_DOWN] = B(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)};
+
+static void smap_key(int player, int input, char *out, size_t n)
+{
+    snprintf(out, n, "sbc.p%d.%s", player + 1, sbc_input_key(input));
+}
+
+static void sparse(const Config *c, int player, int input, SDL_Keycode *key, int *pad)
+{
+    char k[48];
+    smap_key(player, input, k, sizeof(k));
+    const char *v = cfg_get(c, k);
+    *key = player == 0 ? k_kb_sdef[input] : SDLK_UNKNOWN;
+    *pad = k_pad_sdef[input];
+    if (v) {
+        parse_value(v, key, pad);
+    }
+}
+
+static void sstore(Config *c, int player, int input, SDL_Keycode key, int pad)
+{
+    char k[48], v[96];
+    smap_key(player, input, k, sizeof(k));
+    value_str(key, pad, v, sizeof(v));
+    cfg_set(c, k, v);
+}
+
+void im_sbinding_parts(const Config *c, int player, int input, char *key, size_t kn, char *el, size_t en)
+{
+    SDL_Keycode k;
+    int p;
+    sparse(c, player, input, &k, &p);
+    snprintf(key, kn, "%s", k ? key_name(k) : "-");
+    pad_name(p, el, en);
+}
+
+void im_sbind_key(Config *c, int player, int input, SDL_Keycode key)
+{
+    SDL_Keycode k;
+    int p;
+    sparse(c, player, input, &k, &p);
+    sstore(c, player, input, key, p);
+}
+
+void im_sbind_button(Config *c, int player, int input, int button)
+{
+    SDL_Keycode k;
+    int p;
+    sparse(c, player, input, &k, &p);
+    sstore(c, player, input, k, 1 + button);
+}
+
+void im_sbind_axis(Config *c, int player, int input, int sa)
+{
+    SDL_Keycode k;
+    int p;
+    sparse(c, player, input, &k, &p);
+    const int a = (sa < 0 ? -sa : sa) - 1;
+    sstore(c, player, input, k, 1000 + a * 2 + (sa < 0));
+}
+
+void im_sunbind(Config *c, int player, int input)
+{
+    sstore(c, player, input, SDLK_UNKNOWN, 0);
+}
+
+void im_sclear(Config *c, int player)
+{
+    for (int i = 0; i < ISB_INPUTS; i++) {
+        char k[48];
+        smap_key(player, i, k, sizeof(k));
+        cfg_unset(c, k);
+    }
+}
+
+/* ---- a light gun's inputs -------------------------------------------------------- */
+
+static const char *const k_gun_keys[IG_INPUTS] = {
+    "trigger", "reload", "aimup", "aimdown", "aimleft", "aimright", "b", "x", "y", "black", "white", "start", "back",
+    "up", "down", "left", "right", "tup", "tdown", "tleft", "tright"};
+
+/* The keyboard's, player 1's: the mouse's left button the trigger and its
+ * right one the reload, I J K L the sight (the mouse points it anyway), the
+ * rest on the Duke's own keys (W A S D its left stick: the gun's stick). A
+ * gamepad's: RT the trigger and LT the reload, the right stick the sight,
+ * the left one the gun's stick, the rest the Duke's own. */
+static const SDL_Keycode k_kb_gdef[IG_INPUTS] = {
+    [IG_TRIGGER] = IM_KEY_MOUSE | SDL_BUTTON_LEFT, [IG_RELOAD] = IM_KEY_MOUSE | SDL_BUTTON_RIGHT,
+    [IG_AIM_UP] = SDLK_I, [IG_AIM_DOWN] = SDLK_K, [IG_AIM_LEFT] = SDLK_J, [IG_AIM_RIGHT] = SDLK_L,
+    [IG_B] = SDLK_LSHIFT, [IG_X] = SDLK_Q, [IG_Y] = SDLK_E, [IG_BLACK] = SDLK_C, [IG_WHITE] = SDLK_Z,
+    [IG_START] = SDLK_RETURN, [IG_BACK] = SDLK_BACKSPACE, [IG_UP] = SDLK_UP, [IG_DOWN] = SDLK_DOWN,
+    [IG_LEFT] = SDLK_LEFT, [IG_RIGHT] = SDLK_RIGHT, [IG_TUP] = SDLK_W, [IG_TDOWN] = SDLK_S, [IG_TLEFT] = SDLK_A,
+    [IG_TRIGHT] = SDLK_D};
+static const int k_pad_gdef[IG_INPUTS] = {
+    [IG_TRIGGER] = AX(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0), [IG_RELOAD] = AX(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0),
+    [IG_AIM_UP] = AX(SDL_GAMEPAD_AXIS_RIGHTY, 1), [IG_AIM_DOWN] = AX(SDL_GAMEPAD_AXIS_RIGHTY, 0),
+    [IG_AIM_LEFT] = AX(SDL_GAMEPAD_AXIS_RIGHTX, 1), [IG_AIM_RIGHT] = AX(SDL_GAMEPAD_AXIS_RIGHTX, 0),
+    [IG_B] = B(SDL_GAMEPAD_BUTTON_EAST), [IG_X] = B(SDL_GAMEPAD_BUTTON_WEST), [IG_Y] = B(SDL_GAMEPAD_BUTTON_NORTH),
+    [IG_BLACK] = B(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER), [IG_WHITE] = B(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER),
+    [IG_START] = B(SDL_GAMEPAD_BUTTON_START), [IG_BACK] = B(SDL_GAMEPAD_BUTTON_BACK),
+    [IG_UP] = B(SDL_GAMEPAD_BUTTON_DPAD_UP), [IG_DOWN] = B(SDL_GAMEPAD_BUTTON_DPAD_DOWN),
+    [IG_LEFT] = B(SDL_GAMEPAD_BUTTON_DPAD_LEFT), [IG_RIGHT] = B(SDL_GAMEPAD_BUTTON_DPAD_RIGHT),
+    [IG_TUP] = AX(SDL_GAMEPAD_AXIS_LEFTY, 1), [IG_TDOWN] = AX(SDL_GAMEPAD_AXIS_LEFTY, 0),
+    [IG_TLEFT] = AX(SDL_GAMEPAD_AXIS_LEFTX, 1), [IG_TRIGHT] = AX(SDL_GAMEPAD_AXIS_LEFTX, 0)};
+
+const char *im_gun_label(int input)
+{
+    static char buf[4][96];
+    static int at;
+    static const enum UiStr k_dir[4] = {S_DIR_UP, S_DIR_DOWN, S_DIR_LEFT, S_DIR_RIGHT};
+    char *b = buf[at++ & 3];
+    switch (input) {
+    case IG_TRIGGER: return T(S_G_TRIGGER);
+    case IG_RELOAD: return T(S_G_RELOAD);
+    case IG_B: return k_label[IM_B];
+    case IG_X: return k_label[IM_X];
+    case IG_Y: return k_label[IM_Y];
+    case IG_BLACK: return T(S_IN_BLACK);
+    case IG_WHITE: return T(S_IN_WHITE);
+    case IG_START: return k_label[IM_START];
+    case IG_BACK: return k_label[IM_BACK];
+    default: break;
+    }
+    if (input >= IG_AIM_UP && input <= IG_AIM_RIGHT) {
+        snprintf(b, 96, "%s %s", T(S_G_AIM), T(k_dir[input - IG_AIM_UP]));
+    } else if (input >= IG_UP && input <= IG_RIGHT) {
+        snprintf(b, 96, "%s %s", T(S_IN_DPAD), T(k_dir[input - IG_UP]));
+    } else if (input >= IG_TUP && input <= IG_TRIGHT) {
+        snprintf(b, 96, "%s %s", T(S_G_THUMB), T(k_dir[input - IG_TUP]));
+    } else {
+        return "";
+    }
+    return b;
+}
+
+static void gmap_key(int player, int input, char *out, size_t n)
+{
+    snprintf(out, n, "gun.p%d.%s", player + 1, k_gun_keys[input]);
+}
+
+static void gparse(const Config *c, int player, int input, SDL_Keycode *key, int *pad)
+{
+    char k[48];
+    gmap_key(player, input, k, sizeof(k));
+    const char *v = c ? cfg_get(c, k) : NULL;
+    *key = player == 0 ? k_kb_gdef[input] : SDLK_UNKNOWN;
+    *pad = k_pad_gdef[input];
+    if (v) {
+        parse_value(v, key, pad);
+    }
+}
+
+static void gstore(Config *c, int player, int input, SDL_Keycode key, int pad)
+{
+    char k[48], v[96];
+    gmap_key(player, input, k, sizeof(k));
+    value_str(key, pad, v, sizeof(v));
+    cfg_set(c, k, v);
+}
+
+void im_gbinding_parts(const Config *c, int player, int input, char *key, size_t kn, char *el, size_t en)
+{
+    SDL_Keycode k;
+    int p;
+    gparse(c, player, input, &k, &p);
+    snprintf(key, kn, "%s", k ? key_name(k) : "-");
+    pad_name(p, el, en);
+}
+
+int im_gbinding_pad(const Config *c, int player, int input)
+{
+    SDL_Keycode k;
+    int p;
+    gparse(c, player, input, &k, &p);
+    return p;
+}
+
+void im_gbind_key(Config *c, int player, int input, SDL_Keycode key)
+{
+    SDL_Keycode k;
+    int p;
+    gparse(c, player, input, &k, &p);
+    gstore(c, player, input, key, p);
+}
+
+void im_gbind_button(Config *c, int player, int input, int button)
+{
+    SDL_Keycode k;
+    int p;
+    gparse(c, player, input, &k, &p);
+    gstore(c, player, input, k, 1 + button);
+}
+
+void im_gbind_axis(Config *c, int player, int input, int sa)
+{
+    SDL_Keycode k;
+    int p;
+    gparse(c, player, input, &k, &p);
+    const int a = (sa < 0 ? -sa : sa) - 1;
+    gstore(c, player, input, k, 1000 + a * 2 + (sa < 0));
+}
+
+void im_gunbind(Config *c, int player, int input)
+{
+    gstore(c, player, input, SDLK_UNKNOWN, 0);
+}
+
+void im_gclear(Config *c, int player)
+{
+    for (int i = 0; i < IG_INPUTS; i++) {
+        char k[48];
+        gmap_key(player, i, k, sizeof(k));
+        cfg_unset(c, k);
+    }
+}
+
+/* ---- the kind each port shows ---------------------------------------------------- */
+
+static const char *const k_kind_v[IM_KINDS] = {"pad", "wheel", "sbc", "gun"};
+
+int im_kind_set(const Config *c, int player)
+{
+    char k[16];
+    snprintf(k, sizeof(k), "kind.p%d", player + 1);
+    const char *v = c ? cfg_get(c, k) : NULL;
+    for (int i = 0; v && i < IM_KINDS; i++) {
+        if (!strcmp(v, k_kind_v[i])) {
+            return i;
+        }
+    }
+    return IM_KIND_AUTO;
+}
+
+void im_cycle_kind(Config *c, int player, int delta)
+{
+    const int n = IM_KINDS + 1;     /* auto, then the kinds */
+    const int at = im_kind_set(c, player) + 1;
+    const int to = (at + (delta < 0 ? n - 1 : 1)) % n - 1;
+    char k[16];
+    snprintf(k, sizeof(k), "kind.p%d", player + 1);
+    if (to == IM_KIND_AUTO) {
+        cfg_unset(c, k);
+    } else {
+        cfg_set(c, k, k_kind_v[to]);
+    }
+}
+
+const char *im_kind_name(int kind)
+{
+    return T(kind == IM_KIND_PAD     ? S_KIND_PAD
+             : kind == IM_KIND_WHEEL ? S_KIND_WHEEL
+             : kind == IM_KIND_SBC   ? S_KIND_SBC
+             : kind == IM_KIND_GUN   ? S_KIND_GUN
+                                     : S_AUTO);
+}
+
+/* the games made for a light gun, which see one in every port on automatic
+ * (aimed with the mouse or a sight on the right stick): The House of the
+ * Dead III */
+/* House of the Dead III's Xbox disc, and the arcade gun games (a Chihiro's
+ * JVS reads the light gun's aim as its analog channels) */
+static bool gun_title(uint32_t title_id)
+{
+    if (NC_ARC_IS_ID(title_id)) {
+        char serial[16];
+        nc_arc_serial(title_id, 0, serial, sizeof(serial));
+        const NcArcGame *a = nc_arc_game(serial);
+        return a && a->kind == NC_ARC_GUN;
+    }
+    return title_id == 0x53450008u;
+}
+
+int im_kind_of(int game_set, int global_set, int player, bool device_is_wheel, uint32_t title_id)
+{
+    if (game_set != IM_KIND_AUTO) {
+        return game_set;
+    }
+    if (player == 0 && sbc_title(title_id)) {
+        return IM_KIND_SBC;
+    }
+    if (gun_title(title_id)) {
+        return IM_KIND_GUN;
+    }
+    if (global_set != IM_KIND_AUTO) {
+        return global_set;
+    }
+    return device_is_wheel ? IM_KIND_WHEEL : IM_KIND_PAD;
+}
+
+bool im_keyboard(void)
+{
+#ifdef XBASED_UWP
+    return SDL_HasKeyboard();
+#else
+    return true;
+#endif
+}
+
 static int device_of(const Config *c, int player)
 {
     char k[16];
@@ -303,24 +877,225 @@ static int device_of(const Config *c, int player)
         return -2;
     }
     if (!strcmp(v, "keyboard")) {
-        return -1;
+        return im_keyboard() ? -1 : 0;    /* (the Xbox without one: auto) */
+    }
+    if (!strncmp(v, "wheel", 5) && atoi(v + 5) > 0) {
+        return IM_DEV_WHEEL + atoi(v + 5);
     }
     return !strncmp(v, "pad", 3) ? atoi(v + 3) : 0;
 }
 
+int im_device(const Config *c, int player)
+{
+    return device_of(c, player);
+}
+
+bool im_device_own(const Config *game, int player)
+{
+    char k[16];
+    snprintf(k, sizeof(k), "pad.p%d", player + 1);
+    return game && cfg_get(game, k) != NULL;
+}
+
+int im_device_for(const Config *global, const Config *game, int player)
+{
+    return device_of(im_device_own(game, player) ? game : global, player);
+}
+
+void im_cycle_game_device(Config *game, int player, int delta)
+{
+    char k[16];
+    snprintf(k, sizeof(k), "pad.p%d", player + 1);
+    if (!im_device_own(game, player)) {
+        /* from the global one: the first of its own (auto), or the last (none) */
+        cfg_set(game, k, delta < 0 ? "none" : "auto");
+        return;
+    }
+    const int d = device_of(game, player);
+    if ((d == 0 && delta < 0) || (d == IM_DEV_NONE && delta > 0)) {
+        cfg_unset(game, k);     /* past its ends: the global one */
+        return;
+    }
+    im_cycle_device(game, player, delta);
+}
+
+/* ---- a game's own controls over the global ones ------------------------------ */
+
+static bool own_control_key(const char *k)
+{
+    static const char *const pre[] = {"map.p", "mode.p", "whl.p", "sbc.p", "gun.p", "wheel."};
+    for (size_t i = 0; i < sizeof(pre) / sizeof(pre[0]); i++) {
+        if (!strncmp(k, pre[i], strlen(pre[i]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool im_custom(const Config *game)
+{
+    return game && cfg_bool(game, "map.custom", false);
+}
+
+void im_custom_set(Config *game, bool on)
+{
+    for (int i = game->n - 1; i >= 0; i--) {
+        if (own_control_key(game->key[i])) {
+            char k[48];
+            snprintf(k, sizeof(k), "%s", game->key[i]);
+            cfg_unset(game, k);
+        }
+    }
+    if (on) {
+        cfg_set(game, "map.custom", "1");
+    } else {
+        cfg_unset(game, "map.custom");
+    }
+}
+
+void im_custom_tidy(Config *game)
+{
+    for (int i = 0; i < game->n; i++) {
+        if (own_control_key(game->key[i])) {
+            return;
+        }
+    }
+    cfg_unset(game, "map.custom");
+}
+
+void im_merge(Config *out, const Config *global, const Config *game)
+{
+    *out = *global;
+    out->path[0] = 0;
+    if (!im_custom(game)) {
+        return;
+    }
+    for (int i = 0; i < game->n; i++) {
+        if (own_control_key(game->key[i])) {
+            cfg_set(out, game->key[i], game->val[i]);
+        }
+    }
+}
+
+/* the settings an input's key is read from: the game's own over the global ones */
+static const Config *pick(const Config *global, const Config *own, const char *key)
+{
+    return own && cfg_get(own, key) ? own : global;
+}
+
+#ifdef XBASED_UWP
+/* The Xbox's controller names come in Windows' test pseudo-language:
+ * "Xbox One Game Controller" with each letter a look-alike (Greek, Cyrillic,
+ * accented Latin). A name whose letters are mostly such look-alikes, all of
+ * them known here, is shown in plain letters. A real name in another
+ * language (most letters plain, or one these don't cover) stays as it is. */
+static char plain_letter(uint32_t c)
+{
+    /* U+00C0..U+017F: Latin-1's and Latin Extended-A's letters, by base */
+    static const char k_latin[] = "AAAAAAACEEEEIIIIDNOOOOO\0OUUUUYPsaaaaaaaceeeeiiiidnooooo\0ouuuuypy"
+                                  "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiJjJjKkkLlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs";
+    static const struct { uint16_t c; char a; } k_alike[] = {
+        {0x0180, 'b'}, {0x0187, 'C'}, {0x0188, 'c'}, {0x0191, 'F'}, {0x0192, 'f'}, {0x0193, 'G'}, {0x0197, 'I'},
+        {0x0198, 'K'}, {0x0199, 'k'}, {0x019A, 'l'}, {0x019D, 'N'}, {0x019E, 'n'}, {0x019F, 'O'}, {0x01A0, 'O'},
+        {0x01A1, 'o'}, {0x01A4, 'P'}, {0x01A5, 'p'}, {0x01AB, 't'}, {0x01AC, 'T'}, {0x01AD, 't'}, {0x01AE, 'T'},
+        {0x01AF, 'U'}, {0x01B0, 'u'}, {0x01B3, 'Y'}, {0x01B4, 'y'}, {0x01B5, 'Z'}, {0x01B6, 'z'}, {0x01CD, 'A'},
+        {0x01CE, 'a'}, {0x01CF, 'I'}, {0x01D0, 'i'}, {0x01D1, 'O'}, {0x01D2, 'o'}, {0x01D3, 'U'}, {0x01D4, 'u'},
+        {0x01E6, 'G'}, {0x01E7, 'g'}, {0x01E8, 'K'}, {0x01E9, 'k'}, {0x01F4, 'G'}, {0x01F5, 'g'}, {0x01F8, 'N'},
+        {0x01F9, 'n'}, {0x0386, 'A'}, {0x0388, 'E'}, {0x0389, 'H'}, {0x038A, 'I'}, {0x038C, 'O'}, {0x038E, 'Y'},
+        {0x038F, 'O'}, {0x0391, 'A'}, {0x0392, 'B'}, {0x0395, 'E'}, {0x0396, 'Z'}, {0x0397, 'H'}, {0x0399, 'I'},
+        {0x039A, 'K'}, {0x039C, 'M'}, {0x039D, 'N'}, {0x039F, 'O'}, {0x03A1, 'P'}, {0x03A4, 'T'}, {0x03A5, 'Y'},
+        {0x03A7, 'X'}, {0x03A9, 'O'}, {0x03AC, 'a'}, {0x03AD, 'e'}, {0x03AE, 'n'}, {0x03AF, 'i'}, {0x03B1, 'a'},
+        {0x03B2, 'b'}, {0x03B3, 'y'}, {0x03B4, 'd'}, {0x03B5, 'e'}, {0x03B7, 'n'}, {0x03B9, 'i'}, {0x03BA, 'k'},
+        {0x03BD, 'v'}, {0x03BF, 'o'}, {0x03C0, 'n'}, {0x03C1, 'p'}, {0x03C3, 'o'}, {0x03C4, 't'}, {0x03C5, 'u'},
+        {0x03C7, 'X'}, {0x03C9, 'w'}, {0x03CC, 'o'}, {0x03CD, 'u'}, {0x03CE, 'w'}, {0x0400, 'E'}, {0x0401, 'E'},
+        {0x0405, 'S'}, {0x0406, 'I'}, {0x0407, 'I'}, {0x0408, 'J'}, {0x0410, 'A'}, {0x0412, 'B'}, {0x0415, 'E'},
+        {0x0416, 'X'}, {0x041A, 'K'}, {0x041C, 'M'}, {0x041D, 'H'}, {0x041E, 'O'}, {0x0420, 'P'}, {0x0421, 'C'},
+        {0x0422, 'T'}, {0x0423, 'Y'}, {0x0425, 'X'}, {0x042C, 'b'}, {0x0430, 'a'}, {0x0432, 'b'}, {0x0435, 'e'},
+        {0x0436, 'x'}, {0x043A, 'k'}, {0x043C, 'm'}, {0x043D, 'h'}, {0x043E, 'o'}, {0x043F, 'n'}, {0x0440, 'p'},
+        {0x0441, 'c'}, {0x0442, 't'}, {0x0443, 'y'}, {0x0445, 'x'}, {0x044C, 'b'}, {0x0450, 'e'}, {0x0451, 'e'},
+        {0x0455, 's'}, {0x0456, 'i'}, {0x0457, 'i'}, {0x0458, 'j'}, {0x1F70, 'a'}, {0x1F71, 'a'}, {0x1F72, 'e'},
+        {0x1F73, 'e'}, {0x1F74, 'n'}, {0x1F75, 'n'}, {0x1F76, 'i'}, {0x1F77, 'i'}, {0x1F78, 'o'}, {0x1F79, 'o'},
+        {0x1F7A, 'u'}, {0x1F7B, 'u'}, {0x1F7C, 'w'}, {0x1F7D, 'w'}, {0x2126, 'O'},
+    };
+    if (c >= 0xC0 && c <= 0x17F) {
+        return k_latin[c - 0xC0];
+    }
+    for (size_t i = 0; i < sizeof(k_alike) / sizeof(k_alike[0]); i++) {
+        if (k_alike[i].c == c) {
+            return k_alike[i].a;
+        }
+    }
+    return 0;
+}
+
+static const char *plain_name(const char *in, char *out, size_t n)
+{
+    size_t o = 0;
+    int letters = 0, alike = 0;
+    for (const unsigned char *p = (const unsigned char *)in; *p && o + 1 < n;) {
+        uint32_t c = *p++;
+        int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+        if (c >= 0x80) {
+            c &= more == 3 ? 7 : more == 2 ? 15 : 31;
+            for (; more && (*p & 0xC0) == 0x80; more--) {
+                c = c << 6 | (*p++ & 63);
+            }
+            const char a = plain_letter(c);
+            if (!a) {
+                return in;      /* a letter none of these: a real name */
+            }
+            out[o++] = a;
+            letters++;
+            alike++;
+        } else {
+            out[o++] = (char)c;
+            letters += (c | 32) >= 'a' && (c | 32) <= 'z';
+        }
+    }
+    out[o] = 0;
+    return alike * 2 >= letters && alike ? out : in;
+}
+#endif
+
 void im_device_name(const Config *c, int player, char *out, size_t n)
 {
     const int d = device_of(c, player);
-    if (d == -2) {
+    if (d == IM_DEV_NONE) {
         snprintf(out, n, "%s", T(S_NONE));
-    } else if (d == -1) {
-        snprintf(out, n, "%s", T(S_KEYBOARD));
+    } else if (d == IM_DEV_KEYBOARD) {
+        snprintf(out, n, "%s", T(S_KB_MOUSE));
     } else if (d == 0) {
         snprintf(out, n, "%s", T(S_AUTO));
+    } else if (d > IM_DEV_WHEEL) {
+        /* a wheel, by its name; one that isn't set up yet says so */
+        const int k = d - IM_DEV_WHEEL - 1;
+        if (k >= wh_count()) {
+            snprintf(out, n, "%d: - (%s)", d - IM_DEV_WHEEL, T(S_WHEEL_TAG));
+        } else if (!im_wheel_ready(c, k)) {
+            snprintf(out, n, "%d: %s %s", d - IM_DEV_WHEEL, wh_name(k), T(S_W_UNSET));
+        } else {
+            snprintf(out, n, "%d: %s (%s)", d - IM_DEV_WHEEL, wh_name(k), T(S_WHEEL_TAG));
+        }
     } else {
         int cnt = 0;
         SDL_JoystickID *ids = SDL_GetGamepads(&cnt);
         const char *nm = ids && d <= cnt ? SDL_GetGamepadNameForID(ids[d - 1]) : NULL;
+#ifdef XBASED_UWP
+        char plain[128];
+        nm = nm ? plain_name(nm, plain, sizeof(plain)) : NULL;
+        for (const char *q = nm; q && *q; q++) {
+            if ((unsigned char)*q >= 0x80) {
+                /* still not plain letters (look-alikes these don't know):
+                 * the kind of controller instead */
+                const SDL_GamepadType t = SDL_GetGamepadTypeForID(ids[d - 1]);
+                nm = t == SDL_GAMEPAD_TYPE_XBOX360 ? "Xbox 360"
+                     : t == SDL_GAMEPAD_TYPE_XBOXONE ? "Xbox"
+                     : t == SDL_GAMEPAD_TYPE_PS4 ? "DualShock 4"
+                     : t == SDL_GAMEPAD_TYPE_PS5 ? "DualSense" : T(S_HK_PAD);
+                break;
+            }
+        }
+#endif
         snprintf(out, n, "%d: %s", d, nm ? nm : "-");
         SDL_free(ids);
     }
@@ -330,21 +1105,31 @@ void im_cycle_device(Config *c, int player, int delta)
 {
     int cnt = 0;
     SDL_free(SDL_GetGamepads(&cnt));
-    /* auto, keyboard, pad1..padN, none */
-    const int slots = cnt + 3;
+    const int wheels = wh_count();
+    /* auto, keyboard and mouse, pad1..padN, wheel1..wheelM, none (the Xbox
+     * without a keyboard: none there) */
+    const int kb = im_keyboard() ? 1 : 0;
+    const int slots = 1 + kb + cnt + wheels + 1;
     const int d = device_of(c, player);
-    int pos = d == 0 ? 0 : d == -1 ? 1 : d == -2 ? slots - 1 : 1 + d;
+    int pos = d == 0                ? 0
+              : d == IM_DEV_KEYBOARD ? 1
+              : d == IM_DEV_NONE     ? slots - 1
+              : d > IM_DEV_WHEEL     ? 1 + kb + cnt + (d - IM_DEV_WHEEL - 1)
+                                     : kb + d;
+    pos = pos < 0 ? 0 : pos >= slots ? slots - 1 : pos;
     pos = (pos + delta + slots) % slots;
     char k[16], v[16];
     snprintf(k, sizeof(k), "pad.p%d", player + 1);
     if (pos == 0) {
         snprintf(v, sizeof(v), "auto");
-    } else if (pos == 1) {
+    } else if (kb && pos == 1) {
         snprintf(v, sizeof(v), "keyboard");
     } else if (pos == slots - 1) {
         snprintf(v, sizeof(v), "none");
+    } else if (pos > kb + cnt) {
+        snprintf(v, sizeof(v), "wheel%d", pos - kb - cnt);
     } else {
-        snprintf(v, sizeof(v), "pad%d", pos - 1);
+        snprintf(v, sizeof(v), "pad%d", pos - kb);
     }
     cfg_set(c, k, v);
 }
@@ -435,25 +1220,65 @@ static const struct { const char *v, *label; int code; } k_hkp[] = {
     {"back+down", "Back + D-pad down", IM_HKP_BACK_WITH + SDL_GAMEPAD_BUTTON_DPAD_DOWN},
     {"back+left", "Back + D-pad left", IM_HKP_BACK_WITH + SDL_GAMEPAD_BUTTON_DPAD_LEFT},
     {"back+right", "Back + D-pad right", IM_HKP_BACK_WITH + SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+#ifdef XBASED_UWP
+    /* (the menu's, which Back + Start opens whatever is set: the Xbox's
+     * menu row says so) */
+    {"back+start", "Back + Start", IM_HKP_BACK_WITH + SDL_GAMEPAD_BUTTON_START},
+#endif
 };
 /* the menu keeps the Guide button's tap (it always opened it), a
  * screenshot the Share button's; the rest none until set */
+#ifdef XBASED_UWP
+/* the Xbox keeps Guide and Share for itself (games never see them) and has
+ * no touchpad: only Back with a button there, and the menu stays on Back +
+ * Start */
+static const char *const k_hkp_def[IM_HOTKEYS] = {"back+start", "none", "none", "none", "none", "none", "none",
+                                                  "none", "none"};
+
+static bool hkp_shown(int i)
+{
+    return k_hkp[i].code == IM_HKP_NONE || k_hkp[i].code >= IM_HKP_BACK_WITH;
+}
+#else
 static const char *const k_hkp_def[IM_HOTKEYS] = {"guide", "none", "none", "none", "none", "none", "share", "none",
                                                   "none"};
 
+static bool hkp_shown(int i)
+{
+    (void)i;
+    return true;
+}
+#endif
+
+/* the i-th choice this build offers */
+static int hkp_at(int i)
+{
+    for (int k = 0; k < (int)(sizeof(k_hkp) / sizeof(k_hkp[0])); k++) {
+        if (hkp_shown(k) && i-- == 0) {
+            return k;
+        }
+    }
+    return 0;
+}
+
 int im_hkpad_count(void)
 {
-    return (int)(sizeof(k_hkp) / sizeof(k_hkp[0]));
+    int n = 0;
+    for (int k = 0; k < (int)(sizeof(k_hkp) / sizeof(k_hkp[0])); k++) {
+        n += hkp_shown(k);
+    }
+    return n;
 }
 
 const char *im_hkpad_value(int i)
 {
-    return k_hkp[i].v;
+    return k_hkp[hkp_at(i)].v;
 }
 
 const char *im_hkpad_label(int i)
 {
-    return k_hkp[i].label ? k_hkp[i].label : T(S_NONE);
+    const int k = hkp_at(i);
+    return k_hkp[k].label ? k_hkp[k].label : T(S_NONE);
 }
 
 const char *im_hkpad_default(int h)
@@ -464,8 +1289,8 @@ const char *im_hkpad_default(int h)
 static int hkpad_code(const char *v)
 {
     for (int i = 0; v && i < im_hkpad_count(); i++) {
-        if (!SDL_strcasecmp(v, k_hkp[i].v)) {
-            return k_hkp[i].code;
+        if (!SDL_strcasecmp(v, im_hkpad_value(i))) {
+            return k_hkp[hkp_at(i)].code;
         }
     }
     return IM_HKP_NONE;
@@ -532,14 +1357,71 @@ bool im_stick_split(Config *c)
 void im_resolve(ImMap *m, const Config *global, const Config *game)
 {
     memset(m, 0, sizeof(*m));
-    const bool custom = game && cfg_bool(game, "map.custom", false);
+    /* each input's binding and mode the game's own if it has one (#404),
+     * else the global one's */
+    const Config *own = im_custom(game) ? game : NULL;
     for (int p = 0; p < 4; p++) {
-        m->device[p] = device_of(global, p);
+        m->device[p] = im_device_for(global, game, p);
+        m->kind[p] = im_kind_set(game, p);
+        m->kind_global[p] = im_kind_set(global, p);
+        char k[48];
         for (int i = 0; i < IM_INPUTS; i++) {
-            parse(custom ? game : global, p, i, &m->key[p][i], &m->pad[p][i]);
+            map_key(p, i, k, sizeof(k));
+            parse(pick(global, own, k), p, i, &m->key[p][i], &m->pad[p][i]);
+        }
+        for (int i = 0; i < IW_INPUTS; i++) {
+            wmap_key(p, i, k, sizeof(k));
+            wparse(pick(global, own, k), p, i, &m->wkey[p][i], &m->wpad[p][i]);
+        }
+        for (int i = 0; i < ISB_INPUTS; i++) {
+            smap_key(p, i, k, sizeof(k));
+            sparse(pick(global, own, k), p, i, &m->skey[p][i], &m->spad[p][i]);
+        }
+        for (int i = 0; i < IG_INPUTS; i++) {
+            gmap_key(p, i, k, sizeof(k));
+            gparse(pick(global, own, k), p, i, &m->gkey[p][i], &m->gpad[p][i]);
         }
         for (int i = 0; i < IM_MODES; i++) {
-            m->mode[p][i] = (uint8_t)im_mode(custom ? game : global, p, i);
+            mode_key(p, i, k, sizeof(k));
+            m->mode[p][i] = (uint8_t)im_mode(pick(global, own, k), p, i);
+        }
+    }
+    /* the wheels' models set (wheel.<model>.<input>), whichever are plugged
+     * in: the global ones', then the game's own over them */
+    for (int i = 0, n = global->n + (own ? own->n : 0); i < n; i++) {
+        const Config *mc = i < global->n ? global : own;
+        const int at = i < global->n ? i : i - global->n;
+        const char *key = mc->key[at];
+        if (strncmp(key, "wheel.", 6) || !strchr(key + 6, '.')) {
+            continue;
+        }
+        const char *dot = strchr(key + 6, '.');
+        char model[12];
+        snprintf(model, sizeof(model), "%.*s", (int)(dot - key - 6), key + 6);
+        int w = 0;
+        while (w < m->nwm && strcmp(m->wm_model[w], model)) {
+            w++;
+        }
+        if (w == m->nwm) {
+            if (m->nwm == 8) {
+                continue;
+            }
+            m->nwm++;
+            snprintf(m->wm_model[w], sizeof(m->wm_model[w]), "%s", model);
+            for (int j = 0; j < IW_INPUTS; j++) {
+                m->wm_src[w][j] = -1;
+            }
+            m->wm_deg[w] = 270;
+        }
+        if (!strcmp(dot + 1, "deg")) {
+            const int d = atoi(mc->val[at]);
+            m->wm_deg[w] = d < 90 ? 90 : d > 1080 ? 1080 : d;
+            continue;
+        }
+        for (int j = 0; j < IW_INPUTS; j++) {
+            if (!strcmp(dot + 1, wh_input_key(j))) {
+                m->wm_src[w][j] = wh_code_parse(mc->val[at]);
+            }
         }
     }
     for (int h = 0; h < IM_HOTKEYS; h++) {
@@ -579,12 +1461,21 @@ void im_resolve(ImMap *m, const Config *global, const Config *game)
                                              ? 1.0f
                                              : SDL_clamp(atoi(rv), 0, 300) / 100.0f;
     m->dc_pause = cfg_bool(global, "pad.dcpause", true);
+#ifdef XBASED_UWP
+    m->bg_ignore = false;   /* (the Xbox: the app is always the one in front) */
+#else
+    m->bg_ignore = cfg_bool(global, "pad.bgignore", false);
+#endif
     im_set_face(global);
     const Config *ms = game && cfg_get(game, "mouse.stick") ? game : global;
     const char *stick = cfg_get(ms, "mouse.stick");
     m->mouse_stick = !stick ? 0 : !strcmp(stick, "left") ? 1 : !strcmp(stick, "right") ? 2 : 0;
     const Config *mv = game && cfg_get(game, "mouse.sens") ? game : global;
     m->mouse_sens = cfg_int(mv, "mouse.sens", 100) / 100.0f;
+    /* the light guns' sights: none with a real gun working as a mouse */
+    const Config *gs = game && cfg_get(game, "gun.sight") ? game : global;
+    const char *sight = cfg_get(gs, "gun.sight");
+    m->gun_sight = !sight ? 2 : !strcmp(sight, "off") ? 0 : !strcmp(sight, "stick") ? 1 : 2;
 }
 
 static bool g_face_swap;
@@ -628,7 +1519,8 @@ static float pad_value(SDL_Gamepad *g, int pad)
  * buttons' enumeration (SDL_hidapi_ps3.c: sixteen axes, no other count).
  * Only while the button is down: a driver whose extra axes rest at their
  * centre would have every button half pressed. A clone that reports none (0
- * while pressed) is the button's press. */
+ * while pressed) is the button's press. Their eleven buttons too: DsHidMini's
+ * SDF mode, read as a plain joystick, has seventeen and its own order. */
 static float pad_pressure(SDL_Gamepad *g, int button)
 {
     static const signed char k_axis[SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1] = {
@@ -642,7 +1534,7 @@ static float pad_pressure(SDL_Gamepad *g, int button)
         return -1;
     }
     SDL_Joystick *j = SDL_GetGamepadJoystick(g);
-    if (!j || SDL_GetNumJoystickAxes(j) != 16) {
+    if (!j || SDL_GetNumJoystickAxes(j) != 16 || SDL_GetNumJoystickButtons(j) != 11) {
         return -1;
     }
     if (!SDL_GetGamepadButton(g, (SDL_GamepadButton)button)) {
@@ -749,12 +1641,17 @@ void im_mouse_move(float dx, float dy)
     }
 }
 
+/* the mouse as a wheel's steering: moved sideways it turns, and stays
+ * turned as a wheel does (-1..1) */
+static float g_msteer;
+
 void im_mouse_buttons(uint32_t mask, bool held)
 {
     g_mouse.held = held;
     g_mouse.buttons = held ? mask : 0;
     if (!held) {
         g_mouse.dx = g_mouse.dy = g_mouse.sx = g_mouse.sy = 0;
+        g_msteer = 0;
     }
 }
 
@@ -852,6 +1749,223 @@ void im_read_mouse(const ImMap *m, int p, const bool *keys, SDL_Gamepad *pad, bo
         *sx = (int16_t)((inv & 1 ? -mx : mx) * 32767);
         *sy = (int16_t)((inv & 2 ? -my : my) * 32767);
     }
+}
+
+/* The mouse across this many pixels at 100% turns the wheel lock to lock */
+#define MOUSE_STEER_PX 1200.0f
+
+void im_wheel_inputs(const ImMap *m, int p, int wheel, const bool *keys, SDL_Gamepad *pad, bool mouse,
+                     float v[IW_INPUTS], float *steer)
+{
+    int mi = -1;
+    if (wheel >= 0) {
+        char model[16];
+        wh_model(wheel, model, sizeof(model));
+        for (int i = 0; i < m->nwm; i++) {
+            if (!strcmp(m->wm_model[i], model)) {
+                mi = i;
+            }
+        }
+    }
+    float wv[IW_INPUTS];
+    for (int i = 0; i < IW_INPUTS; i++) {
+        const SDL_Keycode k = m->wkey[p][i];
+        float kv = 0;
+        if (k & IM_KEY_MOUSE) {
+            kv = mouse && (g_mouse.buttons & SDL_BUTTON_MASK(k & 7u)) ? 1.0f : 0.0f;
+        } else if (keys && k) {
+            kv = keys[SDL_GetScancodeFromKey(k, NULL)] ? 1.0f : 0.0f;
+        }
+        const int pe = m->wpad[p][i];
+        float pv = pad_value(pad, pe);
+        if (pe >= 1000 && (pe - 1000) / 2 >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER) {
+            pv = im_trigger(pv, m->trigger_dz, m->trigger_full);
+        }
+        v[i] = kv > pv ? kv : pv;
+        const int code = wheel < 0 ? 0 : mi >= 0 && m->wm_src[mi][i] >= 0 ? m->wm_src[mi][i] : wh_default(wheel, i);
+        wv[i] = wh_value(wheel, code);
+    }
+    /* the steering: a stick's past the left stick's dead zone, a wheel's at
+     * its degrees for a full turn, the mouse's where it was turned to */
+    float s = v[IW_STEER_R] - v[IW_STEER_L];
+    const float dz = m->deadzone[0], as = fabsf(s);
+    s = as <= dz ? 0 : copysignf((as - dz) / (1 - dz), s);
+    if (wheel >= 0) {
+        const int deg = mi >= 0 ? m->wm_deg[mi] : 270;
+        const float w = (wv[IW_STEER_R] - wv[IW_STEER_L]) * (float)wh_range(wheel) / (float)deg;
+        s = fabsf(w) > fabsf(s) ? w : s;
+    }
+    if (mouse) {
+        const float sens = m->mouse_sens > 0.05f ? m->mouse_sens : 0.05f;
+        g_msteer += g_mouse.dx * 2 / (MOUSE_STEER_PX / sens);
+        g_msteer = g_msteer > 1 ? 1 : g_msteer < -1 ? -1 : g_msteer;
+        g_mouse.dx = g_mouse.dy = 0;
+        if (fabsf(s) < 0.01f) {
+            s = g_msteer;   /* (keys turning: theirs, the mouse's back as they're let go) */
+        }
+    }
+    *steer = s > 1 ? 1 : s < -1 ? -1 : s;
+    for (int i = 0; i < IW_INPUTS; i++) {
+        v[i] = wv[i] > v[i] ? wv[i] : v[i];
+    }
+}
+
+void im_read_wheel(const ImMap *m, int p, int wheel, const bool *keys, SDL_Gamepad *pad, bool mouse, ImPad *out)
+{
+    float v[IW_INPUTS], s;
+    im_wheel_inputs(m, p, wheel, keys, pad, mouse, v, &s);
+    memset(out, 0, sizeof(*out));
+    out->lx = (int16_t)(s * 32767);
+    /* A B X Y Black White, the gears on B (up) and X (down) as Forza and
+     * the wheel's games set them; the pedals on the triggers */
+    const float an[8] = {v[IW_A], fmaxf(v[IW_B], v[IW_GEAR_UP]), fmaxf(v[IW_X], v[IW_GEAR_DOWN]), v[IW_Y],
+                         v[IW_BLACK], v[IW_WHITE], v[IW_BRAKE], v[IW_GAS]};
+    for (int i = 0; i < 8; i++) {
+        out->analog[i] = (uint8_t)(an[i] >= 1 ? 255 : i < 6 && an[i] <= 0.1f ? 0 : an[i] * 255);
+    }
+    static const int k_bits[6] = {IW_UP, IW_DOWN, IW_LEFT, IW_RIGHT, IW_START, IW_BACK};
+    for (int b = 0; b < 6; b++) {
+        if (v[k_bits[b]] > 0.5f) {
+            out->buttons |= (uint16_t)(1u << b);
+        }
+    }
+}
+
+/* ---- the Steel Battalion controller at play (#373) ------------------------------- */
+
+typedef struct SbcRun {
+    uint64_t prev;      /* the inputs down at the last read */
+    uint8_t switches;   /* bit n: ISB_FILTER + n up */
+    int8_t gear;
+    uint8_t tuner;
+} SbcRun;
+static SbcRun g_sbr[4] = {{0, 0, -1, 0}, {0, 0, -1, 0}, {0, 0, -1, 0}, {0, 0, -1, 0}};
+
+/* a lever's two ways (-1..1) past a dead zone */
+static float lever(float neg, float pos, float dz)
+{
+    const float v = pos - neg, a = fabsf(v);
+    return a <= dz ? 0 : copysignf(fminf(1.0f, (a - dz) / (1 - dz)), v);
+}
+
+/* an input's value from its key (or mouse button) and its gamepad element */
+static float sbc_input(const ImMap *m, int p, const bool *keys, SDL_Gamepad *pad, bool mouse, int i)
+{
+    const SDL_Keycode k = m->skey[p][i];
+    float kv = 0;
+    if (k & IM_KEY_MOUSE) {
+        kv = mouse && (g_mouse.buttons & SDL_BUTTON_MASK(k & 7u)) ? 1.0f : 0.0f;
+    } else if (keys && k) {
+        kv = keys[SDL_GetScancodeFromKey(k, NULL)] ? 1.0f : 0.0f;
+    }
+    const int pe = m->spad[p][i];
+    float pv = pad_value(pad, pe);
+    if (pe >= 1000 && (pe - 1000) / 2 >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER) {
+        pv = im_trigger(pv, m->trigger_dz, m->trigger_full);
+    }
+    return kv > pv ? kv : pv;
+}
+
+/* ---- a light gun at play ---------------------------------------------------------- */
+
+void im_gun_inputs(const ImMap *m, int p, const bool *keys, SDL_Gamepad *pad, uint32_t mouse, float v[IG_INPUTS])
+{
+    for (int i = 0; i < IG_INPUTS; i++) {
+        const SDL_Keycode k = m->gkey[p][i];
+        float kv = 0;
+        if (k & IM_KEY_MOUSE) {
+            kv = mouse & SDL_BUTTON_MASK(k & 7u) ? 1.0f : 0.0f;
+        } else if (keys && k) {
+            kv = keys[SDL_GetScancodeFromKey(k, NULL)] ? 1.0f : 0.0f;
+        }
+        const int pe = m->gpad[p][i];
+        float pv = pad_value(pad, pe);
+        if (pe >= 1000 && (pe - 1000) / 2 >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER) {
+            pv = im_trigger(pv, m->trigger_dz, m->trigger_full);
+        }
+        v[i] = kv > pv ? kv : pv;
+    }
+}
+
+bool im_sbc_held(const ImMap *m, int p, const bool *keys, SDL_Gamepad *pad, bool mouse, int input)
+{
+    return input >= 0 && input < ISB_INPUTS && sbc_input(m, p, keys, pad, mouse, input) > 0.5f;
+}
+
+void im_read_sbc(const ImMap *m, int p, const bool *keys, SDL_Gamepad *pad, bool mouse, uint64_t extra,
+                 NcSbcState *out, uint64_t *down)
+{
+    float v[ISB_INPUTS];
+    uint64_t held = 0;
+    for (int i = 0; i < ISB_INPUTS; i++) {
+        v[i] = sbc_input(m, p, keys, pad, mouse, i);
+        if (extra >> i & 1) {
+            v[i] = 1;
+        }
+        if (v[i] > 0.5f) {
+            held |= 1ull << i;
+        }
+    }
+    SbcRun *r = &g_sbr[p & 3];
+    const uint64_t pressed = held & ~r->prev;
+    r->prev = held;
+    for (int i = ISB_FILTER; i <= ISB_VT; i++) {
+        if (pressed >> i & 1) {
+            r->switches ^= (uint8_t)(1u << (i - ISB_FILTER));
+        }
+    }
+    /* the gear lever: R, N, 1 to 5, a step a press */
+    if (pressed >> ISB_GEAR_UP & 1) {
+        r->gear = r->gear == -2 ? -1 : r->gear == -1 ? 1 : r->gear < 5 ? r->gear + 1 : 5;
+    }
+    if (pressed >> ISB_GEAR_DOWN & 1) {
+        r->gear = r->gear == 1 ? -1 : r->gear == -1 ? -2 : r->gear > 1 ? r->gear - 1 : r->gear;
+    }
+    if (pressed >> ISB_TUNER_LEFT & 1) {
+        r->tuner = (uint8_t)((r->tuner + 15) & 15);
+    }
+    if (pressed >> ISB_TUNER_RIGHT & 1) {
+        r->tuner = (uint8_t)((r->tuner + 1) & 15);
+    }
+    memset(out, 0, sizeof(*out));
+    const uint64_t buttons = held & ((1ull << ISB_BUTTONS) - 1) & ~(0x1full << ISB_FILTER);
+    out->buttons = buttons | (uint64_t)r->switches << ISB_FILTER;
+    /* the levers: the aiming lever as the right stick takes it (the
+     * mouse's moves push it), the rotation lever as the left one */
+    float ax = lever(v[ISB_AIM_LEFT], v[ISB_AIM_RIGHT], m->deadzone[1]);
+    float ay = lever(v[ISB_AIM_UP], v[ISB_AIM_DOWN], m->deadzone[1]);
+    float mx, my;
+    if (mouse && mouse_stick(m, &mx, &my)) {
+        ax = mx;
+        ay = -my;
+    }
+    out->aim_x = (uint8_t)(128 + (int)lroundf(ax * 127));
+    out->aim_y = (uint8_t)(128 + (int)lroundf(ay * 127));
+    out->rotation = (int16_t)(lever(v[ISB_ROT_LEFT], v[ISB_ROT_RIGHT], m->deadzone[0]) * 32767);
+    out->sight_x = (int16_t)((v[ISB_SIGHT_RIGHT] - v[ISB_SIGHT_LEFT]) * 32767);
+    out->sight_y = (int16_t)((v[ISB_SIGHT_DOWN] - v[ISB_SIGHT_UP]) * 32767);
+    out->pedal[0] = (uint16_t)(v[ISB_SLIDE] * 65535);
+    out->pedal[1] = (uint16_t)(v[ISB_BRAKE] * 65535);
+    out->pedal[2] = (uint16_t)(v[ISB_ACCEL] * 65535);
+    out->tuner = r->tuner;
+    out->gear = r->gear;
+    *down = held;
+}
+
+void im_sbc_seed(int p, uint8_t switches, int gear, int tuner)
+{
+    SbcRun *r = &g_sbr[p & 3];
+    r->switches = switches & 0x1f;
+    r->gear = (int8_t)gear;
+    r->tuner = (uint8_t)(tuner & 15);
+}
+
+void im_sbc_status(int p, uint8_t *switches, int *gear, int *tuner)
+{
+    const SbcRun *r = &g_sbr[p & 3];
+    *switches = r->switches;
+    *gear = r->gear;
+    *tuner = r->tuner;
 }
 
 /* ---- the modes at play (#543) ---------------------------------------------------- */

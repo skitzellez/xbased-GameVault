@@ -8,6 +8,7 @@
 
 #include <SDL3/SDL.h>
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,18 @@ static void trim(char *s)
     memmove(s, s + i, strlen(s + i) + 1);
 }
 
+FILE *cfg_open(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+#ifdef _WIN32
+    for (int i = 0; !f && errno == EACCES && i < 40; i++) {
+        SDL_Delay(5);
+        f = fopen(path, "rb");
+    }
+#endif
+    return f;
+}
+
 void cfg_load(Config *c, const char *path)
 {
     /* path may be c's own (a reload: cfg_load(c, c->path)): kept before
@@ -74,7 +87,7 @@ void cfg_load(Config *c, const char *path)
     snprintf(c->path, sizeof(c->path), "%s", p);
     path = c->path;
     seen_now(path);
-    FILE *f = fopen(path, "rb");
+    FILE *f = cfg_open(path);
     if (!f) {
         return;
     }
@@ -105,10 +118,21 @@ void cfg_load(Config *c, const char *path)
     fclose(f);
 }
 
+/* The settings written to a file of this process's own, then put in the
+ * file's place in one step (#601). Two processes saving at once (the two
+ * dashboards a game's quit left) shared one ".tmp": the second emptied the
+ * first's as it was written, and its remove took away the file the first had
+ * just put in place, so there was no settings file left; the next start had
+ * the defaults and saved them over everything. Removed before the rename, the
+ * file was also missing for a moment, and read then, it was the defaults too. */
 bool cfg_save(const Config *c)
 {
     char tmp[1100];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", c->path);
+#ifdef _WIN32
+    snprintf(tmp, sizeof(tmp), "%s.%lu.tmp", c->path, (unsigned long)GetCurrentProcessId());
+#else
+    snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", c->path, (long)getpid());
+#endif
     FILE *f = fopen(tmp, "wb");
     if (!f) {
         return false;
@@ -123,9 +147,20 @@ bool cfg_save(const Config *c)
             fprintf(f, "%s=%s\n", c->key[i], c->val[i]);
         }
     }
-    fclose(f);
-    remove(c->path);
-    const bool ok = rename(tmp, c->path) == 0;
+    bool ok = !ferror(f);
+    ok = fclose(f) == 0 && ok;     /* (a disk that's full: the old file kept) */
+    /* in its place at once (Windows: a reader that has it open for that
+     * moment refuses the replace, tried again) */
+    for (int i = 0; ok && i < 40 && !SDL_RenamePath(tmp, c->path); i++) {
+        if (i == 39) {
+            ok = false;
+        } else {
+            SDL_Delay(5);
+        }
+    }
+    if (!ok) {
+        remove(tmp);
+    }
     seen_now(c->path);
     return ok;
 }
@@ -209,6 +244,15 @@ bool cfg_shaders_migrate(Config *c)
         had |= cfg_get(c, "shaders") != NULL;
         cfg_unset(c, "shaders");
         cfg_set(c, "shaders.reset", "4");
+    }
+    reset = cfg_get(c, "shaders.reset");
+    if (atoi(reset) < 5) {
+        /* 5 (after 1.2.34): the interpreters on every GPU now (AMD's, Dozen's,
+         * without pipeline libraries): the shader mode chosen before goes
+         * once, every install in the hybrid mode */
+        had |= cfg_get(c, "shaders") != NULL;
+        cfg_unset(c, "shaders");
+        cfg_set(c, "shaders.reset", "5");
     }
     /* the GPU precision (1.1.2's exact or fast): this layer hasn't it */
     if (cfg_get(c, "precision")) {
@@ -391,6 +435,56 @@ const char *cfg_data_dir(void)
     }
 #endif
     return dir;
+}
+
+static void settings_dir(char *out, size_t n)
+{
+    snprintf(out, n, "%ssettings", cfg_data_dir());
+#ifdef XBASED_UWP
+    cfg_make_dir(out);
+#else
+    SDL_CreateDirectory(out);
+#endif
+}
+
+void cfg_game_path(const char *key, char *out, size_t n)
+{
+    char d[1100];
+    settings_dir(d, sizeof(d));
+    snprintf(out, n, "%s/%s.ini", d, key);
+    if (!SDL_GetPathInfo(out, NULL)) {
+        char old[1200];
+        snprintf(old, sizeof(old), "%sgames/%s.ini", cfg_data_dir(), key);
+        if (SDL_GetPathInfo(old, NULL)) {
+            SDL_RenamePath(old, out);
+        }
+    }
+}
+
+int cfg_game_settings_move(void)
+{
+    char games[1100], d[1100];
+    snprintf(games, sizeof(games), "%sgames", cfg_data_dir());
+    int n = 0, moved = 0;
+    char **names = SDL_GlobDirectory(games, "*.ini", SDL_GLOB_CASEINSENSITIVE, &n);
+    if (!names || !n) {
+        SDL_free(names);
+        return 0;
+    }
+    settings_dir(d, sizeof(d));
+    for (int i = 0; i < n; i++) {
+        char from[1300], to[1300];
+        if (strchr(names[i], '/') || strchr(names[i], '\\')) {
+            continue;   /* (the games folder's own files only, not a game folder's) */
+        }
+        snprintf(from, sizeof(from), "%s/%s", games, names[i]);
+        snprintf(to, sizeof(to), "%s/%s", d, names[i]);
+        if (!SDL_GetPathInfo(to, NULL) && SDL_RenamePath(from, to)) {
+            moved++;
+        }
+    }
+    SDL_free(names);
+    return moved;
 }
 
 bool cfg_run(const char *const *args)

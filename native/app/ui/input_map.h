@@ -9,6 +9,8 @@
 
 #include "native/app/ui/config.h"
 #include "native/app/ui/i18n.h"
+#include "native/app/ui/sbc.h"
+#include "native/app/ui/wheel.h"
 
 #include <SDL3/SDL.h>
 #include <stdint.h>
@@ -56,13 +58,109 @@ void im_bind_key(Config *c, int player, int input, SDL_Keycode k);
 void im_bind_button(Config *c, int player, int input, int button);
 void im_bind_axis(Config *c, int player, int input, int signed_axis);   /* (axis + 1) * sign */
 void im_unbind(Config *c, int player, int input);
-/* a button's mode (IM_MODE_*), and the next one in turn (delta +1 or -1) */
+/* a button's mode (IM_MODE_*), and the next one in turn (delta +1 or -1)
+ * after the one shown, in c (shown: the controls as they are, a game's own
+ * over the global ones; c itself for the global ones) */
 int im_mode(const Config *c, int player, int input);
-void im_cycle_mode(Config *c, int player, int input, int delta);
+void im_cycle_mode(Config *c, const Config *shown, int player, int input, int delta);
 void im_clear_map(Config *c, int player);
 void im_copy_map(Config *to, const Config *from, int player);
 void im_device_name(const Config *c, int player, char *out, size_t n);
 void im_cycle_device(Config *c, int player, int delta);
+/* A player's device as the settings have it: IM_DEV_NONE, IM_DEV_KEYBOARD,
+ * 0 auto, k the k-th gamepad, IM_DEV_WHEEL + k the k-th wheel */
+#define IM_DEV_NONE (-2)
+#define IM_DEV_KEYBOARD (-1)
+#define IM_DEV_WHEEL 100
+int im_device(const Config *c, int player);
+/* A game's own device for a player ("pad.p1" in its settings, "auto" one
+ * too), the global one's when it has none; and the game's in turn, none of
+ * its own (the global one) before the first */
+bool im_device_own(const Config *game, int player);
+int im_device_for(const Config *global, const Config *game, int player);
+void im_cycle_game_device(Config *game, int player, int delta);
+
+/* A game's own controls ("map.custom", on from the first change on its
+ * screens): the inputs it has its own binding or mode for, of any player,
+ * the controller or the wheel or Steel Battalion's controller; the rest the
+ * global ones'. On, with none yet (any old ones left from before, gone);
+ * off, all of its own gone. */
+bool im_custom(const Config *game);
+void im_custom_set(Config *game, bool on);
+/* off once none of its own is left */
+void im_custom_tidy(Config *game);
+/* the controls a game has: the global ones, its own over them (out a copy
+ * to show, never saved) */
+void im_merge(Config *out, const Config *global, const Config *game);
+/* The keyboard and mouse among the devices: always on a computer, on the
+ * Xbox while one is plugged in (without, it looks like a console) */
+bool im_keyboard(void);
+
+/* The kind of controller a port shows the game ("kind.p1", what the console
+ * sees): auto, as its device is (a wheel a wheel, the rest the Duke) and
+ * the game is (Steel Battalion's controller on player 1's port in its
+ * games, #373), or one chosen, plugged into that port for every game as on
+ * a console. A game's own choice comes first, then what the game needs
+ * (Steel Battalion's controller, a light gun), then the global one.
+ * (NC_XID_*'s order.) */
+enum { IM_KIND_AUTO = -1, IM_KIND_PAD, IM_KIND_WHEEL, IM_KIND_SBC, IM_KIND_GUN, IM_KINDS };
+int im_kind_set(const Config *c, int player);       /* the setting in c: IM_KIND_AUTO if none */
+void im_cycle_kind(Config *c, int player, int delta);
+const char *im_kind_name(int kind);
+/* The kind a port shows: the game's setting (game_set), else what the game
+ * needs, else the global setting (global_set), else as the device is
+ * (title_id: the game's, 0 none) */
+int im_kind_of(int game_set, int global_set, int player, bool device_is_wheel, uint32_t title_id);
+
+/* A steering wheel's inputs (IW_*, wheel.h) as a player's gamepad and keys
+ * give them ("whl.p1.gas=W|a5+", the Duke's syntax), and as a wheel's own
+ * elements give them, by its model ("wheel.046d_c262.gas=a2"), with its
+ * degrees for a full turn in the game ("wheel.046d_c262.deg=270"). wheel:
+ * the k-th open wheel, -1 a gamepad and keys. */
+const char *im_wheel_label(int input);
+void im_wbinding_parts(const Config *c, int player, int wheel, int input, char *key, size_t kn, char *el,
+                       size_t en);
+/* The steering's (input IW_STEER_L) or the d-pad's (IW_UP) elements as one
+ * name, when they are one axis's halves or one hat's (a stick's X, the
+ * gamepad's d-pad): "Axis 1", "D-pad"; false when they aren't */
+bool im_wgroup_name(const Config *c, int player, int wheel, int input, char *out, size_t n);
+void im_wbind_key(Config *c, int player, int input, SDL_Keycode k);
+void im_wbind_button(Config *c, int player, int input, int button);
+void im_wbind_axis(Config *c, int player, int input, int signed_axis);
+void im_wbind_code(Config *c, int wheel, int input, int code);
+void im_wunbind(Config *c, int player, int wheel, int input);
+void im_wclear(Config *c, int player, int wheel);
+int im_wheel_degrees(const Config *c, int wheel);
+void im_set_wheel_degrees(Config *c, int wheel, int deg);
+/* The wheel set up: SDL knows it, or its elements were set */
+bool im_wheel_ready(const Config *c, int wheel);
+/* The Steel Battalion controller's inputs (ISB_*, sbc.h) as a player's
+ * gamepad and keys give them ("sbc.p1.hatch=H|b3", the Duke's syntax) */
+void im_sbinding_parts(const Config *c, int player, int input, char *key, size_t kn, char *el, size_t en);
+void im_sbind_key(Config *c, int player, int input, SDL_Keycode k);
+void im_sbind_button(Config *c, int player, int input, int button);
+void im_sbind_axis(Config *c, int player, int input, int signed_axis);
+void im_sunbind(Config *c, int player, int input);
+void im_sclear(Config *c, int player);
+/* A light gun's inputs as a player's gamepad and keys give them
+ * ("gun.p1.trigger=Mouse Left|a5+", the Duke's syntax): the trigger (its A),
+ * a shot off the screen (a reload), its sight moved four ways (the mouse
+ * points it where the pointer is, whatever is bound), its buttons, its
+ * d-pad and its thumbstick (sThumbRX, RY) */
+enum {
+    IG_TRIGGER, IG_RELOAD, IG_AIM_UP, IG_AIM_DOWN, IG_AIM_LEFT, IG_AIM_RIGHT,
+    IG_B, IG_X, IG_Y, IG_BLACK, IG_WHITE, IG_START, IG_BACK,
+    IG_UP, IG_DOWN, IG_LEFT, IG_RIGHT, IG_TUP, IG_TDOWN, IG_TLEFT, IG_TRIGHT,
+    IG_INPUTS
+};
+const char *im_gun_label(int input);
+void im_gbinding_parts(const Config *c, int player, int input, char *key, size_t kn, char *el, size_t en);
+int im_gbinding_pad(const Config *c, int player, int input);
+void im_gbind_key(Config *c, int player, int input, SDL_Keycode k);
+void im_gbind_button(Config *c, int player, int input, int button);
+void im_gbind_axis(Config *c, int player, int input, int signed_axis);
+void im_gunbind(Config *c, int player, int input);
+void im_gclear(Config *c, int player);
 void im_hotkey_name(const Config *c, int h, char *out, size_t n);
 /* A shortcut's key with the modifiers held (SDL_KMOD_*: Ctrl, Alt and
  * Shift kept), as "Ctrl+Alt+Shift+F5"; a modifier alone isn't one. */
@@ -99,7 +197,23 @@ int im_face(int button);
 typedef struct ImMap {
     SDL_Keycode key[4][IM_INPUTS];
     int pad[4][IM_INPUTS];      /* 0 none; 1 + button; 1000 + axis * 2 + (negative) */
-    int device[4];              /* -2 none, -1 keyboard only, 0 auto, k: the k-th gamepad */
+    int device[4];              /* im_device's */
+    int kind[4];                /* IM_KIND_*: the game's choice (auto: none, im_kind_of) */
+    int kind_global[4];         /* and the global one */
+    /* the wheel's inputs: a gamepad's and keys (whl.pN), and the wheels'
+     * own by model (wheel.<model>.<input>; -1: the wheel's default) */
+    SDL_Keycode wkey[4][IW_INPUTS];
+    int wpad[4][IW_INPUTS];
+    int nwm;
+    char wm_model[8][12];
+    int wm_src[8][IW_INPUTS];
+    int wm_deg[8];
+    /* the Steel Battalion controller's (sbc.pN) */
+    SDL_Keycode skey[4][ISB_INPUTS];
+    int spad[4][ISB_INPUTS];
+    /* a light gun's (gun.pN) */
+    SDL_Keycode gkey[4][IG_INPUTS];
+    int gpad[4][IG_INPUTS];
     SDL_Keycode hotkey[IM_HOTKEYS];
     uint8_t hk_mod[IM_HOTKEYS];     /* 1 Ctrl, 2 Alt, 4 Shift: held with the key */
     int hk_pad[IM_HOTKEYS];         /* IM_HKP_* */
@@ -116,10 +230,12 @@ typedef struct ImMap {
     float rumble_gain;          /* rumble: its strength, 1 = the game's own (0..3, the game's over the global) */
     uint8_t mode[4][IM_MODES];  /* each button's IM_MODE_* (mode.p1.a), with the mapping */
     bool dc_pause;          /* a player's controller gone mid-game: the menu (pad.dcpause, #400) */
+    bool bg_ignore;         /* the controllers not the game's while its window isn't in front (pad.bgignore, #592) */
     /* the mouse (#255): the stick it moves (mouse.stick: 0 none, 1 left, 2
      * right) and how fast (mouse.sens, 1 = 100%), the game's over the global */
     int mouse_stick;
     float mouse_sens;
+    int gun_sight;          /* gun.sight: the light guns' sights drawn, 2 all, 1 those aimed with a stick or keys, 0 none */
 } ImMap;
 void im_resolve(ImMap *m, const Config *global, const Config *game);
 
@@ -151,6 +267,34 @@ float im_trigger(float a, float deadzone, float full);
 void im_mouse_move(float dx, float dy);
 void im_mouse_buttons(uint32_t mask, bool held);
 void im_read_mouse(const ImMap *m, int p, const bool *keys, SDL_Gamepad *pad, bool mouse, ImPad *out);
+/* Player p's state as a steering wheel gives it (IW_*): the k-th open
+ * wheel's elements (wheel -1: none), keys, a gamepad and the mouse, whose
+ * moves sideways turn it */
+void im_read_wheel(const ImMap *m, int p, int wheel, const bool *keys, SDL_Gamepad *pad, bool mouse, ImPad *out);
+/* The same before it becomes the Duke's: each input's reading (0..1) and
+ * the steering (-1..1, right positive) */
+void im_wheel_inputs(const ImMap *m, int p, int wheel, const bool *keys, SDL_Gamepad *pad, bool mouse,
+                     float v[IW_INPUTS], float *steer);
+/* Player p's state as the Steel Battalion controller gives it (NcSbcState's
+ * fields, usb.h): keys, a gamepad and the mouse (it moves the aiming
+ * lever), with `extra` the inputs the panel on the screen presses (bit
+ * ISB_*); the system switches flip, the gear lever and the dial step on
+ * their inputs' presses. down: the inputs down now (bit ISB_*). */
+struct NcSbcState;
+void im_read_sbc(const ImMap *m, int p, const bool *keys, SDL_Gamepad *pad, bool mouse, uint64_t extra,
+                 struct NcSbcState *out, uint64_t *down);
+/* Player p's light gun's inputs (IG_*) as bound, each 0..1: keys, a
+ * gamepad and the mouse's buttons down for it (SDL_BUTTON_MASK) */
+void im_gun_inputs(const ImMap *m, int p, const bool *keys, SDL_Gamepad *pad, uint32_t mouse,
+                   float v[IG_INPUTS]);
+/* Whether one of its inputs (ISB_*) is held now */
+bool im_sbc_held(const ImMap *m, int p, const bool *keys, SDL_Gamepad *pad, bool mouse, int input);
+/* Where player p's switches (bit n: ISB_FILTER + n up), gear lever (-2 R,
+ * -1 N, 1..5) and dial (0..15) are */
+void im_sbc_status(int p, uint8_t *switches, int *gear, int *tuner);
+/* ... set there (a state's, nc_sbc_restored) */
+void im_sbc_seed(int p, uint8_t switches, int gear, int tuner);
+
 /* The buttons' modes (#543) on player p's read state, now_ms the time it was
  * read: toggled buttons held down until pressed again, held ones tapped as
  * they go down and as they come up. Called once a read, in order. */

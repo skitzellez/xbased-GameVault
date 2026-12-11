@@ -44,12 +44,48 @@ bool sc_make(const char *name, const char *game, const char *icon_png, const cha
     return false;
 }
 
+void sc_repair(void) {}
+
 #elif defined(_WIN32)
 #define COBJMACROS
 #include <windows.h>
 #include <objbase.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <propsys.h>
+#include "native/core/nc.h"
+
+/* System.AppUserModel.PreventPinning on a game's shortcut. The shell takes
+ * a shortcut to xbased.exe on the desktop for xbased itself: its name and
+ * icon became every xbased window's on a taskbar that combines its buttons
+ * (Windows 10's, StartAllBack's, Windows 11's set to), the last game's whose
+ * shortcut was made (#600). A shortcut that can't be pinned is never taken
+ * for the program it starts. */
+static const PROPERTYKEY k_prevent_pinning = {
+    {0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 9};
+static const IID k_iid_store = {0x886d8eeb, 0x8cf2, 0x4446, {0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99}};
+
+/* the mark set on the link (not saved yet); true if it was set now */
+static bool prevent_pinning(IShellLinkW *sl)
+{
+    IPropertyStore *ps = NULL;
+    if (FAILED(IShellLinkW_QueryInterface(sl, &k_iid_store, (void **)&ps))) {
+        return false;
+    }
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    const bool had = SUCCEEDED(IPropertyStore_GetValue(ps, &k_prevent_pinning, &pv)) && pv.vt == VT_BOOL &&
+                     pv.boolVal;
+    PropVariantClear(&pv);
+    bool set = false;
+    if (!had) {
+        pv.vt = VT_BOOL;
+        pv.boolVal = VARIANT_TRUE;
+        set = SUCCEEDED(IPropertyStore_SetValue(ps, &k_prevent_pinning, &pv)) && SUCCEEDED(IPropertyStore_Commit(ps));
+    }
+    IPropertyStore_Release(ps);
+    return set;
+}
 
 /* UTF-8 to UTF-16, with Windows' own path separators */
 static void wide(const char *s, wchar_t *out, int n)
@@ -105,6 +141,7 @@ bool sc_make(const char *name, const char *game, const char *icon_png, const cha
         } else {
             IShellLinkW_SetIconLocation(sl, exe, 0);
         }
+        prevent_pinning(sl);
         IPersistFile *pf = NULL;
         ok = SUCCEEDED(IShellLinkW_QueryInterface(sl, &IID_IPersistFile, (void **)&pf));
         if (ok) {
@@ -120,6 +157,61 @@ bool sc_make(const char *name, const char *game, const char *icon_png, const cha
         WideCharToMultiByte(CP_UTF8, 0, lnk, -1, where, (int)n, NULL, NULL);
     }
     return ok;
+}
+
+static DWORD WINAPI repair_thread(void *arg)
+{
+    (void)arg;
+    const HRESULT init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    wchar_t exe[MAX_PATH], pat[MAX_PATH + 300], lnk[MAX_PATH + 300], target[MAX_PATH], args[2100];
+    PWSTR desk = NULL;
+    int marked = 0;
+    if (GetModuleFileNameW(NULL, exe, MAX_PATH) && SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_Desktop, 0, NULL, &desk))) {
+        _snwprintf(pat, MAX_PATH + 300, L"%ls\\*.lnk", desk);
+        pat[MAX_PATH + 299] = 0;
+        WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileW(pat, &fd);
+        for (bool more = f != INVALID_HANDLE_VALUE; more; more = FindNextFileW(f, &fd)) {
+            _snwprintf(lnk, MAX_PATH + 300, L"%ls\\%ls", desk, fd.cFileName);
+            lnk[MAX_PATH + 299] = 0;
+            IShellLinkW *sl = NULL;
+            IPersistFile *pf = NULL;
+            if (FAILED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&sl))) {
+                break;
+            }
+            /* this xbased.exe with a quoted game's file: one sc_make made */
+            if (SUCCEEDED(IShellLinkW_QueryInterface(sl, &IID_IPersistFile, (void **)&pf)) &&
+                SUCCEEDED(IPersistFile_Load(pf, lnk, STGM_READWRITE)) &&
+                SUCCEEDED(IShellLinkW_GetPath(sl, target, MAX_PATH, NULL, SLGP_RAWPATH)) && !_wcsicmp(target, exe) &&
+                SUCCEEDED(IShellLinkW_GetArguments(sl, args, 2100)) && args[0] == L'"' && prevent_pinning(sl) &&
+                SUCCEEDED(IPersistFile_Save(pf, lnk, TRUE))) {
+                marked++;
+            }
+            if (pf) {
+                IPersistFile_Release(pf);
+            }
+            IShellLinkW_Release(sl);
+        }
+        if (f != INVALID_HANDLE_VALUE) {
+            FindClose(f);
+        }
+    }
+    CoTaskMemFree(desk);
+    if (SUCCEEDED(init)) {
+        CoUninitialize();
+    }
+    if (marked) {
+        nc_log("xbased-app", "%d game shortcut(s) on the desktop marked as no longer xbased's own (#600)", marked);
+    }
+    return 0;
+}
+
+void sc_repair(void)
+{
+    HANDLE t = CreateThread(NULL, 0, repair_thread, NULL, 0, NULL);
+    if (t) {
+        CloseHandle(t);
+    }
 }
 
 #else
@@ -207,4 +299,6 @@ bool sc_make(const char *name, const char *game, const char *icon_png, const cha
     }
     return ok;
 }
+
+void sc_repair(void) {}
 #endif

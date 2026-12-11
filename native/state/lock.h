@@ -12,6 +12,9 @@
 #define NC_STATE_V_APU 1
 #define NC_STATE_MIN_APU 1
 #define NC_STATE_H_APU 0x74f8c298u
+#define NC_STATE_V_ARC 1
+#define NC_STATE_MIN_ARC 1
+#define NC_STATE_H_ARC 0x3ef34252u
 #define NC_STATE_V_CACHE 1
 #define NC_STATE_MIN_CACHE 1
 #define NC_STATE_H_CACHE 0x41cfc66au
@@ -45,9 +48,9 @@
 #define NC_STATE_V_RAM 1
 #define NC_STATE_MIN_RAM 1
 #define NC_STATE_H_RAM 0x27b90541u
-#define NC_STATE_V_THRD 6
+#define NC_STATE_V_THRD 7
 #define NC_STATE_MIN_THRD 1
-#define NC_STATE_H_THRD 0x20a10b02u
+#define NC_STATE_H_THRD 0x6a7bcb2au
 #define NC_STATE_V_TIMR 2
 #define NC_STATE_MIN_TIMR 1
 #define NC_STATE_H_TIMR 0x1afb13d4u
@@ -57,5 +60,8 @@
 #define NC_STATE_V_VM 1
 #define NC_STATE_MIN_VM 1
 #define NC_STATE_H_VM 0x26080f60u
+#define NC_STATE_V_XID 1
+#define NC_STATE_MIN_XID 1
+#define NC_STATE_H_XID 0x34d58064u
 
 #endif

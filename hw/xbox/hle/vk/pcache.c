@@ -43,6 +43,7 @@ static struct {
     uint64_t spv_hits, spv_misses;
     HleThread th;
     HleSem go;
+    HleMutex wmu;                   /* one write at a time: the worker's, the app's at the end */
     bool started, busy, stop;       /* busy: a write in flight */
 } g_pc;
 
@@ -79,6 +80,7 @@ void hle_pcache_init(void)
                     "title now", (long long)sb.st_size);
         }
     }
+    hle_mutex_init(&g_pc.wmu);
     VkPipelineCacheCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
         .initialDataSize = data ? len : 0, .pInitialData = data };
@@ -104,11 +106,20 @@ void hle_pcache_compiled(void)
     hle_atomic_inc(&g_pc.added);       /* the render thread and the pipeline workers */
 }
 
+static void write_blob_locked(void);
+
 static void write_blob(void)
 {
     if (!g_pc.blob) {
         return;
     }
+    hle_mutex_lock(&g_pc.wmu);
+    write_blob_locked();
+    hle_mutex_unlock(&g_pc.wmu);
+}
+
+static void write_blob_locked(void)
+{
     /* a copy to serialize (Mesa's merge takes references to the entries):
      * the live cache is locked for the merge alone */
     const int64_t t0 = g_get_monotonic_time();
@@ -154,29 +165,34 @@ static void *save_thread(void *opaque)
 
 /* Render thread (swaps): a write when pipelines were added since the last
  * one, at most every SAVE_EVERY_US, on the worker; force: now, here, after
- * the worker is done (destroy). */
+ * any write of the worker's (the process about to end, hle_back_save_caches). */
 void hle_pcache_save(bool force)
 {
     int64_t now = g_get_monotonic_time();
-    if (!g_pc.cache || g_pc.added == g_pc.saved ||
-        (!force && now - g_pc.last_save < SAVE_EVERY_US)) {
+    if (force && g_pc.cache && g_pc.blob) {
+        hle_mutex_lock(&g_pc.wmu);      /* (after the worker's write, if one is going) */
+        if (g_pc.added != g_pc.saved) {
+            g_pc.saved = g_pc.added;
+            write_blob_locked();
+        }
+        hle_mutex_unlock(&g_pc.wmu);
         return;
     }
-    if (force) {
-        write_blob();
-    } else {
-        if (hle_atomic_read(&g_pc.busy)) {
-            return;                     /* the previous write is still going */
-        }
-        if (!g_pc.started) {
-            hle_sem_init(&g_pc.go, 0);
-            hle_thread_create(&g_pc.th, "hle.pcache", save_thread, NULL,
-                               HLE_THREAD_JOINABLE);
-            g_pc.started = true;
-        }
-        hle_atomic_set(&g_pc.busy, true);
-        hle_sem_post(&g_pc.go);
+    if (!g_pc.cache || g_pc.added == g_pc.saved || force ||
+        now - g_pc.last_save < SAVE_EVERY_US) {
+        return;
     }
+    if (hle_atomic_read(&g_pc.busy)) {
+        return;                         /* the previous write is still going */
+    }
+    if (!g_pc.started) {
+        hle_sem_init(&g_pc.go, 0);
+        hle_thread_create(&g_pc.th, "hle.pcache", save_thread, NULL,
+                           HLE_THREAD_JOINABLE);
+        g_pc.started = true;
+    }
+    hle_atomic_set(&g_pc.busy, true);
+    hle_sem_post(&g_pc.go);
     g_pc.saved = g_pc.added;
     g_pc.last_save = now;
 }

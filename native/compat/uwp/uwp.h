@@ -39,6 +39,10 @@ bool uwp_restart(int argc, const char *const *argv);
 void uwp_note_clear(void);
 /* the app closes (CoreApplication's Exit) */
 void uwp_exit(void);
+/* The memory the app may use (Windows.System.MemoryManager's
+ * AppMemoryUsageLimit): 1 GB with Dev Home's App type, 5 GB with Game; 0
+ * unknown. Once the app runs (uwp_app_started). */
+unsigned long long uwp_mem_limit(void);
 /* the console user's languages, first the preferred, as tags ("es-ES"):
  * how many went in tags (up to max) */
 int uwp_user_languages(char tags[][16], int max);

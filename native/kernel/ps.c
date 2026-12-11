@@ -58,6 +58,8 @@
 #define PCR_STACK_BASE     0x04
 #define PCR_STACK_LIMIT    0x08
 #define PCR_CURRENT_THREAD 0x28
+#define PCR_IRQL           0x24
+#define DISPATCH_LEVEL     2
 
 /* FX_SAVE_AREA (nboxkrnl ki.hpp): FLOATING_SAVE_AREA (an FXSAVE image, 512
  * bytes, then Cr0NpxState) and 12 bytes of alignment */
@@ -291,6 +293,22 @@ void nc_ps_old_stacks(NcKernel *k)
  * 16 KiB over each of its ten threads' stacks, the stack of its last loader
  * thread (the .big archives' reader) found no page, and the loading screen
  * stayed up with every thread waiting for it (#505). */
+/* the bytes nc_ps_over_give_back could give back */
+uint32_t nc_ps_over_bytes(NcKernel *k)
+{
+    uint32_t n = 0;
+    for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
+        const NcThread *t = &k->threads[i];
+        if (t->state == NC_T_FREE || t->stack_base >= NC_GPU_WINDOW) {
+            continue;
+        }
+        for (uint32_t p = t->stack_base; p < t->stack_base + STACK_OVER; p += NC_PAGE) {
+            n += nc_vm_phys(k->vm, p) != UINT32_MAX ? NC_PAGE : 0;
+        }
+    }
+    return n;
+}
+
 uint32_t nc_ps_over_give_back(NcKernel *k, uint32_t want)
 {
     uint32_t freed = 0;
@@ -517,6 +535,26 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
         if (cur == k->slice_thread) {
             k->slice_thread = NULL;
         }
+        /* A wait at DISPATCH_LEVEL or above keeps its IRQL for the thread
+         * (NT's KTHREAD WaitIrql), not for the CPU: the other threads run at
+         * theirs and the idle loop runs the DPCs. Kept on the CPU, the DPC
+         * that ends the wait never ran: Virtua Cop 3 raises to DISPATCH_LEVEL,
+         * sends the base board a USB request and waits for the completion its
+         * OHCI DPC signals, and the boot stopped there. */
+        uint8_t *const irql = nc_vm_host(k->vm, k->kpcr_va + PCR_IRQL);
+        if (cur->state == NC_T_WAITING && cur != k->isr_thread && cur != k->dpc_thread && !k->in_dpc) {
+            if (!k->in_isr && *irql >= DISPATCH_LEVEL) {
+                cur->wait_irql = *irql;
+                *irql = 0;
+            } else if (k->in_isr && k->isr_interrupted == cur && k->isr_saved_irql >= DISPATCH_LEVEL) {
+                /* an interrupt taken as the wait began: its IRQL is the one
+                 * the ISR goes back to, which the next thread ran at, and
+                 * Virtua Cop 3's loader, there at DISPATCH_LEVEL, stopped
+                 * in its own IRQL check (KeBugCheck 0x0A) */
+                cur->wait_irql = k->isr_saved_irql;
+                k->isr_saved_irql = 0;
+            }
+        }
     }
 
     k->force_switch = false;
@@ -613,6 +651,10 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
     nc_frame_load(f, &next->ctx);
     next->fresh = false;
     pcr_enter(k, next);
+    if (next->wait_irql) {
+        *(uint8_t *)nc_vm_host(k->vm, k->kpcr_va + PCR_IRQL) = next->wait_irql;    /* the IRQL it waited at */
+        next->wait_irql = 0;
+    }
     k->current = next;
     next->state = NC_T_RUNNING;
     next->run_seq = next->ready_seq;    /* its place, kept if it is switched out */

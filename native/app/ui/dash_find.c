@@ -21,6 +21,7 @@ static struct {
     char pub[64];       /* a publisher ("" any; "?" an unknown one) */
     int year;           /* 0 any, -1 unknown */
     int region;         /* 0 any, else the region's bit (1 NTSC-U, 2 NTSC-J, 4 PAL) */
+    int sys;            /* 0 any, 1 the Xbox's games, 2 the Chihiro's (arcade) */
     bool editing;       /* typing the search */
     int kx, ky;         /* the on-screen keyboard's key */
     const LibGame *last;    /* the last played, in the last list */
@@ -38,7 +39,12 @@ static int sort_mode(void)
 static int read_sort(void)
 {
     const char *v = cfg_get(&D.global, "ui.sort");
-    return v && !strcmp(v, "publisher") ? 1 : v && !strcmp(v, "year") ? 2 : 0;
+    return v && !strcmp(v, "publisher") ? 1 : v && !strcmp(v, "year") ? 2 : v && !strcmp(v, "custom") ? 3 : 0;
+}
+
+bool dash_find_custom(void)
+{
+    return read_sort() == 3;
 }
 
 int dash_find_view(void)
@@ -58,9 +64,13 @@ void dash_find_next_view(void)
     set_view(dash_find_view() + 1);
 }
 
-/* 0 the last played (first), 1 a favorite, 2 the rest */
+/* 0 the last played (first), 1 a favorite, 2 the rest (all of them in the
+ * user's own order: it puts each where it goes) */
 static int rank(const LibGame *g)
 {
+    if (sort_mode() == 3) {
+        return 2;
+    }
     if (g == F.last) {
         return 0;
     }
@@ -96,6 +106,9 @@ static bool matches(const LibGame *g)
         return false;
     }
     if (F.region && !(g->g.regions & (unsigned)F.region)) {
+        return false;
+    }
+    if (F.sys && xd_is_arcade(&g->g) != (F.sys == 2)) {
         return false;
     }
     if (!F.q[0]) {
@@ -135,7 +148,13 @@ static int cmp_item(const void *a, const void *b)
         return x->rank - y->rank;
     }
     if (x->rank == 2) {
-        if (sort_mode() == 1) {
+        if (sort_mode() == 3) {
+            /* the user's own order, games not in it yet after it (by title) */
+            const unsigned ox = (unsigned)x->g->order - 1, oy = (unsigned)y->g->order - 1;
+            if (ox != oy) {
+                return ox < oy ? -1 : 1;
+            }
+        } else if (sort_mode() == 1) {
             const char *px = pub_of(x->g), *py = pub_of(y->g);
             if (!*px != !*py) {
                 return *px ? -1 : 1;    /* an unknown publisher last */
@@ -199,6 +218,8 @@ int dash_find_group(const LibGame *g)
     }
     case 2:
         return g->g.year;
+    case 3:
+        return 0;   /* (one group: the triggers change the order there) */
     default:
         return lib_title_group(g->g.title);
     }
@@ -220,6 +241,8 @@ const char *dash_find_group_name(const LibGame *g)
         }
         snprintf(b, sizeof(b), "%d", g->g.year);
         return b;
+    case 3:
+        return T(S_SORT_CUSTOM);
     default: {
         const int k = lib_title_group(g->g.title);
         snprintf(b, sizeof(b), "%c", k ? 'A' + k - 1 : '#');
@@ -231,6 +254,11 @@ const char *dash_find_group_name(const LibGame *g)
 static const char *region_name(int r)
 {
     return r == 1 ? "NTSC-U" : r == 2 ? "NTSC-J" : r == 4 ? "PAL" : T(S_ALL);
+}
+
+static const char *system_name(int s)
+{
+    return s == 1 ? "Xbox" : s == 2 ? T(S_SYSTEM_ARCADE) : T(S_ALL);
 }
 
 const char *dash_find_desc(void)
@@ -252,7 +280,10 @@ const char *dash_find_desc(void)
         }
     }
     if (F.region && o < sizeof(b)) {
-        snprintf(b + o, sizeof(b) - o, "%s%s", o ? " · " : "", region_name(F.region));
+        o += (size_t)snprintf(b + o, sizeof(b) - o, "%s%s", o ? " · " : "", region_name(F.region));
+    }
+    if (F.sys && o < sizeof(b)) {
+        snprintf(b + o, sizeof(b) - o, "%s%s", o ? " · " : "", system_name(F.sys));
     }
     return b;
 }
@@ -323,9 +354,17 @@ static const char *const k_rows[4] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL'", 
 
 void dash_text_type(char *buf, size_t cap, const char *s)
 {
-    if (strlen(buf) + strlen(s) < cap) {
-        strcat(buf, s);
+    const size_t n = strlen(buf);
+    size_t k = strlen(s);
+    if (n + k >= cap) {
+        /* (a paste longer than the room left: the whole characters that fit) */
+        k = n + 1 < cap ? cap - 1 - n : 0;
+        while (k > 0 && ((unsigned char)s[k] & 0xC0) == 0x80) {
+            k--;
+        }
     }
+    memcpy(buf + n, s, k);
+    buf[n + k] = 0;
 }
 
 void dash_text_rub_out(char *buf)
@@ -428,7 +467,6 @@ bool dash_osk(float x, float y, float ks, const In *in, char *buf, size_t cap)
     return pressed == 42;
 }
 
-#ifdef XBASED_UWP
 /* the text fields' keyboard (dash_int.h): lower case, Shift for upper, an
  * address's dot and colon; the bottom row Shift, Space, Delete and Done */
 static const char *const k_low[4] = {"1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm-.:"};
@@ -457,7 +495,7 @@ void dash_text_take(In *in)
     D.in.mod = keep.mod;
 }
 
-bool dash_text_panel(const In *in, const char *label, char *buf, size_t cap)
+bool dash_text_panel(const In *in, const char *label)
 {
     const float W = ui_w(), H = ui_h(), ks = 46, gap = 6;
     const float kw = 10 * (ks + gap) - gap, pw = kw + 60, ph = 24 + 30 + 14 + 52 + 22 + 5 * (ks + gap) - gap + 30;
@@ -481,16 +519,28 @@ bool dash_text_panel(const In *in, const char *label, char *buf, size_t cap)
     const float bx = px + 30, by = py + 24 + 30 + 14, bh = 52;
     ui_round(bx, by, kw, bh, 8, (UiColor){0x04, 0x0C, 0x02, 0xFF});
     ui_round_outline(bx, by, kw, bh, 8, 1.5f, UI_GREEN_DIM);
-    char shown[300];
-    snprintf(shown, sizeof(shown), "%s%s", buf, (int)(ui_time() * 2) % 2 ? "_" : "");
-    ui_text_fit(bx + 14, by + 12, shown, 24, UI_FONT_REGULAR, UI_WHITE, UI_ALIGN_LEFT, kw - 28);
+    /* LT and RT move the caret */
+    if (in->lt) {
+        dash_edit_left();
+    }
+    if (in->rt) {
+        dash_edit_right();
+    }
+    dash_edit_draw(bx + 14, kw - 28, by + 12, 24, false);
     const char *const *rows = K.shift ? k_up : k_low;
     const float ky0 = by + bh + 22;
+    bool clicked = false;   /* the PC's mouse: a key clicked, pressed as A presses the selected one */
     for (int r = 0; r < 5; r++) {
         const int nk = r < 4 ? 10 : 4;
         for (int c = 0; c < nk; c++) {
             const int col = r < 4 ? c : k_tw_at[c], wn = r < 4 ? 1 : k_tw_n[c];
             const float kx = bx + col * (ks + gap), ky = ky0 + r * (ks + gap), kwid = wn * ks + (wn - 1) * gap;
+            const bool over = in->mx >= kx && in->mx < kx + kwid && in->my >= ky && in->my < ky + ks;
+            if (over && (in->moved || in->click)) {
+                K.ky = r;
+                K.kx = col;
+                clicked |= in->click;
+            }
             const bool sel = K.ky == r && (r < 4 ? K.kx == c : tw_of(K.kx) == c);
             const bool lit = r == 4 && c == 0 && K.shift;
             ui_round(kx, ky, kwid, ks, 8, sel ? ui_alpha(UI_GREEN, 0.9f) : lit ? (UiColor){0x24, 0x56, 0x10, 0xF0}
@@ -507,24 +557,24 @@ bool dash_text_panel(const In *in, const char *label, char *buf, size_t cap)
         }
     }
     /* A presses the selected key; X deletes, Y a space, LB Shift; B, Enter or Done ends it */
-    if (in->ok && in->key != SDLK_RETURN && in->key != SDLK_KP_ENTER) {
+    if (clicked || (in->ok && in->key != SDLK_RETURN && in->key != SDLK_KP_ENTER)) {
         if (K.ky < 4) {
             const char s[2] = {rows[K.ky][K.kx], 0};
-            dash_text_type(buf, cap, s);
+            dash_edit_type(s);
         } else {
             switch (tw_of(K.kx)) {
             case 0: K.shift = !K.shift; break;
-            case 1: dash_text_type(buf, cap, " "); break;
-            case 2: dash_text_rub_out(buf); break;
+            case 1: dash_edit_type(" "); break;
+            case 2: dash_edit_rub_out(); break;
             default: K.shift = false; return true;     /* each field opens in lower case */
             }
         }
     }
     if (in->x) {
-        dash_text_rub_out(buf);
+        dash_edit_rub_out();
     }
     if (in->y) {
-        dash_text_type(buf, cap, " ");
+        dash_edit_type(" ");
     }
     if (in->lb) {
         K.shift = !K.shift;
@@ -544,7 +594,6 @@ void dash_text_hints(const In *in)
         draw_hints(T(S_KB_DONE), NULL, T(S_DELETE), NULL);  /* Enter, Del: the letters are typed */
     }
 }
-#endif
 
 void dash_find_open(bool typing)
 {
@@ -556,7 +605,7 @@ void dash_find_open(bool typing)
 static void clear_all(void)
 {
     F.q[0] = F.pub[0] = 0;
-    F.year = F.region = 0;
+    F.year = F.region = F.sys = 0;
 }
 
 void dash_find_clear(void)
@@ -606,6 +655,27 @@ void scr_find(void)
         edit(true);
     }
     int delta = 0;
+    /* a system: the Xbox's games or the Chihiro's, a row only when the
+     * library has both */
+    {
+        static LibGame *all[MAX_LIST];
+        const int na = lib_list(all, MAX_LIST);
+        int arc = 0;
+        for (int i = 0; i < na; i++) {
+            arc += xd_is_arcade(&all[i]->g);
+        }
+        if (arc && arc < na) {
+            if (list_row(&l, T(S_SYSTEM), system_name(F.sys), &delta)) {
+                delta = 1;
+            }
+            if (delta) {
+                F.sys = (F.sys + delta + 3) % 3;
+            }
+            delta = 0;
+        } else {
+            F.sys = 0;
+        }
+    }
     /* a publisher */
     const char *pubs[128];
     const int np = publishers(pubs, 128);
@@ -653,13 +723,27 @@ void scr_find(void)
         F.region = k_regions[(ri + delta + 4) % 4];
     }
     /* the order, the view */
-    static const char *const sv[] = {"name", "publisher", "year"};
-    const char *sn[] = {T(S_SORT_NAME), T(S_PUBLISHER), T(S_YEAR)};
-    opt_choice(&l, S_SORT_BY, "ui.sort", sv, sn, 3, "name");
+    static const char *const sv[] = {"name", "publisher", "year", "custom"};
+    const char *sn[] = {T(S_SORT_NAME), T(S_PUBLISHER), T(S_YEAR), T(S_SORT_CUSTOM)};
+    opt_choice(&l, S_SORT_BY, "ui.sort", sv, sn, 4, "name");
+    const bool custom = read_sort() == 3;
+    if (custom && list_row(&l, T(S_CHANGE_ORDER), NULL, NULL)) {
+        /* the games, all of them (no search), their order to change */
+        clear_all();
+        dash_games_reorder();
+        dash_pop();
+    }
     static const char *const vv[] = {"large", "small", "icons"};
     const char *vn[] = {T(S_VIEW_LARGE), T(S_VIEW_SMALL), T(S_VIEW_ICONS)};
     opt_choice(&l, S_VIEW, "ui.view", vv, vn, 3, "large");
+    /* (the user's own order puts each game where it goes) */
+    if (custom) {
+        list_next_off(LIST_OFF, S_H_ORDER_OWN);
+    }
     opt_bool(&l, S_FAV_FIRST, "ui.favfirst", true, false);
+    if (custom) {
+        list_next_off(LIST_OFF, S_H_ORDER_OWN);
+    }
     opt_bool(&l, S_LAST_FIRST, "ui.lastfirst", true, false);
     opt_bool(&l, S_SHOW_HIDDEN, "ui.showhidden", false, false);    /* here too: next to the games */
     if (list_row(&l, T(S_CLEAR_FILTERS), NULL, NULL)) {

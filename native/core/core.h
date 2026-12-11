@@ -34,6 +34,9 @@ bool nc_core_boot(NcCore *c, int disc_fd);
 /* The next boot goes into the savestate at path (native/state): the XBE it
  * was running boots, then the state replaces what the boot made. */
 void nc_core_set_loadstate(const char *path);
+/* The disc's program to boot instead of default.xbe (its path on the disc,
+ * either slash; "" or "default.xbe" for that one), the xbe= option. */
+void nc_core_set_xbe(const char *name);
 /* The next boot is a relaunch: it boots the XBE the saved launch data page
  * names (nc_kernel_relaunch_file) instead of default.xbe. */
 void nc_core_set_relaunch(bool on);

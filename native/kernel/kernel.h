@@ -184,6 +184,11 @@ typedef struct NcThread {
     int boost;
     bool no_boost;
     int8_t saturation;              /* KeSetBasePriorityThread's +-16: +1, -1, else 0 */
+    /* The IRQL a thread waits at when it waited at DISPATCH_LEVEL or above
+     * (KTHREAD WaitIrql): the KPCR's while it waits is the other threads'
+     * and the idle loop's, which runs the DPCs, and it gets this one back
+     * when it runs again. 0: a wait at PASSIVE or APC level. */
+    uint8_t wait_irql;
     NcCpuContext ctx;
 } NcThread;
 
@@ -340,6 +345,7 @@ uint32_t nc_pool_alloc(NcKernel *k, uint32_t size);
 void nc_pool_free(NcKernel *k, uint32_t va, uint32_t size);
 /* pool.c: the pool's pages with nothing in them back to RAM; bytes given. */
 uint32_t nc_pool_give_back(NcKernel *k);
+uint32_t nc_pool_spare_bytes(NcKernel *k);
 /* mm.c: physical memory held by contiguous allocations and by committed
  * virtual memory (bytes), and the number of contiguous blocks. */
 void nc_mm_usage(NcKernel *k, uint32_t *contig_bytes, uint32_t *virtual_bytes, unsigned *contig_blocks);
@@ -419,6 +425,7 @@ NcThread *nc_ps_kernel_thread(NcKernel *k, uint32_t stack_size, int priority);
 void nc_ps_old_stacks(NcKernel *k);
 /* RAM ran out: the pages over the stacks' tops given back (at least want bytes); what was freed */
 uint32_t nc_ps_over_give_back(NcKernel *k, uint32_t want);
+uint32_t nc_ps_over_bytes(NcKernel *k);
 
 /* Where a thread's frames begin: under its FX save area and TLS (its stack's
  * top in a state saved before the save area). */

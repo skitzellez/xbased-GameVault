@@ -163,7 +163,8 @@ typedef struct HleFfPush {
                                          -2 aa / target h, then + (-1, 1) (aa: the
                                          NV2A's antialiasing scale, else 1) */
     uint32_t bump3[2];                /* stage 3's BUMPENVMAT (as bump) */
-    uint32_t tex[HLE_FF_STAGES];      /* image index | sampler index << 16 */
+    uint32_t tex[HLE_FF_STAGES];      /* image index | sampler index << 16, bit 31:
+                                         HLE_TEX_NEAREST */
     uint32_t tfactor;                 /* TEXTUREFACTOR (D3DCOLOR) */
     uint32_t bumpl[3];                /* stages 1..3: BUMPENVLSCALE, LOFFSET (half
                                          pair) */
@@ -198,14 +199,18 @@ typedef struct HleFfPush {
                                          a quarter as much as the rest) */
 } HleFfPush;
 
-#ifdef XBASED_DOZEN
 /* The NV2A antialiases on x (bit 14) or y (bit 15): its scale on that axis is
- * 2, else 1 (its modes are 1 x 1, 2 x 1 and 2 x 2). The point quads' size in
- * NDC (vk/draw.c point_quads) is the target's width or height in console
- * pixels over it. */
+ * 2, else 1 (its modes are 1 x 1, 2 x 1 and 2 x 2). */
 #define HLE_AA_X2_FLAG 16384u
 #define HLE_AA_Y2_FLAG 32768u
-#endif
+/* A point's size is in the console's pixels, and an antialiased target has
+ * 2 x 2 of its own in each (its samples): the points' size there (2 x 1:
+ * one, a point is square). Juiced tests the sun's visibility with a 16
+ * pixel point and lets it glare only near the 1024 samples the console
+ * counts for it in 2 x 2; drawn 16 target pixels wide it counted 256 and
+ * the sun stayed a flat disk (#547). The point quads' size in NDC (vk/draw.c
+ * point_quads) is the target's width or height in console pixels over it. */
+#define HLE_POINT_AA_GLSL "((pc.flags & 49152u) == 49152u ? 2.0 : 1.0)"
 
 #define HLE_PUSH_MEMBERS_GLSL \
     "  mat4 mvp;\n  vec2 vp;\n  uvec2 bump3;\n  uvec4 tex;\n  uint tfactor;\n" \
@@ -294,6 +299,43 @@ static inline const char *hle_push_glsl(void)
 #define HLE_ZNORM_GLSL(z, out) \
     "  precise float " out " = " z " * pc.zscale + " z " * (pc.zscale == uintBitsToFloat(0x33800000u) ||\n" \
     "      pc.zscale == uintBitsToFloat(0x37800000u) ? pc.zscale * pc.zscale : 0.0);\n"
+/* The clip z `out` whose division by w gives zn back: zn * w alone rounds,
+ * and so does the rasterizer's division, and near the far plane a float
+ * step is the 24-bit buffer's own step, so a depth could land a step or
+ * two off. Jet Set Radio Future draws each Graffiti menu icon, then the
+ * tile's face a step or two behind it under LESSEQUAL: the face came out
+ * level with the icon or in front of it, and the icons were gone (#572).
+ * Moved one float step at a time toward zn, twice at most. */
+#define HLE_ZCLIP_GLSL(zn, w, out) \
+    "  precise float " out " = " zn " * " w ";\n" \
+    "  for (int zi = 0; zi < 2; zi++) {\n" \
+    "    precise float zq = " out " / " w ";\n" \
+    "    if (zq != " zn " && " out " != 0.0) " out " = uintBitsToFloat(floatBitsToUint(" out ") +\n" \
+    "        ((zq < " zn ") == (((floatBitsToUint(" out ") ^ floatBitsToUint(" w ")) >> 31) == 0u) ?\n" \
+    "         1u : 0xFFFFFFFFu));\n" \
+    "  }\n"
+/* DP4 (DP3: w 0, DPH: a.w 1) rounded once, as the NV2A's: the products
+ * and their sum kept exact (each product's error by fma, the sum's by the
+ * two-sum steps) and rounded at the end. A plain dot rounds each product
+ * and each partial sum, and in that same menu an icon's depth and its
+ * face's (the same DP4 row over 924.19 and 924.28) came out the same
+ * float, where the NV2A has them a step apart. A product past the float
+ * range takes the plain dot. */
+#define HLE_NVDOT_GLSL \
+    "float nvdot(vec4 a, vec4 b) {\n" \
+    "  precise vec4 p = a * b;\n" \
+    "  precise vec4 e = fma(a, b, -p);\n" \
+    "  precise float s = p.x + p.y, t = s - p.x;\n" \
+    "  precise float r = (p.x - (s - t)) + (p.y - t);\n" \
+    "  precise float s2 = s + p.z;\n" \
+    "  t = s2 - s;\n" \
+    "  r += (s - (s2 - t)) + (p.z - t);\n" \
+    "  precise float s3 = s2 + p.w;\n" \
+    "  t = s3 - s2;\n" \
+    "  r += (s2 - (s3 - t)) + (p.w - t);\n" \
+    "  precise float o = s3 + (r + ((e.x + e.y) + (e.z + e.w)));\n" \
+    "  return isnan(o) ? dot(a, b) : o;\n" \
+    "}\n"
 /* first in main (derivatives before any discard), stored last */
 #define HLE_WBUF_CALC_GLSL \
     "  float wRaw = vW + uintBitsToFloat(pc.psc[18]) + uintBitsToFloat(pc.psc[19]) *\n" \
@@ -304,7 +346,7 @@ static inline const char *hle_push_glsl(void)
 
 /* A transparent white border (0x00FFFFFF) where the device has no custom
  * border colours (Xbox Series' driver): the stage's sampler has a transparent
- * black one and pc.tex's top bit (draw.c sampler_index HLE_SMP_BORDER_WHITE)
+ * black one and pc.tex's bit 30 (HLE_TEX_BORDER_WHITE; bit 31 is HLE_TEX_NEAREST)
  * asks for the white this adds back, by how much of the filtered sample lies
  * outside the texture (bilinear: 1 a texel past the edge, 0 a half texel
  * in). The alpha stays 0 there, as the console's. Halo 2's player shadows
@@ -312,7 +354,7 @@ static inline const char *hle_push_glsl(void)
  * the ground past its square went dark, a box around the player. */
 #define HLE_BORDER_WHITE_GLSL \
     "vec4 bwhite(uint s, uint ti, vec2 uv, vec4 c) {\n" \
-    "  if ((pc.tex[s] & 0x80000000u) == 0u) return c;\n" \
+    "  if ((pc.tex[s] & 0x40000000u) == 0u) return c;\n" \
     "  vec2 z = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0)), p = uv * z;\n" \
     "  vec2 w = clamp(min(p + 0.5, z + 0.5 - p), 0.0, 1.0);\n" \
     "  return vec4(c.rgb + (1.0 - w.x * w.y), c.a);\n" \
@@ -358,36 +400,48 @@ static inline const char *hle_push_glsl(void)
  * row as an earlier pass left them, and Splinter Cell Chaos Theory's bloom
  * blurred the blue its EMF vision had left there into a band along the
  * frame's left and top. Positions on a texel's centre move to its first
- * image pixel's: the texel is covered, or not, whole. The move, in image
- * pixels, goes to the pixel stage (vSnap, the provoking vertex's: every
- * vertex of a 2D quad moves alike), which reads the texture coordinates
- * where they were before it (HLE_UNSNAP_GLSL): moved with the vertices,
- * each texel's image ran 0.42 of a texel (at 6x) past where the NV2A's
- * samples stop, and a font's quad sampled its neighbour's first column
- * along its right and bottom edges, a second line beside every letter of
- * Area 51's HUD and menus. In a 2D draw (HLE_FLAT2D_FLAG) a position is on
- * a texel's centre where the NV2A's 1/16 truncation puts it there, within
- * [-1/32, 1/32) of it here: Fable's title tiles share edges 2e-5 pixel
- * apart (their corners' float error), one on 256.5 and the next just off
- * it, so one moved and the other didn't, and a row of image pixels between
- * them showed the black under the background, a thin line across the
- * screen above 1x (#484). 3D draws move exact centres alone, as before.
- * The vertex stages declare HLE_SNAP_OUT_GLSL and clear vSnap first. */
+ * image pixel's: the texel is covered, or not, whole. 3D draws move those
+ * alone (a vertex placed apart from the rest tilts a decal against its
+ * surface).
+ *
+ * A 2D draw's (HLE_FLAT2D_FLAG) vertices move to where the console's
+ * coverage changes: first to the 1/16 pixel the NV2A's truncation puts them
+ * on (here within [-1/32, 1/32) of it: HLE_SUBPIXEL_GLSL), then to the edge
+ * of the console pixel whose centre that edge decides, p = ceil(x - 0.5),
+ * one rule for left and right edges both, top and bottom too. Each console
+ * pixel then is the same primitive's over all its image pixels, the one the
+ * NV2A draws it with, and snap2d reads it there, in that primitive. Moved
+ * only onto the image's pixel centres, the edges between 2D tiles stayed
+ * where they lie: Sonic Heroes' title art, tiles at 256.22 and on as it
+ * slides in, put an image pixel on one side and its console pixel's centre
+ * on the other at 2x, read past its tile's texture into the next texel row,
+ * a seam down and across the picture (#565); Fable's title tiles, 2e-5
+ * pixel apart (their corners' float error), one moved and the other didn't,
+ * a row of image pixels between them showing the black under the
+ * background (#484). The texture coordinates stay where the console has
+ * them: the pixel stage gets the vertices' console places (vSnap.xy, the
+ * 1/16 ones) and their moved ones (zw), both interpolated without
+ * perspective, and reads each coordinate where the image pixel lies on the
+ * console's quad (HLE_UNSNAP_GLSL). Moved with the vertices, each texel's
+ * image ran 0.42 of a texel (at 6x) past where the NV2A's samples stop,
+ * and a font's quad sampled its neighbour's first column along its right
+ * and bottom edges, a second line beside every letter of Area 51's HUD and
+ * menus. Points and lines keep their places (bit 12 set for them: vk/draw.c),
+ * a point's square on its centre. The vertex stages declare
+ * HLE_SNAP_OUT_GLSL and clear vSnap first. */
 #define HLE_TEXEL_EDGE_FLAG 4096u
 #define HLE_TEXEL_EDGE_GLSL(v) \
     "  { uint rsc = (pc.flags >> 16) & 255u;\n" \
     "    if (rsc > 1u && (pc.flags & 4096u) == 0u) {\n" \
-    "      vec2 f = fract(" v ");\n" \
-    "      vec2 e = (pc.flags & 8192u) != 0u ?\n" \
-    "          vec2(greaterThanEqual(f, vec2(0.46875))) * vec2(lessThan(f, vec2(0.53125))) *\n" \
-    "              (f - 0.5 / float(rsc)) :\n" \
-    "          vec2(equal(f, vec2(0.5))) * (0.5 - 0.5 / float(rsc));\n" \
-    "      vSnap.z = float(all(lessThan(abs(fract(" v " * 2.0 + 0.5) - 0.5), vec2(0.001))));\n" \
-    "      " v " -= e;\n" \
-    "      vSnap.xy = e * float(rsc); } }\n"
-/* vSnap: xy the move (image pixels), z 1 when the vertex is on the console's
- * pixel grid (a centre or an edge, both ways: a 2D quad's) */
-#define HLE_SNAP_OUT_GLSL "layout(location = 22) flat out vec4 vSnap;\n"
+    "      if ((pc.flags & 8192u) != 0u) {\n" \
+    "        vSnap.xy = floor(" v " * 16.0 + 0.5) * 0.0625;\n" \
+    "        " v " = ceil(vSnap.xy - 0.5);\n" \
+    "        vSnap.zw = " v ";\n" \
+    "      } else {\n" \
+    "        " v " -= vec2(equal(fract(" v "), vec2(0.5))) * (0.5 - 0.5 / float(rsc)); } } }\n"
+/* vSnap (2D draws): xy the vertex's place on the console, zw where it was
+ * moved to (D3D screen pixels) */
+#define HLE_SNAP_OUT_GLSL "layout(location = 22) noperspective out vec4 vSnap;\n"
 /* A 2D draw's pixel stage (vk/draw.c two_d, decided on the CPU once a
  * draw: positions without perspective on the frame, whatever matrix or
  * program places them, no depth test that decides anything, a texture of
@@ -396,8 +450,11 @@ static inline const char *hle_push_glsl(void)
  * code (the keys' two_d, HLE_FLAT2D_FLAG for the interpreters), every other
  * draw's samples as interpolated and costs what it did before it.
  *
- * unsnap: t (an interpolated texture coordinate) where the vertices were
- * before HLE_TEXEL_EDGE_GLSL moved them; unmoved, t as it is.
+ * unsnap: t (an interpolated texture coordinate) where the image pixel lies
+ * on the console's primitive, not the moved one (HLE_TEXEL_EDGE_GLSL): t is
+ * the console's at vSnap.xy, the point of its primitive with the same
+ * weights, and moves by its derivatives as far as vSnap.xy is from the image
+ * pixel (vSnap.zw), in image pixels through vSnap.xy's own derivatives.
  *
  * snap2d (s: the stage, a 2D one; t unsnapped): a texture of the console's
  * resolution (HleFfPush.flags bit 4 + s clear: not a target at the
@@ -412,19 +469,35 @@ static inline const char *hle_push_glsl(void)
  * places at the depth they stand in) came out some sharp, some smooth. A
  * texture stretched over more pixels than texels keeps its smooth reading
  * (its edge texels barely move), and a target at the scale keeps its own
- * detail. Both before any discard (their derivatives); the draw's words
- * and vSnap (flat: the primitive's, so the same in all of a quad's
- * invocations, helpers too) keep the derivatives in uniform control flow.
+ * detail. Both before any discard (their derivatives), their branches
+ * on the draw's words alone (uniform control flow).
  * In every draw's shaders (1.2.19, 1.2.21) the 2D reading cost Midnight
  * Club 3 at 5x 45%, then 14% more GPU time than 1.2.18 (#482); over its
  * screen-facing sprites and 256 x 256 effect passes, still 15% at 8x. */
 #define HLE_FLAT2D_FLAG 8192u
+/* A stage whose sampler takes the nearest texel (a point MAGFILTER or
+ * MINFILTER) reads 1/256 of a texel on: where a pixel's centre lies on the
+ * edge of a quad, its coordinate is the vertex's own, on a texel's edge, and
+ * the NV2A takes the texel after it; interpolated here it came out a hair
+ * short, and the texel before it showed. Sonic Heroes' letters are point
+ * sampled quads of a font texture: the column before each one's, the end of
+ * its neighbour in the texture, a thin bar beside some of them (#566). The
+ * shaders' sampler index is the 15 bits under it. */
+#define HLE_TEX_NEAREST 0x80000000u
+#define HLE_TEX_BORDER_WHITE 0x40000000u   /* Game Vault: HLE_BORDER_WHITE_GLSL; the sampler index is the 14 bits under it */
+#define HLE_NEAREST_GLSL(ti) \
+    "  if ((pc.tex[s] & 0x80000000u) != 0u)\n" \
+    "    uv += (1.0 / 256.0) / vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(" ti ")], uSmp[0]), 0));\n"
 #define HLE_UNSNAP_GLSL \
-    "layout(location = 22) flat in vec4 vSnap;\n" \
+    "layout(location = 22) noperspective in vec4 vSnap;\n" \
     "vec4 unsnap(vec4 t) {\n" \
-    "  if ((pc.flags & 8192u) == 0u || (vSnap.x == 0.0 && vSnap.y == 0.0)) return t;\n" \
+    "  if ((pc.flags & 12288u) != 8192u || ((pc.flags >> 16) & 255u) <= 1u) return t;\n" \
     "  vec4 dx = dFdx(t), dy = dFdy(t);\n" \
-    "  return t - (vSnap.x != 0.0 ? dx * vSnap.x : vec4(0.0)) - (vSnap.y != 0.0 ? dy * vSnap.y : vec4(0.0));\n" \
+    "  vec2 ox = dFdx(vSnap.xy), oy = dFdy(vSnap.xy), d = vSnap.zw - vSnap.xy;\n" \
+    "  float det = ox.x * oy.y - oy.x * ox.y;\n" \
+    "  if (abs(det) < 1.0e-12) return t;\n" \
+    "  vec2 k = vec2(d.x * oy.y - oy.x * d.y, ox.x * d.y - d.x * ox.y) / det;\n" \
+    "  return t + dx * k.x + dy * k.y;\n" \
     "}\n" \
     "vec4 snap2d(uint s, vec4 t) {\n" \
     "  uint rsc = (pc.flags >> 16) & 255u;\n" \

@@ -15,4 +15,10 @@
 bool sc_make(const char *name, const char *game, const char *icon_png, const char *icon_ico, char *where,
              size_t n);
 
+/* Windows: the games' shortcuts made before 1.2.34 on the desktop (this
+ * xbased.exe with a game's file) marked as sc_make marks them now, so the
+ * shell never takes one for xbased itself (#600); in the background, once
+ * as the dashboard starts. Nothing elsewhere. */
+void sc_repair(void);
+
 #endif

@@ -3,20 +3,31 @@
  */
 #include "hw/xbox/hle/vk/retire.h"
 
+#include <limits.h>
 #include <stdlib.h>
 
-void hle_retire_reap(HleRetireTab *t, uint64_t completed, void (*gone)(const HleRetired *e, void *ctx),
-                     void *ctx)
+unsigned hle_retire_reap_n(HleRetireTab *t, uint64_t completed, unsigned max,
+                           void (*gone)(const HleRetired *e, void *ctx), void *ctx)
 {
-    unsigned j = 0;
+    unsigned j = 0, left = 0;
     for (unsigned i = 0; i < t->n; i++) {
-        if (t->e[i].after == HLE_RETIRE_PARKED || t->e[i].after > completed) {
+        const bool done = t->e[i].after != HLE_RETIRE_PARKED && t->e[i].after <= completed;
+        if (!done || !max) {
+            left += done;
             t->e[j++] = t->e[i];
             continue;
         }
         gone(&t->e[i], ctx);
+        max--;
     }
     t->n = j;
+    return left;
+}
+
+void hle_retire_reap(HleRetireTab *t, uint64_t completed, void (*gone)(const HleRetired *e, void *ctx),
+                     void *ctx)
+{
+    (void)hle_retire_reap_n(t, completed, UINT_MAX, gone, ctx);
 }
 
 void hle_retire_stamp(HleRetireTab *t, uint64_t value)

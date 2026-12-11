@@ -91,6 +91,27 @@ void nc_pool_free(NcKernel *k, uint32_t va, uint32_t size)
     }
 }
 
+/* The pages the free list holds whole, outside the initial range: the
+ * bytes nc_pool_give_back would give back */
+uint32_t nc_pool_spare_bytes(NcKernel *k)
+{
+    uint32_t n = 0;
+    const uint32_t first_end = g_first.va + g_first.len;
+    for (unsigned i = 0; i < k->pool_nfree; i++) {
+        const NcRange *r = &k->pool_free[i];
+        uint32_t a = nc_align_up(r->va, NC_PAGE), b = (r->va + r->len) & ~(NC_PAGE - 1);
+        if (a < first_end && b > g_first.va) {
+            if (a >= g_first.va) {
+                a = first_end;
+            } else {
+                b = g_first.va;
+            }
+        }
+        n += a < b ? b - a : 0;
+    }
+    return n;
+}
+
 /* The pages the free list holds whole, outside the initial range (the
  * objects made at boot are there), back to RAM; the bytes given back. The
  * chunks the pool grew by are never freed otherwise: a contiguous

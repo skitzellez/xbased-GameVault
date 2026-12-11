@@ -20,6 +20,9 @@ typedef struct In {
     bool find;              /* F3, Ctrl+F */
     float mx, my, wheel;    /* the mouse, in 720p units */
     bool click, moved, rclick;
+    int clicks;             /* the left click's count (2: a double click) */
+    bool held;              /* the left button held down (a drag) */
+    bool shift;             /* Shift held (a click's: a text field's selection) */
     bool any;               /* something was pressed (screensaver, hints) */
     bool pad;               /* the last input came from a gamepad (the hints' glyphs) */
     SDL_Keycode key;        /* the key pressed (remapping), 0 none */
@@ -33,9 +36,9 @@ typedef struct In {
 } In;
 
 enum Screen {
-    SCR_MAIN, SCR_GAMES, SCR_GAME, SCR_GAME_SETTINGS, SCR_MODS, SCR_STATES, SCR_SETTINGS, SCR_CONTROLS,
+    SCR_MAIN, SCR_GAMES, SCR_GAME, SCR_GAME_SETTINGS, SCR_MODS, SCR_STATES, SCR_SETTINGS,
     SCR_REMAP, SCR_MEMORY, SCR_MEMORY_TITLE, SCR_ONLINE, SCR_ABOUT, SCR_INGAME, SCR_INGAME_SLOTS, SCR_STICKS,
-    SCR_TRIGGERS, SCR_BROWSE, SCR_FIND, SCR_COVER, SCR_PADMAP, SCR_COUNT
+    SCR_TRIGGERS, SCR_BROWSE, SCR_FIND, SCR_COVER, SCR_PADMAP, SCR_GAME_SAVES, SCR_COUNT
 };
 
 typedef struct Dash {
@@ -68,15 +71,23 @@ typedef struct Dash {
      * (a key or a pad element still held isn't taken for the next) */
     int remap_target;
     double remap_since;
-    int remap_queue[32], remap_qn, remap_qi;
+    int remap_queue[64], remap_qn, remap_qi;
     SDL_Keycode remap_last_key;
     int remap_last_pad;
+    /* ... the inputs' set: 0 the Duke's, 1 a steering wheel's (IW_*, #556),
+     * 2 Steel Battalion's controller's (ISB_*, #373), and the wheel whose
+     * own elements they take (-1: a gamepad and keys) */
+    int remap_set, remap_wheel;
     /* text entry */
-    char *edit_buf;
-    size_t edit_cap;
     const char *edit_key;
     char edit_tmp[256];
+    size_t edit_cur;            /* the caret: a byte of edit_tmp */
+    size_t edit_anc;            /* the selection's other end (edit_cur at it: none) */
+    bool edit_drag;             /* the mouse pressed in the field: its moves select */
+    float edit_sx;              /* the text's start in its field (scrolled to the caret) */
+    double edit_t;              /* the last key typed: the caret shown steady after it */
     bool typing;                /* a text field takes the letters: they don't move or press */
+    bool edit_osk;              /* the field typed into with the on-screen keyboard (dash_text_panel) */
 } Dash;
 
 extern Dash D;
@@ -102,6 +113,8 @@ void dash_ask(const char *question, void (*on_yes)(Dash *));
  * copied. */
 void dash_choose(const char *question, const char *const *choices, int n, void (*on_choice)(Dash *, int));
 void dash_save_cfg(void);
+/* the games folders looked through again (a game copied into one) */
+void dash_rescan(void);
 /* the gamepad used last (its sticks shown), NULL when none */
 SDL_Gamepad *dash_active_pad(void);
 
@@ -156,25 +169,32 @@ void opt_int(List *l, enum UiStr label, const char *key, int lo, int hi, int ste
 void opt_videoflag(List *l, enum UiStr label, unsigned bit);
 
 /* drawing helpers */
+/* s in lines no wider than max_w (at spaces; CJK between characters): their
+ * count, at most max */
+int dash_wrap_lines(const char *s, float size, int font, float max_w, char lines[][512], int max);
 void draw_header(const char *title, const char *sub);
 /* the hints' row: A, B, X, Y (NULL: left out); its end's x */
 float draw_hints(const char *a, const char *b, const char *x, const char *y);
 /* one more hint at px (which: as draw_button_glyph's); its end's x */
 float draw_hint_at(float px, int which, const char *text);
+float draw_hint_named(float px, const char *glyph, const char *text, float fill);
+/* The controls' test (#475) on: the screen's presses aren't the menu's */
+bool pad_testing(void);
 /* 0 A, 1 B, 2 X, 3 Y, 4 the triggers (LT RT), 5 View */
 void draw_button_glyph(float x, float y, int which, float size);
 float ease(float t);
 
 /* the screens */
 void scr_settings(void);
-void scr_controls(void);
 void scr_remap(void);
 void scr_sticks(void);
 void scr_triggers(void);
 void scr_memory(void);
 void dash_import_poll(void);            /* xemu's saves, a memory unit's image: a file chosen, the outcome */
 void dash_mu_rows(List *l);             /* Settings > Controls: a memory unit's image in, the unit out (#533) */
+void dash_mu_sync(void);                /* the linked image and the unit made the same (#583) */
 void scr_memory_title(void);
+void scr_game_saves(void);              /* a game's saves, from its page (#563) */
 void scr_online(void);
 void scr_game_settings(void);
 void scr_mods(void);
@@ -193,6 +213,13 @@ void dash_find_next_view(void);
 /* The search screen pushed; typing: the keyboard up at once */
 void dash_find_open(bool typing);
 void dash_find_clear(void);    /* no search, no filters */
+bool dash_find_custom(void);
+/* The game the controls are about: the one running, or whose own settings
+ * are open (its title id), 0 neither (what the console sees on auto) */
+uint32_t dash_seen_title(void);    /* the games in the user's own order (#575) */
+/* The Games screen's order to change (the user's own): a game picked up,
+ * moved and put down there */
+void dash_games_reorder(void);
 void scr_find(void);
 /* The on-screen keyboard (dash_find.c) at (x, y), keys of ks, typing into
  * buf (cap) by the input given; true when Done is pressed. dash_text_type
@@ -200,17 +227,38 @@ void scr_find(void);
 bool dash_osk(float x, float y, float ks, const In *in, char *buf, size_t cap);
 void dash_text_type(char *buf, size_t cap, const char *s);
 void dash_text_rub_out(char *buf);
-#ifdef XBASED_UWP
-/* The Xbox's text fields (an address, a game's name): no keyboard comes up
- * there for a gamepad, so one on the screen, in a panel over it. While a
- * field is edited its screen takes the input first (dash_text_take: D.in
- * into *in, its presses gone from D.in, typed text kept), then after its
- * list draws the panel with it: true when it's done (Done, B, Enter), the
- * text in buf (cap) kept. Its hints are the screen's to draw (the keys'). */
+/* A text field typed into in place (a game's name, an address): its key in
+ * D.edit_key, the text in D.edit_tmp, the caret at D.edit_cur (dash.c).
+ * dash_edit_begin starts it (the caret at the end), dash_edit_end ends it;
+ * dash_edit_type and dash_edit_rub_out type and delete at the caret (over
+ * the selection, D.edit_anc to the caret, when there is one),
+ * dash_edit_keys takes a keyboard's typing and keys (the arrows, Home, End,
+ * Backspace, Delete; Ctrl a word, Shift selecting; Ctrl+A, C, X);
+ * dash_edit_row is the field's row (list_row's), the text and its caret as
+ * its value, a click placing the caret and a drag, a Shift+click or a
+ * double click selecting: true when chosen (Enter). */
+void dash_edit_begin(const char *key, const char *text);
+void dash_edit_end(void);
+void dash_edit_type(const char *s);
+void dash_edit_rub_out(void);
+void dash_edit_left(void);
+void dash_edit_right(void);
+void dash_edit_keys(void);
+bool dash_edit_row(List *l, const char *label);
+/* D.edit_tmp drawn from x, w wide, at ty, with its caret (scrolled to it;
+ * right: kept at the right while it fits) */
+void dash_edit_draw(float x, float w, float ty, float size, bool right);
+/* The text fields' on-screen keyboard (an address, a game's name), in a
+ * panel over the screen: the Xbox's always (no keyboard comes up there for
+ * a gamepad), the PC's for a field opened with a gamepad (D.edit_osk), as
+ * the console's. While a field is edited its screen takes the input first
+ * (dash_text_take: D.in into *in, its presses gone from D.in, typed text
+ * kept), then after its list draws the panel with it: true when it's done
+ * (Done, B, Enter), the text in buf (cap) kept. Its hints are the screen's
+ * to draw (the keys'). */
 void dash_text_take(In *in);
-bool dash_text_panel(const In *in, const char *label, char *buf, size_t cap);
+bool dash_text_panel(const In *in, const char *label);     /* (D.edit_tmp's) */
 void dash_text_hints(const In *in);
-#endif
 /* The cover picker (dash_cover.c): box art to choose for g, by its name or
  * a search, or a picture file of the user's (dash_cover_from_file, dash.c's
  * file dialog, once the picker is closed). */
@@ -241,7 +289,20 @@ void dash_take_folder(void);
 void game_cfg_path(const LibGame *g, char *out, size_t n);
 /* the controls on the Duke's picture (dash_pad.c, #455) */
 void scr_padmap(void);
+/* the controls the screens show (a game's: the global ones, its own over
+ * them), and the ones a change goes to (a game's own, turned on by it) */
+const Config *dash_pad_shown(void);
+Config *dash_pad_edit(void);
+/* player p's device as the screens name it (a game's: its own, or the
+ * global one's, said so) */
+void dash_device_text(int p, char *out, size_t n);
 void pad_draw_target(float cx, float top, float w, int input);
+/* ... and a steering wheel's (#556), its input (IW_*) lit */
+void pad_draw_wheel_target(float cx, float top, float w, int input);
+void pad_draw_gun_target(float cx, float top, float w, int input);
+/* player p's wheel in the menu, as the game gives it (win_main.c
+ * player_wheel): the k-th open one, -1 none */
+int dash_player_wheel(int p, int device);
 void pad_forget(void);  /* its textures, before the interface goes */
 /* player p's controller as a game gives it (win_main.c player_pad): its
  * device (ImMap's: -2 none, -1 the keyboard, 0 auto: the p-th plugged in,

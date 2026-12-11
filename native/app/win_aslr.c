@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #ifndef PROCESS_CREATION_MITIGATION_POLICY_BOTTOM_UP_ASLR_ALWAYS_ON
 #define PROCESS_CREATION_MITIGATION_POLICY_BOTTOM_UP_ASLR_ALWAYS_ON (0x00000001ull << 16)
@@ -15,27 +16,34 @@
 #define PROCESS_CREATION_MITIGATION_POLICY_HIGH_ENTROPY_ASLR_ALWAYS_ON (0x00000001ull << 20)
 #endif
 
-bool xb_spawn(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *pi)
+bool xb_spawn_inherit(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *pi, void *inherit)
 {
     STARTUPINFOEXA si;
     ZeroMemory(&si, sizeof(si));
     si.StartupInfo.cb = sizeof(si);
     char buf[256];
     SIZE_T size = 0;
-    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    const DWORD attrs = inherit ? 2 : 1;
+    InitializeProcThreadAttributeList(NULL, attrs, 0, &size);
     LPPROC_THREAD_ATTRIBUTE_LIST list = size <= sizeof(buf) ? (LPPROC_THREAD_ATTRIBUTE_LIST)buf : NULL;
     DWORD64 policy = PROCESS_CREATION_MITIGATION_POLICY_BOTTOM_UP_ASLR_ALWAYS_ON |
                      PROCESS_CREATION_MITIGATION_POLICY_HIGH_ENTROPY_ASLR_ALWAYS_ON;
-    if (list && InitializeProcThreadAttributeList(list, 1, 0, &size)) {
+    HANDLE handles[1] = {(HANDLE)inherit};
+    bool listed = false;
+    if (list && InitializeProcThreadAttributeList(list, attrs, 0, &size)) {
         if (UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &policy, sizeof(policy),
                                       NULL, NULL)) {
             si.lpAttributeList = list;
         }
+        /* the one handle asked (the game's claim, win_session.h), no other */
+        listed = inherit && si.lpAttributeList &&
+                 UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof(handles),
+                                           NULL, NULL);
     }
     bool ok = false;
     if (si.lpAttributeList) {
-        ok = CreateProcessA(exe, cmd, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT, NULL, dir, &si.StartupInfo,
-                            pi);
+        ok = CreateProcessA(exe, cmd, NULL, NULL, listed, EXTENDED_STARTUPINFO_PRESENT, NULL, dir,
+                            &si.StartupInfo, pi);
     }
     if (!ok) {
         /* a Windows that doesn't take the attribute: as before */
@@ -46,6 +54,11 @@ bool xb_spawn(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *
         DeleteProcThreadAttributeList(list);
     }
     return ok;
+}
+
+bool xb_spawn(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *pi)
+{
+    return xb_spawn_inherit(exe, cmd, dir, pi, NULL);
 }
 
 bool xb_aslr_low_taken(void)
@@ -84,8 +97,12 @@ void xb_aslr_check(void)
     SetEnvironmentVariableA("XBASED_ASLR_RUN", "1");
     static char cmd[32768];
     snprintf(cmd, sizeof(cmd), "%s", GetCommandLineA());
+    /* a run started again (win_session.h): the game's claim, inherited, on
+     * to the run that plays */
+    const char *gl = getenv("XBASED_GAME_LOCK");
+    HANDLE claim = gl && gl[0] ? (HANDLE)(uintptr_t)strtoull(gl, NULL, 16) : NULL;
     PROCESS_INFORMATION pi;
-    if (!xb_spawn(exe, cmd, NULL, &pi)) {
+    if (!xb_spawn_inherit(exe, cmd, NULL, &pi, claim && GetFileType(claim) == FILE_TYPE_DISK ? claim : NULL)) {
         return;
     }
     CloseHandle(pi.hThread);

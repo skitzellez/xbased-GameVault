@@ -8,6 +8,9 @@
 #include "native/dev/dev.h"
 
 #include "hw/xbox/hle/host.h"
+#ifdef XBASED_UWP
+#include "native/compat/uwp/uwp.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -165,6 +168,15 @@ const char *hle_host_base_path(void)
         }
     }
     return path;
+}
+
+unsigned long long hle_host_mem_limit(void)
+{
+#ifdef XBASED_UWP
+    return uwp_mem_limit();
+#else
+    return 0;
+#endif
 }
 
 static int g_render_scale = 1;

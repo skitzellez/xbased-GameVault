@@ -2,8 +2,10 @@
  * xbased (xbased for PC) — scripted input and pictures (win_auto.h).
  */
 #include "native/app/win_auto.h"
+#include "native/app/win_session.h"
 #include "native/core/nc.h"
 #include "native/cpu/cpu.h"
+#include "native/net/net.h"
 #include "hw/xbox/hle/vk/swapchain.h"
 
 #include <stdio.h>
@@ -72,6 +74,57 @@ static void shot(const char *name)
     nc_log("xbased-auto", "%.1f s: picture %s", now_s() - g_auto.t0, path);
 }
 
+/* "VWHEEL axis <n> <value>", "VWHEEL button <n> <1|0>", "VWHEEL hat
+ * <mask>", "VWHEEL off": a virtual steering wheel (#556), as SDL gives the
+ * app one (a G920's ids, no gamepad mapping: one SDL doesn't know), plugged
+ * in at rest by the first command (which does nothing else); its axes 0
+ * the steering, 1 and 2 the pedals, 3 a clutch (up at 32767, pushed down
+ * to -32768) */
+void nc_auto_vwheel(const char *a)
+{
+    static SDL_Joystick *vw;
+    char what[16] = "";
+    int n = 0, v = 0;
+    const int got = sscanf(a, "%15s %d %d", what, &n, &v);
+    if (!_stricmp(what, "off")) {
+        if (vw) {
+            const SDL_JoystickID id = SDL_GetJoystickID(vw);
+            SDL_CloseJoystick(vw);
+            SDL_DetachVirtualJoystick(id);
+            vw = NULL;
+            nc_log("xbased-auto", "%.1f s: virtual wheel unplugged", now_s() - g_auto.t0);
+        }
+        return;
+    }
+    if (!vw) {
+        SDL_VirtualJoystickDesc d;
+        SDL_INIT_INTERFACE(&d);
+        d.type = SDL_JOYSTICK_TYPE_WHEEL;
+        d.vendor_id = 0x046d;
+        d.product_id = 0xc262;
+        d.naxes = 4;
+        d.nbuttons = 16;
+        d.nhats = 1;
+        d.name = "xbased virtual wheel";
+        vw = SDL_OpenJoystick(SDL_AttachVirtualJoystick(&d));
+        for (int i = 1; vw && i < 4; i++) {
+            SDL_SetJoystickVirtualAxis(vw, i, 32767);   /* the pedals at rest, at one end as a G920's */
+        }
+        nc_log("xbased-auto", "%.1f s: virtual wheel plugged in", now_s() - g_auto.t0);
+        return;     /* (at rest as the app opens it: the next command moves it) */
+    }
+    if (vw && got >= 2) {
+        if (!_stricmp(what, "axis") && got == 3) {
+            SDL_SetJoystickVirtualAxis(vw, n, (Sint16)(v > 32767 ? 32767 : v < -32768 ? -32768 : v));
+        } else if (!_stricmp(what, "button") && got == 3) {
+            SDL_SetJoystickVirtualButton(vw, n, v != 0);
+        } else if (!_stricmp(what, "hat")) {
+            SDL_SetJoystickVirtualHat(vw, 0, (Uint8)n);
+        }
+        nc_log("xbased-auto", "%.1f s: virtual wheel %s %d %d", now_s() - g_auto.t0, what, n, v);
+    }
+}
+
 static void act(const char *a, const char *label)
 {
     if (!_strnicmp(a, "shot", 4)) {
@@ -87,6 +140,16 @@ static void act(const char *a, const char *label)
     if (!_strnicmp(a, "save ", 5) || !_strnicmp(a, "load ", 5)) {
         nc_log("xbased-auto", "%.1f s: %s", now_s() - g_auto.t0, a);
         (a[0] == 's' || a[0] == 'S' ? g_auto.save : g_auto.load)(atoi(a + 5));
+        return;
+    }
+    if (!_stricmp(a, "test") || !_stricmp(a, "service")) {
+        nc_log("xbased-auto", "%.1f s: the cabinet's %s button", now_s() - g_auto.t0, a);
+        nc_win_cabinet_press(a[0] == 't' || a[0] == 'T');
+        return;
+    }
+    if (!_stricmp(a, "card")) {
+        nc_log("xbased-auto", "%.1f s: player 1's card in or out", now_s() - g_auto.t0);
+        nc_win_card_toggle();
         return;
     }
     if (!_stricmp(a, "menu")) {
@@ -107,16 +170,23 @@ static void act(const char *a, const char *label)
         }
         return;
     }
+    if (!_strnicmp(a, "vwheel ", 7)) {
+        nc_auto_vwheel(a + 7);
+        return;
+    }
     if (!_strnicmp(a, "vpad ", 5)) {
         /* "VPAD <button> <1|0>": a virtual gamepad, plugged in the first time,
          * its button pressed or let go; a gamepad as SDL gives the app one
-         * (its controls mapping and all), not the scripted inputs' path */
+         * (its controls mapping and all), not the scripted inputs' path.
+         * "VPAD axis <n> <value>": its axis n (SDL's order: the sticks, then
+         * the triggers, -32768 let go) */
         static SDL_Joystick *vj;
         static const struct { const char *n; SDL_GamepadButton b; } k_b[] = {
             {"A", SDL_GAMEPAD_BUTTON_SOUTH}, {"B", SDL_GAMEPAD_BUTTON_EAST}, {"X", SDL_GAMEPAD_BUTTON_WEST},
             {"Y", SDL_GAMEPAD_BUTTON_NORTH}, {"START", SDL_GAMEPAD_BUTTON_START}, {"BACK", SDL_GAMEPAD_BUTTON_BACK},
             {"UP", SDL_GAMEPAD_BUTTON_DPAD_UP}, {"DOWN", SDL_GAMEPAD_BUTTON_DPAD_DOWN},
-            {"LEFT", SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {"RIGHT", SDL_GAMEPAD_BUTTON_DPAD_RIGHT}};
+            {"LEFT", SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {"RIGHT", SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+            {"LB", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}, {"RB", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER}};
         if (!_stricmp(a + 5, "off")) {
             /* "VPAD off": the virtual gamepad unplugged (a controller gone) */
             if (vj) {
@@ -136,9 +206,17 @@ static void act(const char *a, const char *label)
             d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
             d.name = "xbased virtual gamepad";
             vj = SDL_OpenJoystick(SDL_AttachVirtualJoystick(&d));
+            for (int i = SDL_GAMEPAD_AXIS_LEFT_TRIGGER; vj && i <= SDL_GAMEPAD_AXIS_RIGHT_TRIGGER; i++) {
+                SDL_SetJoystickVirtualAxis(vj, i, -32768);  /* (the triggers let go) */
+            }
         }
         char bn[16] = "";
-        int down = 0;
+        int down = 0, v = 0;
+        if (vj && sscanf(a + 5, "axis %d %d", &down, &v) == 2) {
+            SDL_SetJoystickVirtualAxis(vj, down, (Sint16)(v > 32767 ? 32767 : v < -32768 ? -32768 : v));
+            nc_log("xbased-auto", "%.1f s: virtual gamepad axis %d %d", now_s() - g_auto.t0, down, v);
+            return;
+        }
         sscanf(a + 5, "%15s %d", bn, &down);
         for (unsigned i = 0; vj && i < sizeof(k_b) / sizeof(k_b[0]); i++) {
             if (!_stricmp(bn, k_b[i].n)) {
@@ -151,6 +229,9 @@ static void act(const char *a, const char *label)
     }
     if (!_stricmp(a, "quit")) {
         nc_log("xbased-auto", "%.1f s: quit", now_s() - g_auto.t0);
+        nc_net_stop();
+        xs_wl_settle();
+        fflush(NULL);
         _exit(0);
     }
     char name[48];

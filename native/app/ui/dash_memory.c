@@ -107,9 +107,21 @@ static void SDLCALL content_cb(void *ud, const char *const *files, int filter)
     SDL_SetAtomicInt(&g_content_picked, 1);
 }
 
+/* the choices asked (import_ask): xemu's disk, a folder, downloads and
+ * updates; the Xbox has no xemu to take saves from */
+#ifdef XBASED_UWP
+static const int k_import_what[] = {1, 2};
+#else
+static const int k_import_what[] = {0, 1, 2};
+#endif
+
 static void import_from(Dash *d, int choice)
 {
     (void)d;
+    if (choice < 0 || choice >= (int)SDL_arraysize(k_import_what)) {
+        return;                         /* backed out of the question */
+    }
+    choice = k_import_what[choice];
     if (choice == 2) {
         dash_toast(T(S_CONTENT_PICK));
         dash_browse_folder(T(S_CONTENT_FOLDER), content_cb, NULL);
@@ -133,11 +145,12 @@ static void import_ask(void)
     if (xi_running()) {
         return;
     }
-    static const char *choices[3];
-    choices[0] = T(S_IMPORT_FROM_XEMU);
-    choices[1] = T(S_IMPORT_FROM_FOLDER);
-    choices[2] = T(S_IMPORT_CONTENT);
-    dash_choose(T(S_IMPORT_SAVES_Q), choices, 3, import_from);
+    static const enum UiStr k_what[] = {S_IMPORT_FROM_XEMU, S_IMPORT_FROM_FOLDER, S_IMPORT_CONTENT};
+    static const char *choices[SDL_arraysize(k_import_what)];
+    for (size_t i = 0; i < SDL_arraysize(k_import_what); i++) {
+        choices[i] = T(k_what[k_import_what[i]]);
+    }
+    dash_choose(T(S_IMPORT_SAVES_Q), choices, (int)SDL_arraysize(k_import_what), import_from);
 }
 
 /* ---- the memory unit's image (#533): one such as xemu's xmu.img put on
@@ -198,6 +211,62 @@ static void mu_export_yes(Dash *d)
     mu_run(true);
 }
 
+/* the image linked to the unit (#583): its file's name, "" none; read again
+ * after an import, an export or a sync */
+static char g_mu_link[1100];
+static bool g_mu_link_known;
+
+static void mu_link_load(void)
+{
+    char h[1024], img[1100];
+    hdd_dir(h, sizeof(h));
+    g_mu_link[0] = 0;
+    if (xi_mu_linked(h, img, sizeof(img))) {
+        const char *b = img;
+        for (const char *c = img; *c; c++) {
+            if (*c == '/' || *c == '\\') {
+                b = c + 1;
+            }
+        }
+        snprintf(g_mu_link, sizeof(g_mu_link), "%s", b);
+    }
+    g_mu_link_known = true;
+}
+
+static void mu_unlink_yes(Dash *d)
+{
+    (void)d;
+    char h[1024];
+    hdd_dir(h, sizeof(h));
+    xi_mu_unlink(h);
+    mu_link_load();
+}
+
+/* The linked image and the unit made the same (xi_mu_sync): as the
+ * dashboard starts, before a game and after it, when no game has the
+ * unit's files open */
+void dash_mu_sync(void)
+{
+    char h[1024], toml[1100] = "";
+    hdd_dir(h, sizeof(h));
+    if (g_xemu_toml[0]) {
+        snprintf(toml, sizeof(toml), "%s", g_xemu_toml);
+    } else if (!xi_find_toml(toml, sizeof(toml))) {
+        toml[0] = 0;
+    }
+    XiReport r;
+    memset(&r, 0, sizeof(r));
+    if (xi_mu_sync(toml, h, &r)) {
+        if (!r.ok) {
+            dash_toast(r.error);
+        } else if (r.erased) {
+            dash_toast(T(S_MU_ERASED));
+        }
+        g_loaded = false;
+    }
+    g_mu_link_known = false;
+}
+
 /* Settings > Controls, not in a game's menu (the unit's files in use) */
 void dash_mu_rows(List *l)
 {
@@ -213,6 +282,17 @@ void dash_mu_rows(List *l)
     }
     if (list_selected(l)) {
         dash_help(T(S_H_MU_EXPORT), HELP_NOW);
+    }
+    if (!g_mu_link_known) {
+        mu_link_load();
+    }
+    if (g_mu_link[0]) {
+        if (list_row(l, T(S_MU_LINKED), g_mu_link, NULL) && !busy) {
+            dash_ask(T(S_MU_UNLINK_ASK), mu_unlink_yes);
+        }
+        if (list_selected(l)) {
+            dash_help(T(S_H_MU_LINKED), HELP_NOW);
+        }
     }
 }
 
@@ -252,8 +332,11 @@ void dash_import_poll(void)
         return;
     }
     char msg[1024];
+    g_mu_link_known = false;
     if (!r.ok) {
         snprintf(msg, sizeof(msg), "%s", r.error);
+    } else if (r.erased) {
+        snprintf(msg, sizeof(msg), "%s", T(S_MU_ERASED));
     } else if (r.content) {
         snprintf(msg, sizeof(msg), T(S_IMPORT_CONTENT_DONE), r.titles, r.files);
     } else if (r.mu) {
@@ -371,6 +454,21 @@ static bool remove_tree(const char *dir)
     }
     SDL_free(names);
     return SDL_RemovePath(dir);
+}
+
+/* a path as the system writes it (shown, or handed to the file manager):
+ * Windows' backslashes */
+static void native_seps(char *p)
+{
+#ifdef _WIN32
+    for (; *p; p++) {
+        if (*p == '/') {
+            *p = '\\';
+        }
+    }
+#else
+    (void)p;
+#endif
 }
 
 static bool copy_tree(const char *from, const char *to)
@@ -517,7 +615,7 @@ static void size_text(int64_t bytes, char *out, size_t n)
 }
 
 /* X on a title (#468): its saves, or everything the emulator keeps of the
- * game besides: its settings (games/<ID>.<version>.ini), its save states
+ * game besides: its settings (settings/<ID>.<version>.ini), its save states
  * (states/<ID>.<version>/) and the cover and icon (covers/<ID>.<version>.png,
  * .icon.png, .ico) of the versions no longer in the library (those still
  * there keep theirs: the library shows them, and the icon comes only from
@@ -567,7 +665,7 @@ static void del_title(Dash *d)
     remove_tree(e->dir);
     if (g_del_all) {
         char dir[1100];
-        static const char *const k_dirs[3] = {"games", "states", "covers"};
+        static const char *const k_dirs[3] = {"settings", "states", "covers"};
         for (int i = 0; i < 3; i++) {
             snprintf(dir, sizeof(dir), "%s%s", cfg_data_dir(), k_dirs[i]);
             remove_named(dir, e->id, i == 2);
@@ -640,9 +738,55 @@ static void del_save(Dash *d)
     load_saves();
 }
 
+/* a save copied out: to base/<title ID>/<save>, the title's own files with
+ * it (icons and names on another console) */
+static void copy_save(const char *base, const char *dir, const char *id)
+{
+    char to[1400], tf[1300], tt[1500], msg[1600];
+    snprintf(to, sizeof(to), "%s/%s", base, g_title->id);
+    SDL_CreateDirectory(to);
+    static const char *const k_tf[] = {"TitleMeta.xbx", "TitleImage.xbx", "SaveImage.xbx"};
+    for (int f = 0; f < 3; f++) {
+        snprintf(tf, sizeof(tf), "%s/%s", g_title->dir, k_tf[f]);
+        snprintf(tt, sizeof(tt), "%s/%s", to, k_tf[f]);
+        SDL_CopyFile(tf, tt);
+    }
+    snprintf(tt, sizeof(tt), "%s/%s", to, id);
+    native_seps(tt);
+    if (copy_tree(dir, tt)) {
+        snprintf(msg, sizeof(msg), "%s %s", T(S_EXPORTED_TO), tt);
+    } else {
+        snprintf(msg, sizeof(msg), "%s", SDL_GetError());
+    }
+    dash_toast(msg);
+}
+
+#ifdef XBASED_UWP
+/* the Xbox: the exports' folder is the app's own, which nothing else there
+ * opens, so the save goes to a folder chosen in the dashboard's browser (a
+ * USB drive's, say) */
+static char g_copy_dir[1100], g_copy_id[16], g_copy_to[1100];
+static SDL_AtomicInt g_copy_picked;     /* 1: a folder chosen (g_copy_to) */
+
+static void SDLCALL copy_cb(void *ud, const char *const *files, int filter)
+{
+    (void)ud;
+    (void)filter;
+    if (files && files[0] && files[0][0]) {
+        snprintf(g_copy_to, sizeof(g_copy_to), "%s", files[0]);
+        SDL_SetAtomicInt(&g_copy_picked, 1);
+    }
+}
+#endif
+
 void scr_memory_title(void)
 {
     const float W = ui_w(), H = ui_h();
+#ifdef XBASED_UWP
+    if (SDL_CompareAndSwapAtomicInt(&g_copy_picked, 1, 0)) {
+        copy_save(g_copy_to, g_copy_dir, g_copy_id);
+    }
+#endif
     draw_header(g_title->name, T(S_SAVED_GAMES));
     List l;
     list_begin(&l, 74, 150, W - 148, H - 244, 76);
@@ -663,11 +807,9 @@ void scr_memory_title(void)
                 dash_ask(T(S_CONFIRM_DELETE), del_save);
             }
             if (D.in.y || D.in.ok) {
-                char ex[1100], to[1400];
-                exports_dir(ex, sizeof(ex));
-                SDL_CreateDirectory(ex);
                 if (e->exported_only) {
                     /* back to the disk */
+                    char to[1400];
                     snprintf(to, sizeof(to), "%s/%s", g_title->dir, e->id);
                     if (copy_tree(e->dir, to)) {
                         dash_toast(T(S_IMPORT));
@@ -675,22 +817,16 @@ void scr_memory_title(void)
                         break;
                     }
                 } else {
-                    snprintf(to, sizeof(to), "%s/%s", ex, g_title->id);
-                    SDL_CreateDirectory(to);
-                    /* the title's own files go with it: icons and names on another console */
-                    char tf[1300], tt[1500];
-                    static const char *const k_tf[] = {"TitleMeta.xbx", "TitleImage.xbx", "SaveImage.xbx"};
-                    for (int f = 0; f < 3; f++) {
-                        snprintf(tf, sizeof(tf), "%s/%s", g_title->dir, k_tf[f]);
-                        snprintf(tt, sizeof(tt), "%s/%s", to, k_tf[f]);
-                        SDL_CopyFile(tf, tt);
-                    }
-                    snprintf(tt, sizeof(tt), "%s/%s", to, e->id);
-                    if (copy_tree(e->dir, tt)) {
-                        char msg[1600];
-                        snprintf(msg, sizeof(msg), "%s %s", T(S_EXPORTED_TO), tt);
-                        dash_toast(msg);
-                    }
+#ifdef XBASED_UWP
+                    snprintf(g_copy_dir, sizeof(g_copy_dir), "%s", e->dir);
+                    snprintf(g_copy_id, sizeof(g_copy_id), "%s", e->id);
+                    dash_browse_folder(T(S_EXPORT_FOLDER), copy_cb, NULL);
+#else
+                    char ex[1100];
+                    exports_dir(ex, sizeof(ex));
+                    SDL_CreateDirectory(ex);
+                    copy_save(ex, e->dir, e->id);
+#endif
                 }
             }
         }
@@ -701,4 +837,160 @@ void scr_memory_title(void)
         dash_pop();
     }
     draw_hints(T(S_EXPORT), T(S_BACK), T(S_DELETE), T(S_COPY));
+}
+
+/* ---- a game's saves, from its page (#563): its list (the Memory screen's),
+ * where they and its save states are kept (opened in the file manager: not
+ * on the Xbox, whose files only the app reaches), and saves imported or
+ * copied out to a folder */
+
+static Entry g_game;                    /* the game's UDATA folder, as a Memory title */
+static const LibGame *g_game_of;        /* the game g_game is of */
+static int g_game_saves;                /* its saves on the disk */
+static char g_export_to[1100];
+static SDL_AtomicInt g_export_picked;   /* 1: a folder chosen to copy them to */
+
+static void SDLCALL export_cb(void *ud, const char *const *files, int filter)
+{
+    (void)ud;
+    (void)filter;
+    if (files && files[0] && files[0][0]) {
+        snprintf(g_export_to, sizeof(g_export_to), "%s", files[0]);
+        SDL_SetAtomicInt(&g_export_picked, 1);
+    }
+}
+
+/* the game's folder under UDATA (its title ID in hex, any case: the games
+ * name it in small letters) and its saves */
+static void game_load(const LibGame *g)
+{
+    char ud[1100], id[16];
+    udata_dir(ud, sizeof(ud));
+    snprintf(id, sizeof(id), "%08x", g->g.title_id);
+    int n = 0;
+    char **names = SDL_GlobDirectory(ud, id, SDL_GLOB_CASEINSENSITIVE, &n);
+    snprintf(g_game.id, sizeof(g_game.id), "%s", names && n ? names[0] : id);
+    SDL_free(names);
+    snprintf(g_game.dir, sizeof(g_game.dir), "%s/%s", ud, g_game.id);
+    snprintf(g_game.name, sizeof(g_game.name), "%s", g->g.title);
+    g_game_of = g;
+    g_title = &g_game;
+    load_saves();
+    g_game_saves = 0;
+    for (int i = 0; i < g_nsaves; i++) {
+        g_game_saves += !g_saves[i].exported_only;
+    }
+}
+
+/* dir in the file manager (the nearest folder of it there is) */
+static void open_dir(const char *dir)
+{
+    char p[1100];
+    snprintf(p, sizeof(p), "%s", dir);
+    SDL_PathInfo pi;
+    while (!SDL_GetPathInfo(p, &pi) || pi.type != SDL_PATHTYPE_DIRECTORY) {
+        char *s = strrchr(p, '/'), *b = strrchr(p, '\\');
+        if (b > s) {
+            s = b;
+        }
+        if (!s || s == p) {
+            return;
+        }
+        *s = 0;
+    }
+    native_seps(p);
+    if (!SDL_OpenURL(p)) {
+        dash_toast(SDL_GetError());
+    }
+}
+
+/* a folder's last parts, the ones that tell it apart */
+static void dir_tail(const char *dir, char *out, size_t n)
+{
+    const char *t = dir + strlen(dir);
+    for (int parts = 0; t > dir && parts < 3;) {
+        t--;
+        if (*t == '/' || *t == '\\') {
+            parts++;
+        }
+    }
+    snprintf(out, n, "%s%s", t > dir ? "..." : "", t);
+#ifdef _WIN32
+    for (char *c = out; *c; c++) {
+        if (*c == '/') {
+            *c = '\\';
+        }
+    }
+#endif
+}
+
+void scr_game_saves(void)
+{
+    const LibGame *g = D.cur;
+    const float W = ui_w(), H = ui_h();
+    dash_import_poll();
+    if (g != g_game_of || D.anim == 0 || !g_loaded) {
+        game_load(g);
+        g_loaded = true;
+    }
+    if (SDL_CompareAndSwapAtomicInt(&g_export_picked, 1, 0)) {
+        char to[1300];
+        snprintf(to, sizeof(to), "%s/%s", g_export_to, g_game.id);
+        native_seps(to);
+        char msg[1500];
+        if (copy_tree(g_game.dir, to)) {
+            snprintf(msg, sizeof(msg), "%s %s", T(S_EXPORTED_TO), to);
+        } else {
+            snprintf(msg, sizeof(msg), "%s", SDL_GetError());
+        }
+        dash_toast(msg);
+    }
+    draw_header(g->g.title, xi_running() ? T(S_IMPORTING) : T(S_SAVED_GAMES));
+    List l;
+    list_begin(&l, 74, 150, W - 148, H - 244, 66);
+    char v[1200];
+    snprintf(v, sizeof(v), "%d", g_game_saves);
+    if (list_row(&l, T(S_SAVES_LIST), v, NULL)) {
+        if (g_nsaves) {
+            g_title = &g_game;
+            D.sel[SCR_MEMORY_TITLE] = 0;
+            dash_push(SCR_MEMORY_TITLE);
+        } else {
+            dash_toast(T(S_NO_SAVES_GAME));
+        }
+    }
+#ifndef XBASED_UWP
+    dir_tail(g_game.dir, v, sizeof(v));
+    if (list_row(&l, T(S_SAVES_WHERE), v, NULL)) {
+        open_dir(g_game.dir);
+    }
+    if (list_selected(&l)) {
+        dash_help(T(S_H_OPEN_FOLDER), HELP_NOW);
+    }
+    char sd[1100];
+    states_dir(g, sd, sizeof(sd));
+    dir_tail(sd, v, sizeof(v));
+    if (list_row(&l, T(S_STATES_WHERE), v, NULL)) {
+        open_dir(sd);
+    }
+    if (list_selected(&l)) {
+        dash_help(T(S_H_OPEN_FOLDER), HELP_NOW);
+    }
+#endif
+    if (list_row(&l, T(S_IMPORT_SAVES_ROW), NULL, NULL)) {
+        import_ask();
+    }
+    if (list_row(&l, T(S_EXPORT_SAVES_ROW), NULL, NULL)) {
+        if (g_game_saves) {
+            dash_browse_folder(T(S_EXPORT_FOLDER), export_cb, NULL);
+        } else {
+            dash_toast(T(S_NO_SAVES_GAME));
+        }
+    }
+    list_end(&l);
+    if (D.in.back) {
+        g_game_of = NULL;   /* (g_title: the Memory screen's again) */
+        dash_pop();
+    }
+    draw_hints(T(S_SELECT), T(S_BACK), NULL, NULL);
 }

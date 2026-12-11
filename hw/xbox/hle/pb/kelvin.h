@@ -17,6 +17,9 @@ void hle_kelvin_state(HleCmdState *st);
  * texture images leave it (the state is built for draws that changed it
  * only) */
 uint32_t hle_kelvin_state_gen(void);
+/* The title that boots (its id, the certificate's title): its rules on
+ * the draw state (kelvin.c). */
+void hle_kelvin_title(uint32_t title_id, const char *name);
 /* The XDK format codes of the NV2A's surface formats (SET_SURFACE_FORMAT's
  * colour field; depth: Z24S8 or Z16, float, swizzled), 0 for none. */
 uint32_t hle_kelvin_color_xfmt(uint32_t cf, bool swz);

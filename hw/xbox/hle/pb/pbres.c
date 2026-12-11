@@ -898,9 +898,9 @@ uint32_t hle_res_land_alloc(uint32_t len)
     return off == HLE_ARENA_FULL ? 0 : off + 1;
 }
 
-void hle_res_rb_land(HleCmdReadback *rb, uint32_t fb, uint32_t len, uint64_t value)
+void hle_res_rb_land(HleCmdReadback *rb, uint32_t fb, uint32_t len, uint64_t value, bool keep_hot)
 {
-    if (fb && hle_tl_land(value, fb - 1, rb->pa, len)) {
+    if (fb && hle_tl_land(value, fb - 1, rb->pa, len, keep_hot)) {
         rb->fb = fb;
         rb->fb_len = len;
     }

@@ -14,6 +14,7 @@
 #include "hw/xbox/hle/hle.h"
 #include "hw/xbox/hle/core/probe.h"
 #include "hw/xbox/hle/vk/pipeasync.h"
+#include "hw/xbox/hle/vk/back.h"
 #include "hw/xbox/hle/vk/drvcrash.h"
 #include "native/core/core.h"
 #include "hw/xbox/hle/mem/guestmem.h"
@@ -138,6 +139,13 @@ const char *nc_hle_fatal(void)
 int nc_hle_fatal_kind(void)
 {
     return __atomic_load_n(&g_fatal[0], __ATOMIC_ACQUIRE) ? g_fatal_kind : NC_FATAL_NONE;
+}
+
+void nc_hle_save_caches(void)
+{
+    if (nc_hle_fatal_kind() != NC_FATAL_GPU_LOST) {
+        hle_back_save_caches();
+    }
 }
 
 /* ------------------------------------------------------- the PC samplers */

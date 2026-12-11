@@ -7,9 +7,10 @@
  * that faulted becomes a hooked address instead: its block is translated
  * again with an exit to the kernel before it, and the kernel emulates the
  * move (MOV/MOVZX between a register or immediate and memory) against the
- * device directly, or the compare (TEST/CMP of memory with an immediate:
- * the flags from the register's value). An instruction that turns out to touch ordinary memory,
- * or isn't a move this decodes, goes back to running as translated.
+ * device directly, or the compare (TEST/CMP of memory with an immediate or
+ * a register: the flags from the register's value). An instruction that
+ * turns out to touch ordinary memory, or isn't one this decodes, goes back
+ * to running as translated.
  */
 #include "native/kernel/kernel.h"
 #include "native/core/mmio.h"
@@ -146,6 +147,8 @@ typedef struct Op {
     int reg;          /* the register operand (x86 encoding), -1 for moffs (EAX) */
     bool zx;          /* MOVZX */
     int cmp;          /* 1 TEST, 2 CMP: memory against immv, the flags set */
+    bool cmp_reg;     /* against the register reg instead of immv */
+    bool cmp_swap;    /* CMP reg, memory: the register first */
     uint32_t addr;
 } Op;
 
@@ -261,6 +264,19 @@ static bool decode(NcKernel *k, NcFrame *f, const uint8_t *p, Op *op)
         }
         break;
     }
+    case 0x38: case 0x39: case 0x3A: case 0x3B:  /* CMP r/m, reg and CMP reg, r/m */
+    case 0x84: case 0x85:                       /* TEST r/m, reg */
+        /* DirectSound's wait for room in the APU's method FIFO, CMP
+         * [0xFE820010], ECX (PGR: thousands a frame, each a host fault) */
+        if (!modrm_addr(f, p + i, &mlen, &op->addr, &op->reg)) {
+            return false;
+        }
+        i += mlen;
+        op->cmp = opc >= 0x84 ? 1 : 2;
+        op->cmp_reg = true;
+        op->cmp_swap = opc == 0x3A || opc == 0x3B;
+        op->bytes = (opc & 1) ? (op16 ? 2 : 4) : 1;
+        break;
     case 0xA1: case 0xA3: case 0xA0: case 0xA2:
         op->addr = rd32(p + i);
         i += 4;
@@ -360,7 +376,9 @@ bool nc_x86mmio_hook(NcKernel *k, NcFrame *f, uint32_t eip)
         return true;    /* EIP stays: it stores again, interrupts taken between */
     }
     if (op.cmp) {
-        nc_frame_set_eflags(f, cmp_flags(nc_frame_eflags(f), op.cmp, (uint32_t)v, op.immv, op.bytes));
+        const uint32_t m = (uint32_t)v, o = op.cmp_reg ? get_reg(f, reg, op.bytes) : op.immv;
+        nc_frame_set_eflags(f, cmp_flags(nc_frame_eflags(f), op.cmp, op.cmp_swap ? o : m,
+                                         op.cmp_swap ? m : o, op.bytes));
         nc_frame_set_eip(f, eip + op.len);
         return true;
     }

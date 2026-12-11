@@ -177,6 +177,67 @@ if(EXISTS "${NC_DEPS}/libchdr/CMakeLists.txt")
   target_compile_definitions(xbased_native PRIVATE NC_HAVE_CHD)
 endif()
 
+# GDOX (NC_DEPS/gdox, CC0-1.0, unmodified): its optical-drive code alone,
+# the Xbox discs of the drives it knows read in place (core/gdox_image.c,
+# with core/gdox_hash.c for the digest its drive code asks for). Not on the
+# Xbox (the app has no drive); on Linux through libusb (below). Without
+# them, no drive is looked for.
+set(NC_GDOX "${NC_DEPS}/gdox")
+if(EXISTS "${NC_GDOX}/include/gdox/optical.h" AND NOT XBASED_UWP)
+  add_library(nc_gdox STATIC
+    core/gdox_hash.c
+    "${NC_GDOX}/src/core/error.c" "${NC_GDOX}/src/core/source.c"
+    "${NC_GDOX}/src/platform/optical.c" "${NC_GDOX}/src/platform/optical_devices.c"
+    "${NC_GDOX}/src/platform/ad7701h_source.c" "${NC_GDOX}/src/platform/asus_nr09_source.c"
+    "${NC_GDOX}/src/platform/gp08_source.c" "${NC_GDOX}/src/platform/mmc_commands.c"
+    "${NC_GDOX}/src/platform/mt1887_media_profile.c" "${NC_GDOX}/src/platform/mt1887_source.c"
+    "${NC_GDOX}/src/platform/mt1887_profile.c" "${NC_GDOX}/src/platform/scsi_transport.c"
+    "${NC_GDOX}/src/platform/usb_bot_identity.c")
+  if(WIN32)
+    target_sources(nc_gdox PRIVATE "${NC_GDOX}/src/platform/usb_bot_windows.c")
+    target_link_libraries(nc_gdox PRIVATE cfgmgr32 setupapi)
+    target_compile_definitions(nc_gdox PUBLIC GDOX_HAS_LIBUSB=0)
+  elseif(EXISTS "${NC_DEPS}/libusb/libusb/libusb.h")
+    # libusb (NC_DEPS/libusb, LGPL-2.1-or-later) built here, static and
+    # without udev (third_party/libusb/config.h): no library of the
+    # system's needed for it, GDOX's 1.0.27 calls there on any distribution
+    set(NC_LIBUSB "${NC_DEPS}/libusb/libusb")
+    add_library(nc_libusb STATIC
+      "${NC_LIBUSB}/core.c" "${NC_LIBUSB}/descriptor.c" "${NC_LIBUSB}/hotplug.c" "${NC_LIBUSB}/io.c"
+      "${NC_LIBUSB}/strerror.c" "${NC_LIBUSB}/sync.c" "${NC_LIBUSB}/os/events_posix.c"
+      "${NC_LIBUSB}/os/threads_posix.c" "${NC_LIBUSB}/os/linux_usbfs.c" "${NC_LIBUSB}/os/linux_netlink.c")
+    target_include_directories(nc_libusb PUBLIC "${NC_LIBUSB}"
+      PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libusb" "${NC_LIBUSB}/os")
+    target_compile_definitions(nc_libusb PRIVATE HAVE_CONFIG_H)
+    target_compile_options(nc_libusb PRIVATE -w -fvisibility=hidden)
+    target_link_libraries(nc_libusb PRIVATE pthread)
+    target_sources(nc_gdox PRIVATE "${NC_GDOX}/src/platform/usb_bot_libusb.c"
+      "${NC_GDOX}/src/platform/usb_bot_libusb_handoff.c" "${NC_GDOX}/src/platform/usb_bot_linux_devices.c")
+    target_link_libraries(nc_gdox PRIVATE nc_libusb)
+    target_compile_definitions(nc_gdox PUBLIC GDOX_HAS_LIBUSB=1)
+  else()
+    message(STATUS "no libusb in NC_DEPS (tools/fetch_deps.sh): no optical drive is read")
+    target_sources(nc_gdox PRIVATE "${NC_GDOX}/src/platform/usb_bot_stub.c")
+    target_compile_definitions(nc_gdox PUBLIC GDOX_HAS_LIBUSB=0)
+  endif()
+  if(NOT WIN32)
+    target_link_libraries(nc_gdox PRIVATE pthread)
+  endif()
+  target_include_directories(nc_gdox PUBLIC "${NC_GDOX}/include" PRIVATE "${NC_GDOX}/src")
+  set_target_properties(nc_gdox PROPERTIES C_STANDARD 17)
+  target_compile_options(nc_gdox PRIVATE -w)
+  target_link_libraries(xbased_native PRIVATE nc_gdox)
+  target_compile_definitions(xbased_native PRIVATE NC_HAVE_GDOX)
+endif()
+target_sources(xbased_native PRIVATE core/gdox_image.c core/xiso_copy.c)
+
+# Sega Chihiro (native/arcade): its GD-ROMs (Redump's .cue, .gdi, MAME's
+# .chd through core/chd_image.c), the key from MAME's dump of the game's
+# security chip beside them, the image decrypted as it's read.
+target_sources(xbased_native PRIVATE arcade/gdrom.c arcade/des.c arcade/pic.c arcade/dimm.c arcade/fatx.c arcade/profiles.c
+                                     arcade/chihiro.c arcade/baseboard.c arcade/card.c arcade/jvs.c
+                                     arcade/arcstate.c)
+
 target_link_libraries(xbased_hle PUBLIC xbased_native)
 target_link_libraries(nc_slirp PRIVATE xbased_native)   # nc_log
 

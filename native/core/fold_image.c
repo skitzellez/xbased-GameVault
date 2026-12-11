@@ -6,9 +6,14 @@
  * names, case-insensitive, the root entry first; an entry never across a
  * sector's end), then the files, each from a sector of its own. The tables
  * and descriptor live in memory; a file's sectors are read from the file
- * (its descriptor opened when first read, a few kept open).
+ * (its descriptor opened when first read, a few kept open). A Chihiro
+ * game's GD-ROM is read the same way: the folders of its image's FATX
+ * volume (arcade/fatx.h), each file's sectors from its clusters.
  */
 #include "native/core/fold_image.h"
+#include "native/arcade/chihiro.h"
+#include "native/arcade/fatx.h"
+#include "native/arcade/gdrom.h"
 #include "native/core/nc.h"
 #include "native/core/xdvdfs.h"
 
@@ -33,6 +38,7 @@
 typedef struct Node {
     char name[256];
     char *host;                 /* the file's path (the file list takes it) */
+    uint32_t cluster;           /* a GD-ROM's file: its first */
     bool dir;
     uint64_t size;              /* a file's bytes, a folder's table's */
     uint32_t sector;
@@ -42,7 +48,7 @@ typedef struct Node {
 
 typedef struct {
     char *host;
-    uint32_t sector, size;
+    uint32_t sector, size, cluster;
 } FFile;
 
 typedef struct {
@@ -51,6 +57,7 @@ typedef struct {
     uint32_t meta_sectors;
     FFile *files;               /* by sector */
     unsigned nfiles;
+    NcFatx *vol;                /* a GD-ROM's: its files read from it */
     uint64_t size;
     pthread_mutex_t mu;
     int cache_fd[FD_CACHE];
@@ -144,6 +151,33 @@ static bool scan(Node *dir, const char *path, unsigned depth, unsigned *count)
         qsort(dir->kids, dir->nkids, sizeof(Node), node_cmp);
     }
     return true;
+}
+
+/* A GD-ROM's folder (its first cluster), as scan does a host folder's */
+static bool scan_fatx(Node *dir, NcFatx *v, uint32_t cluster, unsigned depth, unsigned *count)
+{
+    NcFatxEntry *l;
+    const int n = nc_fatx_list(v, cluster, &l);
+    if (n < 0) {
+        return false;
+    }
+    dir->kids = n ? calloc((size_t)n, sizeof(Node)) : NULL;
+    for (int i = 0; i < n && dir->kids; i++) {
+        Node *k = &dir->kids[dir->nkids++];
+        snprintf(k->name, sizeof(k->name), "%s", l[i].name);
+        k->dir = l[i].dir;
+        k->cluster = l[i].cluster;
+        k->size = l[i].size;
+        if (k->dir && depth < 32) {
+            scan_fatx(k, v, l[i].cluster, depth + 1, count);
+        }
+        ++*count;
+    }
+    free(l);
+    if (dir->nkids) {
+        qsort(dir->kids, dir->nkids, sizeof(Node), node_cmp);
+    }
+    return n == 0 || dir->kids != NULL;
 }
 
 static uint32_t entry_len(const Node *n)
@@ -277,7 +311,7 @@ static void files_place(Node *dir, uint32_t *next, FFile *files, unsigned *n)
             k->sector = k->size ? *next : 0;
             *next += (uint32_t)((k->size + SECTOR - 1) / SECTOR);
             if (k->size) {
-                files[(*n)++] = (FFile){k->host, k->sector, (uint32_t)k->size};
+                files[(*n)++] = (FFile){k->host, k->sector, (uint32_t)k->size, k->cluster};
                 k->host = NULL;                 /* the file list owns it now */
             }
         } else {
@@ -332,28 +366,8 @@ static bool dir_readable(const char *dir)
     return d != NULL;
 }
 
-static bool fd_dir_os(int fd, char *out, size_t cap);
-
-/* The folder of an open file: its path, from the descriptor (else the
- * folder nc_fold_xbe_path named last) */
-static bool fd_dir(int fd, char *out, size_t cap)
-{
-    const bool os = fd_dir_os(fd, out, cap);
-    if (os && dir_readable(out)) {
-        return true;
-    }
-    char last[1024];
-    if (g_last_xbe[0] && dir_of(g_last_xbe, last, sizeof(last)) && dir_readable(last)) {
-        nc_log("xbased-native", "disc: the game folder from its path %s (the file's own: %s)", last,
-               os ? out : "none");
-        snprintf(out, cap, "%s", last);
-        return true;
-    }
-    nc_log("xbased-native", "disc: the game folder's path %s can't be opened", os ? out : "(none)");
-    return false;
-}
-
-static bool fd_dir_os(int fd, char *out, size_t cap)
+/* An open file's path, from the descriptor */
+static bool fd_path(int fd, char *out, size_t cap)
 {
 #ifdef _WIN32
     HANDLE h = (HANDLE)_get_osfhandle(fd);
@@ -380,6 +394,15 @@ static bool fd_dir_os(int fd, char *out, size_t cap)
     }
     out[n] = 0;
 #endif
+    return true;
+}
+
+/* The folder of an open file, from its descriptor */
+static bool fd_dir_os(int fd, char *out, size_t cap)
+{
+    if (!fd_path(fd, out, cap)) {
+        return false;
+    }
     char *slash = strrchr(out, '/'), *bs = strrchr(out, '\\');
     if (bs > slash) {
         slash = bs;
@@ -391,32 +414,94 @@ static bool fd_dir_os(int fd, char *out, size_t cap)
     return true;
 }
 
+/* The folder of an open file: its path, from the descriptor (else the
+ * folder nc_fold_xbe_path named last) */
+static bool fd_dir(int fd, char *out, size_t cap)
+{
+    const bool os = fd_dir_os(fd, out, cap);
+    if (os && dir_readable(out)) {
+        return true;
+    }
+    char last[1024];
+    if (g_last_xbe[0] && dir_of(g_last_xbe, last, sizeof(last)) && dir_readable(last)) {
+        nc_log("xbased-native", "disc: the game folder from its path %s (the file's own: %s)", last,
+               os ? out : "none");
+        snprintf(out, cap, "%s", last);
+        return true;
+    }
+    nc_log("xbased-native", "disc: the game folder's path %s can't be opened", os ? out : "(none)");
+    return false;
+}
+
+
+/* A Chihiro game's folder is the one with its boot.id: its program may be
+ * in a folder of its own (Maximum Tune's A\V307.xbe), so a folder over the
+ * program's that has the boot.id when that one hasn't. dir: MAX_DIR long. */
+#define MAX_DIR 1024
+static bool chihiro_root(char *dir)
+{
+    NcChihiroBootId id;
+    char up[MAX_DIR];
+    snprintf(up, sizeof(up), "%s", dir);
+    for (int level = 0; level < 3; level++) {
+        if (nc_chihiro_bootid_file(up, &id)) {
+            snprintf(dir, MAX_DIR, "%s", up);
+            return true;
+        }
+        char *b = strrchr(up, '/'), *b2 = strrchr(up, '\\');
+        b = b2 > b ? b2 : b;
+        if (!b) {
+            return false;
+        }
+        *b = 0;
+    }
+    return false;
+}
+
 bool nc_fold_attach(int fd)
 {
-    char magic[4];
-    if (fd < 0 || pread(fd, magic, 4, 0) != 4 || memcmp(magic, "XBEH", 4)) {
+    char magic[4], dir[1024];
+    if (fd < 0) {
+        return false;
+    }
+    const bool xbe = pread(fd, magic, 4, 0) == 4 && !memcmp(magic, "XBEH", 4);
+    /* or a Chihiro game's GD-ROM (its .cue, .gdi or .chd), or its image
+     * already decrypted (a .bin, #639) */
+    if (!xbe && (!fd_path(fd, dir, sizeof(dir)) || (!nc_gdrom_name(dir) && !nc_fatx_image_name(dir)))) {
+        return false;
+    }
+    if (nc_fold_is(fd)) {
+        return true;
+    }
+    NcFatx *vol = xbe ? NULL : nc_fatx_open_gdrom(dir);
+    if (!xbe && !vol) {
         return false;
     }
     pthread_mutex_lock(&g_mu);
     if (find(fd)) {
         pthread_mutex_unlock(&g_mu);
+        nc_fatx_close(vol);
         return true;
     }
     Fold *f = NULL;
     for (int i = 0; i < MAX_FOLDS && !f; i++) {
         f = g_fold[i].fd < 0 ? &g_fold[i] : NULL;
     }
-    char dir[1024];
-    if (!f || !fd_dir(fd, dir, sizeof(dir))) {
+    if (!f || (xbe && !fd_dir(fd, dir, sizeof(dir)))) {
         pthread_mutex_unlock(&g_mu);
+        nc_fatx_close(vol);
         nc_log("xbased-native", "disc: a game folder can't be read (%s)", f ? "its path" : "too many open");
         return false;
+    }
+    if (xbe) {
+        chihiro_root(dir);
     }
     Node root;
     memset(&root, 0, sizeof(root));
     unsigned count = 0;
     uint32_t next = 33;
-    bool ok = scan(&root, dir, 0, &count) && tables_size(&root, &next);
+    bool ok = (vol ? scan_fatx(&root, vol, nc_fatx_root(vol), 0, &count) : scan(&root, dir, 0, &count)) &&
+              tables_size(&root, &next);
     const uint32_t meta_sectors = next;
     FFile *files = ok ? calloc(count ? count : 1, sizeof(FFile)) : NULL;
     unsigned nfiles = 0;
@@ -443,7 +528,8 @@ bool nc_fold_attach(int fd)
         free(files);
         free(meta);
         pthread_mutex_unlock(&g_mu);
-        nc_log("xbased-native", "disc: the game folder %s can't be read", dir);
+        nc_fatx_close(vol);
+        nc_log("xbased-native", "disc: the game %s %s can't be read", vol ? "disc" : "folder", dir);
         return false;
     }
     memset(f, 0, sizeof(*f));
@@ -452,14 +538,15 @@ bool nc_fold_attach(int fd)
     f->meta_sectors = meta_sectors;
     f->files = files;
     f->nfiles = nfiles;
+    f->vol = vol;
     f->size = (uint64_t)next * SECTOR;
     pthread_mutex_init(&f->mu, NULL);
     for (int i = 0; i < FD_CACHE; i++) {
         f->cache_fd[i] = -1;
     }
     pthread_mutex_unlock(&g_mu);
-    nc_log("xbased-native", "disc: the game folder %s (%u files, %llu MiB) as a disc", dir, nfiles,
-           (unsigned long long)(f->size >> 20));
+    nc_log("xbased-native", "disc: the game %s %s (%u files, %llu MiB) as a disc", vol ? "files of" : "folder",
+           dir, nfiles, (unsigned long long)(f->size >> 20));
     return true;
 }
 
@@ -478,6 +565,7 @@ void nc_fold_detach(int fd)
         }
         free(f->files);
         free(f->meta);
+        nc_fatx_close(f->vol);
         pthread_mutex_destroy(&f->mu);
         f->fd = -1;
     }
@@ -552,8 +640,8 @@ bool nc_fold_read(int fd, void *buf, size_t len, uint64_t off)
             size_t n = (size_t)(len < end - off ? len : end - off);
             if (off < fend) {
                 const size_t m = (size_t)(n < fend - off ? n : fend - off);
-                const int hfd = file_fd(f, lo - 1);
-                size_t got = 0;
+                const int hfd = f->vol ? -1 : file_fd(f, lo - 1);
+                size_t got = f->vol && nc_fatx_read(f->vol, ff->cluster, off - start, p, m) ? m : 0;
                 while (hfd >= 0 && got < m) {
                     const ssize_t r = pread(hfd, p + got, m - got, (off_t)(off - start + got));
                     if (r <= 0) {
@@ -562,7 +650,7 @@ bool nc_fold_read(int fd, void *buf, size_t len, uint64_t off)
                     got += (size_t)r;
                 }
                 if (got < m) {
-                    nc_log("xbased-native", "disc: reading %s failed", ff->host);
+                    nc_log("xbased-native", "disc: reading %s failed", ff->host ? ff->host : "the GD-ROM");
                     ok = false;
                     break;
                 }
@@ -637,18 +725,55 @@ bool nc_fold_xbe_path(const char *path, char *out, size_t cap)
         return false;
     }
     char p[1024];
-    if (S_ISDIR(st.st_mode)) {
+    NcChihiroBootId id;
+    if (S_ISDIR(st.st_mode) && nc_chihiro_bootid_file(path, &id)) {
+        /* a Chihiro game's folder: the program its boot.id names */
+        const size_t n = strlen(path);
+        const bool sep = n && (path[n - 1] == '/' || path[n - 1] == '\\');
+        snprintf(p, sizeof(p), "%s%s%s", path, sep ? "" : "/", id.exe[0] == '\\' ? id.exe + 1 : id.exe);
+        for (char *c = p + n; *c; c++) {
+            *c = *c == '\\' ? '/' : *c;
+        }
+        if (stat(p, &st) || S_ISDIR(st.st_mode)) {
+            return false;
+        }
+    } else if (S_ISDIR(st.st_mode)) {
         const size_t n = strlen(path);
         const bool sep = n && (path[n - 1] == '/' || path[n - 1] == '\\');
         snprintf(p, sizeof(p), "%s%sdefault.xbe", path, sep ? "" : "/");
         if (stat(p, &st) || S_ISDIR(st.st_mode)) {
-            return false;
+            /* another spelling (DEFAULT.XBE, as some dumps have it), on a
+             * file system that tells them apart (#594) */
+            bool found = false;
+#ifdef _WIN32
+            DIR *d = NULL;
+#else
+            DIR *d = opendir(path);
+#endif
+            for (struct dirent *de; d && !found && (de = readdir(d));) {
+                if (!strcasecmp(de->d_name, "default.xbe")) {
+                    snprintf(p, sizeof(p), "%s%s%s", path, sep ? "" : "/", de->d_name);
+                    found = !stat(p, &st) && !S_ISDIR(st.st_mode);
+                }
+            }
+            if (d) {
+                closedir(d);
+            }
+            if (!found) {
+                return false;
+            }
         }
     } else {
         const char *b = strrchr(path, '/'), *b2 = strrchr(path, '\\');
         b = b2 > b ? b2 : b;
         if (strcasecmp(b ? b + 1 : path, "default.xbe")) {
-            return false;
+            /* a Chihiro game's program: the boot.id in its folder or over it */
+            const char *dot = strrchr(path, '.');
+            char dir[MAX_DIR];
+            snprintf(dir, sizeof(dir), "%.*s", b ? (int)(b - path) : 0, path);
+            if (!b || !dot || strcasecmp(dot, ".xbe") || !chihiro_root(dir)) {
+                return false;
+            }
         }
         snprintf(p, sizeof(p), "%s", path);
     }

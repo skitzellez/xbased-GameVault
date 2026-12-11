@@ -15,7 +15,9 @@
  * way (<stick>=<0..1>, LUP=0.3*2: a third up for 2 s); "shot" (a picture of the
  * window, XBASED_AUTO_DIR\shot_<s>.bmp, the exe's shots folder by default);
  * "prof <secs>" (the vCPU's profile, XBASED_PROF's, from then); "save <slot>"
- * and "load <slot>" (the front end's states, F5 and F8's); "quit".
+ * and "load <slot>" (the front end's states, F5 and F8's); "test" and
+ * "service" (an arcade cabinet's buttons, the in-game menu's); "card"
+ * (player 1's card in its reader or out, the menu's row too); "quit".
  * XBASED_AUTO_CMD=<file>: the same actions, one per line, done as
  * they are appended ("shot <name>" names the picture). */
 void nc_auto_init(const char *exe_dir, void (*save)(int slot), void (*load)(int slot));
@@ -23,6 +25,13 @@ void nc_auto_init(const char *exe_dir, void (*save)(int slot), void (*load)(int 
 /* One action now (dev control): the scripted inputs on from then. */
 void nc_auto_act(const char *a);
 #endif
+/* The virtual wheel's action ("axis 0 -20000", "button 3 1", "hat 1",
+ * "off"), the game's and the menu's (VWHEEL) */
+void nc_auto_vwheel(const char *a);
+/* (win_main.c) an arcade cabinet's Test (true) or Service button pressed */
+void nc_win_cabinet_press(bool test);
+/* (win_main.c) player 1's card put in its reader or taken out */
+void nc_win_card_toggle(void);
 /* Each pass of the window's loop: the actions due. */
 void nc_auto_tick(void);
 /* Player 1's state with the scripted buttons held now. */

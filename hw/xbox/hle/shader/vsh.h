@@ -55,11 +55,16 @@ typedef struct HleVshUse {
     int16_t wpos;               /* the constant c[wpos] whose DP4 with v0 is oPos.w (directly or
                                    moved through a register), -1 any other w: with its x, y and
                                    z 0 the positions have no perspective (pb/pbdraw.c flat2d) */
+    bool wdph;                  /* ... its DPH (v0's w taken as 1: Halo's text) */
     uint8_t wdep;               /* wpos -1: what else oPos.w depends on, HLE_VSH_WDEP_* bits
                                    (0: constants alone) */
     bool zvp;                   /* oPos.z is a product with c[58].z plus c[59].z (the XDK's
                                    viewport transform): with c[58].z 0 every vertex's depth
                                    is c[59].z (a viewport of MinZ = MaxZ) */
+    int16_t zc;                 /* oPos.z a constant's component moved there as it is (MOV,
+                                   by either unit, directly or through registers): 4 * the
+                                   constant + the component, every vertex's depth; -1 any
+                                   other z */
 } HleVshUse;
 #define HLE_VSH_WDEP_V0W  1u    /* the position's w (D3D's pre-transformed vertices: 1 / rhw) */
 #define HLE_VSH_WDEP_MORE 2u    /* any other vertex input, or an operation not followed */
@@ -69,14 +74,19 @@ typedef struct HleVshUse {
 bool hle_vsh_uses(const uint32_t *tokens, unsigned nslots, HleVshUse *u);
 
 /* Parses nslots 4-dword instructions (stopping at the FINAL one) and writes
- * the GLSL into buf. Returns the length, or 0 when a slot does not decode,
- * no instruction is FINAL, or the text does not fit. */
-size_t hle_vsh_glsl(const uint32_t *tokens, unsigned nslots, const HleVshKey *k,
+ * the GLSL into buf. pts: -1 for primitives drawn without points (the size
+ * left out), else points, whose size where the program writes no oPts is
+ * pts 1/8 pixels (SET_POINT_SIZE; 0 one pixel). Returns the length, or 0
+ * when a slot does not decode, no instruction is FINAL, or the text does not
+ * fit. */
+size_t hle_vsh_glsl(const uint32_t *tokens, unsigned nslots, const HleVshKey *k, int pts,
                     char *buf, size_t cap);
 /* The same shader around body, GLSL statements in main that set the
  * registers (v0..v15 read, R0..R11 scratch; oPos in screen space as a
  * program leaves it, oD0, oD1, oB0, oB1, oT0..oT3, oFog, oPts); fogw: body
- * writes oFog. Returns the length, 0 when it does not fit. */
-size_t hle_vsh_glsl_wrap(const HleVshKey *k, const char *body, bool fogw, char *buf, size_t cap);
+ * writes oFog, points: drawn as points (their size in the console's pixels).
+ * Returns the length, 0 when it does not fit. */
+size_t hle_vsh_glsl_wrap(const HleVshKey *k, const char *body, bool fogw, bool points, char *buf,
+                         size_t cap);
 
 #endif

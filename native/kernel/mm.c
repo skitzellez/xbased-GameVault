@@ -211,6 +211,41 @@ static uint32_t find_free(uint32_t size, bool top_down)
 
 static void decommit(NcKernel *k, uint32_t va, uint32_t size);
 
+/* The pages over the aligned blocks they took (their slack, contig_alloc)
+ * are free RAM on the console: the gaps alignment leaves between blocks,
+ * which its virtual memory takes when it has nothing else. They go back
+ * when RAM runs out (commit, ram_short, contig_alloc), the blocks last
+ * made first, and count as available (MmQueryStatistics). The Warriors at
+ * 720p makes some 200 blocks of 9 and 18 KiB, 16 KiB aligned, as a level
+ * loads: their slack held 250 KiB more than the console had in use, and
+ * its heap ran out with the level half loaded, a write to 0 (#622). */
+static uint32_t contig_slack_bytes(void)
+{
+    uint32_t n = 0;
+    for (unsigned i = 0; i < g_ncontig; i++) {
+        n += g_contig[i].slack;
+    }
+    return n;
+}
+
+static uint32_t contig_slack_give_back(NcKernel *k, uint32_t want)
+{
+    uint32_t given = 0;
+    for (unsigned i = g_ncontig; i-- > 0 && given < want;) {
+        Contig *c = &g_contig[i];
+        if (c->slack) {
+            nc_vm_free_phys(k->vm, (c->va & ~NC_CONTIG_WINDOW) + c->size, c->slack);
+            given += c->slack;
+            c->slack = 0;
+        }
+    }
+    static unsigned s_logged;
+    if (given && s_logged++ < 4) {
+        nc_log("xbased-native", "mm: RAM ran out: the %u KiB over aligned blocks given back", given >> 10);
+    }
+    return given;
+}
+
 /* All of it or none: a commit that runs out of physical memory gives back the
  * pages it got. BloodRayne 2 asks for 64 MiB, then half of it, and so on until
  * one fits: the first one's 54 MiB stayed committed, every smaller one failed
@@ -222,7 +257,31 @@ static bool commit(NcKernel *k, uint32_t va, uint32_t size, bool zero)
         want += nc_vm_phys(k->vm, p) == UINT32_MAX ? NC_PAGE : 0;
     }
     if (want > nc_vm_free_bytes(k->vm)) {
-        return false;
+        /* the pages only the emulation spends, when they make up what's
+         * missing: the pool's empty chunks, the slack over aligned blocks
+         * (contig_slack_give_back), then the pages over the threads' stacks
+         * (ps.c nc_ps_over_give_back). Crimson Skies commits 20 KiB
+         * after a mission's review with 12 free (more over its threads'
+         * stacks): refused, its allocator wrote to 0 and the game stopped on
+         * that screen (#578). Only then: a title sizing its heap by failures
+         * (64 MiB, then half...) would take them for commits refused anyway,
+         * the pool's to its heap and the reads past a stack's top they're
+         * there for (#316) faulting. */
+        const uint32_t free0 = nc_vm_free_bytes(k->vm);
+        if ((uint64_t)free0 + nc_pool_spare_bytes(k) + contig_slack_bytes() + nc_ps_over_bytes(k) < want) {
+            return false;
+        }
+        nc_pool_give_back(k);
+        if (want > nc_vm_free_bytes(k->vm)) {
+            contig_slack_give_back(k, want - nc_vm_free_bytes(k->vm));
+        }
+        const uint32_t free1 = nc_vm_free_bytes(k->vm);
+        if (want > free1) {
+            nc_ps_over_give_back(k, want - free1);
+        }
+        if (want > nc_vm_free_bytes(k->vm)) {
+            return false;
+        }
     }
     struct { uint32_t va, len; } *got = NULL;
     unsigned ngot = 0, cap = 0;
@@ -872,6 +931,11 @@ static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t h
     if (pa == UINT32_MAX && g_ncontig < MAX_CONTIG && size <= k->vm->ram_size && nc_pool_give_back(k)) {
         pa = contig_place(k, size, lo, hi, align, &moved);
     }
+    /* the slack over the other blocks, when the block fits in RAM with it */
+    if (pa == UINT32_MAX && g_ncontig < MAX_CONTIG && size <= k->vm->ram_size &&
+        (uint64_t)nc_vm_free_bytes(k->vm) + contig_slack_bytes() >= size && contig_slack_give_back(k, UINT32_MAX)) {
+        pa = contig_place(k, size, lo, hi, align, &moved);
+    }
     const bool hidden = pa == UINT32_MAX && high_ok && g_ncontig < MAX_CONTIG && size <= k->vm->ram_size &&
                         (pa = hidden_place(k, size, lo, hi, align)) != UINT32_MAX;
     if (pa != UINT32_MAX && moved) {
@@ -1355,18 +1419,25 @@ static uint64_t MmQueryStatistics(NcKernel *k, NcFrame *f, const uint32_t *a)
             }
         }
     }
-    const uint32_t s[9] = {0x24, total, total - used, committed, reserved, 0, k->pool_len / NC_PAGE, 0, image};
+    /* (the slack over aligned blocks: free on the console) */
+    const uint32_t avail = total - used + contig_slack_bytes() / NC_PAGE;
+    const uint32_t s[9] = {0x24, total, avail, committed, reserved, 0, k->pool_len / NC_PAGE, 0, image};
     memcpy(nc_vm_host(k->vm, a[0]), s, sizeof(s));
     return NC_STATUS_SUCCESS;
 }
 
-/* No page of RAM is free (vm.c nc_vm_short_hook): the pages mapped over the
- * threads' stack tops go back (kernel/ps.c nc_ps_over_give_back). */
+/* No page of RAM is free (vm.c nc_vm_short_hook): the slack over aligned
+ * blocks goes back (contig_slack_give_back), then the pages mapped over the
+ * threads' stack tops (kernel/ps.c nc_ps_over_give_back). */
 static NcKernel *g_short_k;
 static uint32_t ram_short(NcVm *vm, uint32_t want)
 {
     (void)vm;
-    return g_short_k ? nc_ps_over_give_back(g_short_k, want) : 0;
+    if (!g_short_k) {
+        return 0;
+    }
+    const uint32_t given = contig_slack_give_back(g_short_k, want);
+    return given >= want ? given : given + nc_ps_over_give_back(g_short_k, want - given);
 }
 
 void nc_mm_register(NcKernel *k)

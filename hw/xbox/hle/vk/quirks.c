@@ -14,6 +14,7 @@ uint32_t g_hle_quirks;
 typedef struct HleDriver {
     VkPhysicalDeviceProperties props;
     VkPhysicalDeviceDriverProperties drv;
+    bool legacy_vattr;                  /* VK_EXT_legacy_vertex_attributes on */
 } HleDriver;
 
 typedef struct HleQuirk {
@@ -29,10 +30,18 @@ static bool any(const HleDriver *d)
     return true;
 }
 
-/* AMD hardware, any driver (vendor 0x1002) */
-static bool amd(const HleDriver *d)
+/* AMD hardware (vendor 0x1002) but RADV with VK_EXT_legacy_vertex_attributes,
+ * which fetches an attribute at any address itself */
+static bool amd_vb(const HleDriver *d)
 {
-    return d->props.vendorID == 0x1002;
+    return d->props.vendorID == 0x1002 &&
+           !(d->drv.driverID == VK_DRIVER_ID_MESA_RADV && d->legacy_vattr);
+}
+
+/* AMD's own drivers (Windows' and AMDVLK), not Mesa's RADV */
+static bool amd_own(const HleDriver *d)
+{
+    return d->drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || d->drv.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE;
 }
 
 #ifdef XBASED_DOZEN
@@ -52,7 +61,11 @@ static const HleQuirk k_quirks[] = {
      * stretched into spikes; their vertices are 9 bytes, three 16-bit
      * integers at offset 3, which AMD's vertex fetch reads only at an offset
      * their size divides. */
-    { HLE_QUIRK_VB_ALIGN, "vb_align", amd },
+    { HLE_QUIRK_VB_ALIGN, "vb_align", amd_vb },
+    /* AMD's proprietary driver (RX 6600, Halo 2 after the Bungie logo, #325;
+     * Radeon 890M, 24.8.1, Azurik's training room, #548): an access violation
+     * inside vkCreateGraphicsPipelines linking a pipeline from its libraries */
+    { HLE_QUIRK_NO_GPL, "no_gpl", amd_own },
 #ifdef XBASED_DOZEN
     /* Dozen on the Xbox Series X (another emulator's findings on the
      * console, 2026): E_INVALIDARG for an input element's AlignedByteOffset
@@ -122,9 +135,10 @@ static void set(uint32_t mask, const char *why)
             why ? why : "");
 }
 
-void hle_quirks_init(VkPhysicalDevice phys)
+void hle_quirks_init(VkPhysicalDevice phys, bool legacy_vattr)
 {
-    HleDriver d = { .drv = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES } };
+    HleDriver d = { .drv = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES },
+                    .legacy_vattr = legacy_vattr };
     VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
                                        .pNext = &d.drv };
     vkGetPhysicalDeviceProperties2(phys, &p2);

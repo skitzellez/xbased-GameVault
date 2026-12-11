@@ -22,6 +22,9 @@
  * high-entropy ASLR on for the new process; without the attribute where
  * Windows doesn't take it. */
 bool xb_spawn(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *pi);
+/* ... the new process given this one's handle inherit (inheritable), no
+ * other; NULL, none */
+bool xb_spawn_inherit(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *pi, void *inherit);
 
 /* At main's start: the low 4 GiB taken by the host and this process without
  * bottom-up ASLR, it runs itself again (xb_spawn), waits and ends with that

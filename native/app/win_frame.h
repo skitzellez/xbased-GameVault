@@ -33,6 +33,13 @@ int nc_frame_main(int argc, char **argv);
  * goes on as the run with XBASED_FRAME_XID set; nothing (no X11, Wayland:
  * no frame) and the run goes on as before. */
 void nc_frame_fork(bool fullscreen, bool fs60);
+/* The run goes with its frame, however the frame went (killed too), as when
+ * its window is closed: not on without a window while the dashboard that
+ * waited on the frame comes back (a pipe whose writing end the frame alone
+ * holds, the reading end open through the runs' execs). */
+void nc_frame_watch(void);
+/* Before a run's exec (run_again): that pipe kept open for the next run. */
+void nc_frame_pass_on(void);
 #endif
 
 /* The game's process: the frame this session draws in (a relaunched run's,
@@ -61,7 +68,9 @@ void nc_frame_set_fullscreen(void *frame, bool fullscreen, bool fs60);
 bool nc_frame_minimized(void *frame);
 /* The session's over (back to the dashboard): the frame goes at once,
  * handing the screen to to (Windows: a window, the dashboard a game started
- * on its own started as it quit), NULL the dashboard that started it. */
-void nc_frame_close(void *frame, void *to);
+ * on its own started as it quit), NULL the dashboard that started it; code
+ * the run's exit code (Linux: the frame's, the process the dashboard waits
+ * on). */
+void nc_frame_close(void *frame, void *to, int code);
 
 #endif

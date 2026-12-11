@@ -251,7 +251,10 @@ static void cmd_vis_end(const HleCmdVis *c)
     p->index = c->index;
     HleVkSurf *vrt = hle_surf_get(g_back.rt);
     uint32_t vsc = vrt ? vrt->scale : g_hle_rscale;
-    p->div = MAX(c->div, 1u) * vsc * vsc;               /* guest pixels */
+    /* the console's samples: an antialiased target's 2 or 4 a pixel, as
+     * many as it has of its own (Juiced lets the sun glare only near the
+     * 1024 its 16 pixel point covers in 2 x 2, #547) */
+    p->div = vsc * vsc;
     p->report = c->report;
     p->expect = c->expect;
     p->nparts = g_vis.nparts;
@@ -2656,7 +2659,7 @@ static void dispatch(const HleCmdHdr *h)
         }
         if (snap) {
             close_pass_why(PE_COPY);
-            hle_draw_snap(cb_get(), hle_surf_get(g_back.rt));
+            hle_draw_snap(cb_get(), hle_surf_get(g_back.rt), p);
         }
         if (g_hle_gpucut == 3) {
             if (!g_back.pass_open) {
@@ -2780,6 +2783,8 @@ static void reap(void)
         hle_surf_reap(done);
         hle_draw_tex_reap(done);
         vis_reap(done);
+    } else if (hle_draw_tex_due()) {
+        hle_draw_tex_reap(done);        /* the ones left by the last look (#588) */
     }
 }
 
@@ -2976,6 +2981,22 @@ int hle_back_start(void)
 bool hle_back_running(void)
 {
     return g_back.running;
+}
+
+/* The process about to end (a quit, a relaunch, a state loaded): what the
+ * pipeline record and cache hold since their last write (once a second, once
+ * a minute) written now. On the Xbox the cache's write also keeps Dozen's
+ * compiled pipeline states (vk/pcache.c); a run under a minute kept none. */
+void hle_back_save_caches(void)
+{
+    if (!g_back.running) {
+        return;
+    }
+    const int64_t t0 = g_get_monotonic_time();
+    hle_pipe_flush(true);
+    hle_pcache_save(true);
+    hle_log("xbased-hle-pipe", "caches written at the end in %.0f ms",
+            (g_get_monotonic_time() - t0) / 1000.0);
 }
 
 /* A commit (hle_fe_commit, its ring publish before): the event only for a

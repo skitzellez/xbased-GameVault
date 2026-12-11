@@ -25,6 +25,7 @@
  */
 #include "native/cpu/cpu.h"
 #include "native/cpu/x64asm.h"
+#include "native/cpu/rcp_p3.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -839,6 +840,94 @@ static void define_tests()
                   0x0F, 0xAE, 0x13,                     /* ldmxcsr [ebx] */
                   0xF3, 0x0F, 0x2D, 0x43, 0x10});       /* cvtss2si eax, [ebx+16] */
     T("nops", {0x90, 0x0F, 0x1F, 0x40, 0x00, 0xF3, 0x90, 0x66, 0x90, 0x8D, 0x76, 0x00});
+
+    /* RCPSS / RCPPS: the Pentium III's (rcp_p3.h), whatever the host's own
+     * give: checked against the model, not the processor */
+    {
+        const uint8_t op = 0x53;
+        uint32_t (*model)(uint32_t) = nc_rcp_model;
+        auto lane = [](const uint8_t *x, int i) {
+            uint32_t v;
+            memcpy(&v, x + 4 * i, 4);
+            return v;
+        };
+        Test &t = T("rcpss, rcpps", {0x0F, op, 0xC1,           /* rcpps xmm0, xmm1 */
+                              0xF3, 0x0F, op, 0x13,     /* rcpss xmm2, [ebx] */
+                              0x0F, op, 0x1E,           /* rcpps xmm3, [esi] */
+                              0xF3, 0x0F, op, 0xE5,     /* rcpss xmm4, xmm5 */
+                              0x0F, op, 0xF6});         /* rcpps xmm6, xmm6 */
+        t.no_native = true;
+        t.setup = [](State &s) {
+            /* the special values in xmm1's and xmm6's lanes on some runs, random ones else */
+            static const uint32_t sp[] = {0, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7F800001u, 0xFFC00000u,
+                                          0x00000001u, 0xBF800000u, 0x3F800000u, 0x007FFFFFu, 0x7E800000u,
+                                          0xFE7FFFFFu, 0x00800000u, 0x7F7FFFFFu};
+            for (int r : {1, 6}) {
+                if (rnd() & 1) {
+                    for (int i = 0; i < 4; i++) {
+                        memcpy(s.fx + 160 + 16 * r + 4 * i, &sp[rnd() % 14], 4);
+                    }
+                }
+            }
+        };
+        t.check = [lane, model](const State &in, const State &out, std::string &why) {
+            const uint8_t *xi = in.fx + 160, *xo = out.fx + 160;
+            const uint8_t *mb = (const uint8_t *)(uintptr_t)(DATA + 0x1000), *ms = (const uint8_t *)(uintptr_t)(DATA + 0x2000);
+            char b[160];
+            for (int i = 0; i < 4; i++) {
+                const uint32_t want[5][2] = {
+                    {lane(xo, i), model(lane(xi + 16, i))},
+                    {lane(xo + 32, i), i ? lane(xi + 32, i) : model(lane(mb, 0))},
+                    {lane(xo + 48, i), model(lane(ms, i))},
+                    {lane(xo + 64, i), i ? lane(xi + 64, i) : model(lane(xi + 80, 0))},
+                    {lane(xo + 96, i), model(lane(xi + 96, i))}};
+                for (int r = 0; r < 5; r++) {
+                    if (want[r][0] != want[r][1]) {
+                        snprintf(b, sizeof(b), "register %d lane %d %08x, the model's %08x; ", r, i, want[r][0], want[r][1]);
+                        why += b;
+                    }
+                }
+            }
+            for (int r : {1, 5, 7}) {
+                if (memcmp(xi + 16 * r, xo + 16 * r, 16)) {
+                    why += "xmm" + std::to_string(r) + " changed; ";
+                }
+            }
+            if ((in.eflags ^ out.eflags) & FLAGS_ALL) {
+                why += "the flags changed; ";
+            }
+            return why.empty();
+        };
+        /* the same over 512 blocks of random memory: movaps xmm1, [esi]; rcpps xmm0, xmm1;
+         * movaps [edi], xmm0; rcpss xmm2, [esi+4]; movss [edi+0x2000], xmm2; add esi, 16;
+         * add edi, 16; dec ecx; jnz */
+        Test &m = T("rcpps over memory", Code({0xB9}).d(512)({0x0F, 0x28, 0x0E, 0x0F, op, 0xC1, 0x0F, 0x29, 0x07,
+                                                     0xF3, 0x0F, op, 0x56, 0x04,
+                                                     0xF3, 0x0F, 0x11, 0x97, 0x00, 0x20, 0x00, 0x00,
+                                                     0x83, 0xC6, 0x10, 0x83, 0xC7, 0x10, 0x49, 0x75, 0xE1}));
+        m.no_native = true;
+        m.setup = [](State &s) {
+            s.r[ESI] = DATA;
+            s.r[EDI] = DATA + 0x2000;
+        };
+        m.check = [model](const State &, const State &, std::string &why) {
+            const uint8_t *mm = (const uint8_t *)(uintptr_t)DATA;
+            unsigned bad = 0;
+            char b[160];
+            for (uint32_t i = 0; i < 512; i++) {
+                for (uint32_t l = 0; l < 5; l++) {
+                    uint32_t x, y;
+                    memcpy(&x, mm + 16 * i + 4 * (l < 4 ? l : 1), 4);
+                    memcpy(&y, mm + (l < 4 ? 0x2000 + 16 * i + 4 * l : 0x4000 + 16 * i), 4);
+                    if (y != model(x) && bad++ < 3) {
+                        snprintf(b, sizeof(b), "rcp%s(%08x) %08x, the model's %08x; ", l < 4 ? "ps" : "ss", x, y, model(x));
+                        why += b;
+                    }
+                }
+            }
+            return bad == 0;
+        };
+    }
 
     {
         /* all eight MMX registers in use (the x87 stack full) when an

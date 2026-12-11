@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Compatibility list
+    url: https://xbased-emu.com/compatibility
+    about: How each game runs, before you report one.

@@ -1,7 +1,8 @@
 /*
  * xbased native core — a game folder as a disc (fold_image.c): an extracted
- * game (its default.xbe and the files beside it) read as the XDVDFS image
- * they would make, its directory tables built in memory and each file's
+ * game (its default.xbe and the files beside it, or a Chihiro game's folder
+ * with its boot.id) read as the XDVDFS image they would make, its
+ * directory tables built in memory and each file's
  * sectors read from the file itself.
  */
 #ifndef NATIVE_CORE_FOLD_IMAGE_H
@@ -29,7 +30,9 @@ bool nc_fold_read(int fd, void *buf, size_t len, uint64_t off);
 
 /* A path the front end may hand over for a game: a folder holding a
  * default.xbe (or that file itself) gives the default.xbe's path in out,
- * true. Anything else (a disc image) false, out untouched. */
+ * true; a Chihiro game's folder (its boot.id) the program the boot.id
+ * names, and that program given itself, itself. Anything else (a disc
+ * image) false, out untouched. */
 bool nc_fold_xbe_path(const char *path, char *out, size_t cap);
 
 /* A folder as a modded Xbox keeps its disc images (#367): the game's image

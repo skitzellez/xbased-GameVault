@@ -7,6 +7,8 @@
  * call into guest code).
  */
 #include "native/kernel/kernel.h"
+#include "native/arcade/chihiro.h"
+#include "native/arcade/jvs.h"
 #include "native/core/xbe_load.h"
 #include "native/core/xdvdfs.h"
 #include "native/dev/dev.h"
@@ -894,11 +896,19 @@ static uint64_t AvSetSavedDataAddress(NcKernel *k, NcFrame *f, const uint32_t *a
 #define AV_STANDARD_MASK         0x00000F00u
 #define AV_REFRESH_MASK          0x00C00000u
 
+/* The AV pack: the app's, a Chihiro's VGA (its board has no other output:
+ * Virtua Cop 3's D3D found no mode of its own on component and created no
+ * device). */
+static int av_pack(void)
+{
+    return nc_chihiro_on() ? NC_AV_PACK_VGA : g_av_pack;
+}
+
 /* The AV pack as the TV encoder's capabilities (AV_PACK_*) and as the system
  * controller's AV pack register (SMC 0x04) report it. */
 static uint32_t av_pack_caps(void)
 {
-    switch (g_av_pack) {
+    switch (av_pack()) {
     case NC_AV_PACK_STANDARD: return 1;
     case NC_AV_PACK_SCART: return 3;
     case NC_AV_PACK_VGA: return 5;
@@ -909,7 +919,7 @@ static uint32_t av_pack_caps(void)
 
 static uint32_t av_pack_smc(void)
 {
-    switch (g_av_pack) {
+    switch (av_pack()) {
     case NC_AV_PACK_STANDARD: return 0x06;
     case NC_AV_PACK_SCART: return 0x00;
     case NC_AV_PACK_VGA: return 0x02;
@@ -1031,10 +1041,13 @@ static uint64_t AvSetDisplayMode(NcKernel *k, NcFrame *f, const uint32_t *a)
     nc_log("xbased-native", "av: display mode %08x format %08x pitch %u fb %08x", a[2], a[3], a[4], a[5]);
     if (a[2]) {
         /* AV mode bit 30: the 50 Hz modes (PAL 576-line timings, as
-         * 0x58030314 is); the 480-line, 480p and HD modes are 60 Hz. */
-        nc_dev_nv2a_refresh(a[2] & 0x40000000u ? 50 : 60);
+         * 0x58030314 is); the 480-line, 480p and HD modes are 60 Hz. A VGA
+         * pack's modes are 60 Hz with the bit set (one of the DACs its RGB
+         * takes: a Chihiro's 0xC0060601), the games ran at 50 fps. */
+        const unsigned hz = av_pack() != NC_AV_PACK_VGA && (a[2] & 0x40000000u) ? 50 : 60;
+        nc_dev_nv2a_refresh(hz);
         nc_dev_nv2a_av_mode_set(a[2]);
-        nc_dev_nv2a_display_mode(a[4], a[3], a[2] & 0x40000000u ? 50 : 60, a[5]);
+        nc_dev_nv2a_display_mode(a[4], a[3], hz, a[5]);
         nc_kernel_av_title_scan(k, f);
     } else if (a[5] && !nc_dev_nv2a_av_title()) {
         /* No mode (the one the dashboard set stays): Dead or Alive 3's D3D
@@ -1190,6 +1203,64 @@ void nc_kernel_launch_page_restore(NcKernel *k, const uint8_t page[NC_LAUNCH_PAG
     nc_vm_wr32(k->vm, slot, va);
 }
 
+static const char *name_of(const char *path)
+{
+    const char *s = strrchr(path, '\\');
+    return s ? s + 1 : path;
+}
+
+/* A Chihiro game done (its operator's Test, a reboot after an error): what
+ * the Sega boot program would run next, without its menus. After Test the
+ * game's test program (its boot.id names it), the game again after
+ * anything else, and after the test mode (the test program, or one it
+ * chained to: Test pressed there moves its menus). A program chaining to
+ * another of the game's goes on as on the Xbox. True: the core stops for
+ * it. */
+/* the run is a Chihiro game's test mode: its test program, or one that
+ * chained to (nc_chihiro_test_run) */
+static bool chihiro_in_test(const NcKernel *k)
+{
+    const NcChihiroBootId *id = nc_chihiro_game();
+    return nc_chihiro_test_run() ||
+           (id && id->test[0] && !strcasecmp(name_of(k->image_path), name_of(id->test)));
+}
+
+static bool chihiro_next(NcKernel *k, NcFrame *f, uint32_t routine, uint32_t page)
+{
+    char xbe[LAUNCH_PATH_LEN] = "";
+    if (routine == 2 && page && nc_kernel_launch_xbe(nc_vm_host(k->vm, page), xbe, sizeof(xbe)) &&
+        strcasecmp(xbe, NC_DASHBOARD_PATH)) {
+        return false;
+    }
+    const NcChihiroBootId *id = nc_chihiro_game();
+    if (!id || !id->exe[0]) {
+        return false;
+    }
+    const bool in_test = chihiro_in_test(k);
+    const char *to = !in_test && id->test[0] && nc_jvs_test_pressed() ? id->test : id->exe;
+    static uint8_t pg[NC_LAUNCH_PAGE];
+    memset(pg, 0, sizeof(pg));
+    snprintf((char *)pg + LAUNCH_PATH_OFF, LAUNCH_PATH_LEN, "\\Device\\CdRom0%s%s", to[0] == '\\' ? "" : "\\", to);
+    char path[512];
+    nc_kernel_relaunch_file(path, sizeof(path));
+    FILE *fp = fopen(path, "wb");
+    const bool ok = fp && fwrite(pg, 1, NC_LAUNCH_PAGE, fp) == NC_LAUNCH_PAGE && fputc(to == id->test, fp) != EOF;
+    if (fp) {
+        fclose(fp);
+    }
+    if (!ok) {
+        nc_log("xbased-native", "relaunch: can't write %s", path);
+        return false;
+    }
+    k->relaunch = true;
+    if (page) {
+        nc_mm_keep_drop(page);
+    }
+    nc_mm_keep_save(k, g_av_saved);
+    nc_kernel_request_stop(k, f, "Chihiro: %s done, relaunch into %s", name_of(k->image_path), to);
+    return true;
+}
+
 /* HalReturnToFirmware(Routine): 2 (ReturnFirmwareQuickReboot) with a launch
  * data page is XLaunchNewImage. The core can't reboot in place (its state
  * lives for one run), so the page goes to a file and the front end starts
@@ -1202,6 +1273,9 @@ static uint64_t HalReturnToFirmware(NcKernel *k, NcFrame *f, const uint32_t *a)
     const uint32_t page = slot ? nc_vm_rd32(k->vm, slot) : 0;
     char xbe[LAUNCH_PATH_LEN] = "", host[512];
     bool go = false;
+    if (nc_chihiro_on() && chihiro_next(k, f, a[0], page)) {
+        return 0;
+    }
     if (a[0] == 2 && page) {
         uint8_t *pg = nc_vm_host(k->vm, page);
         const bool named = nc_kernel_launch_xbe(pg, xbe, sizeof(xbe));
@@ -1213,7 +1287,10 @@ static uint64_t HalReturnToFirmware(NcKernel *k, NcFrame *f, const uint32_t *a)
         char path[512];
         nc_kernel_relaunch_file(path, sizeof(path));
         FILE *fp = fopen(path, "wb");
-        const bool ok = fp && fwrite(nc_vm_host(k->vm, page), 1, NC_LAUNCH_PAGE, fp) == NC_LAUNCH_PAGE;
+        /* a Chihiro's test mode goes on in the program it chains to: a
+         * byte after the page says so (core.c) */
+        const bool ok = fp && fwrite(nc_vm_host(k->vm, page), 1, NC_LAUNCH_PAGE, fp) == NC_LAUNCH_PAGE &&
+                        (!nc_chihiro_on() || fputc(chihiro_in_test(k), fp) != EOF);
         if (fp) {
             fclose(fp);
         }
@@ -1267,6 +1344,21 @@ static uint64_t HalReadSMBusValue(NcKernel *k, NcFrame *f, const uint32_t *a)
     }
     if (a[3]) {
         nc_vm_wr32(k->vm, a[3], v);
+    }
+    return NC_STATUS_SUCCESS;
+}
+
+/* HalWriteSMBusValue(Address, Command, WriteWord, DataValue): the SMC's
+ * reset register (command 2) powers the console off (0x80), resets it
+ * (0x01) or cycles its power (0x40); nxdk programs end that way. The game
+ * closes, as on HalInitiateShutdown. The LED, the fan and the TV encoder's
+ * writes go nowhere. */
+static uint64_t HalWriteSMBusValue(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    if ((a[0] & 0xFE) == 0x20 && a[1] == 0x02 && (a[3] & 0xC1u)) {
+        k->quit = true;
+        nc_kernel_request_stop(k, f, "title %s the console through the SMC",
+                               a[3] & 0x80u ? "shut down" : "reset");
     }
     return NC_STATUS_SUCCESS;
 }
@@ -1530,7 +1622,7 @@ void nc_ex_register(NcKernel *k)
     nc_kernel_impl(k, "HalReturnToFirmware", HalReturnToFirmware);
     nc_kernel_impl(k, "HalInitiateShutdown", HalInitiateShutdown);
     nc_kernel_impl(k, "HalReadSMBusValue", HalReadSMBusValue);
-    nc_kernel_impl(k, "HalWriteSMBusValue", HalNothing);
+    nc_kernel_impl(k, "HalWriteSMBusValue", HalWriteSMBusValue);
     nc_kernel_impl(k, "HalReadSMCTrayState", HalReadSMCTrayState);
     nc_kernel_impl(k, "HalEnableSecureTrayEject", HalNothing);     /* the tray never opens */
     nc_kernel_impl(k, "FscGetCacheSize", FscGetCacheSize);

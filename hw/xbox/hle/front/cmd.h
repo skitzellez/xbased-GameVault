@@ -93,7 +93,6 @@ typedef struct HleCmdStatePart {
 
 typedef struct HleCmdVis {
     uint32_t index;             /* D3D visibility test index */
-    uint32_t div;               /* render-target samples per guest pixel (supersampling) */
     uint32_t report;            /* guest PA of the device's report for it, 0 none */
     uint32_t pad;
     uint64_t expect;            /* the value GetVisibilityTestResult waits for */
@@ -310,9 +309,15 @@ typedef struct HleCmdDraw {
                                    against one HLE could not prepare */
     uint32_t tex_lin;           /* bit s: the stage's format is linear, sampled by texel
                                    coordinates (whatever the layout of a target there) */
+    uint32_t tex_zcol;          /* bit s: a linear D24S8 stage over a 32-bit colour
+                                   target's memory: the target's image, its texels the
+                                   depth words' bytes (as A8R8G8B8: the depth A, R, G
+                                   from high to low, the stencil B) */
     uint32_t tex_ord;           /* bits 2s..2s+1: the stage's 32-bit byte order where it
                                    samples an A8R8G8B8 target of another, or its 8-bit
-                                   format over an 8-bit target (HLE_DRAW_ORD_*) */
+                                   format over an 8-bit target (HLE_DRAW_ORD_*); bit
+                                   8 + s: an X8R8G8B8 stage over an A8R8G8B8 target, its
+                                   alpha read as 1 (HLE_DRAW_ORD_XA) */
     uint32_t tex_rect[HLE_TSS_STAGES];  /* a linear stage's own size, its IMAGE_RECT
                                            (width 28:16, height 12:0); 0 for the others */
     /* vertex programs and declarations */
@@ -351,6 +356,9 @@ typedef struct HleCmdDraw {
     uint32_t taps;              /* bit s: the stage is one of a filter's taps, two or more
                                    stages of one quad reading one colour target
                                    (pb/pbdraw.c obj_native; vk/draw.c guest copies) */
+    uint32_t psize;             /* a program's point list without point parameters: the
+                                   size register (1/8 pixels) its points take where the
+                                   program writes no oPts; 0: one pixel (pb/pbdraw.c) */
 } HleCmdDraw;
 
 #define HLE_DRAW_NO_UBO   0xFFFFFFFFu
@@ -362,6 +370,8 @@ typedef struct HleCmdDraw {
 /* (an 8-bit target's: its byte as the texture's channels) */
 #define HLE_DRAW_ORD_A8   1u        /* A8: (1, 1, 1, byte) */
 #define HLE_DRAW_ORD_AL8  2u        /* AL8: the byte in all four */
+/* (stage s's format has no alpha, the target's has: the texel's alpha is 1) */
+#define HLE_DRAW_ORD_XA(s) (1u << (8 + (s)))
 
 /* Vertex program microcode: nslots 4-dword instructions follow. */
 typedef struct HleCmdVsh {

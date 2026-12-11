@@ -24,7 +24,7 @@ void hle_log(const char *tag, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    fprintf(stderr, "%s: %s\n", tag, buf);
+    nc_log(tag, "%s", buf);
 }
 
 /* XBASED_HLE_PCHIST=1 (debug): the vCPU's EIP sampled every millisecond

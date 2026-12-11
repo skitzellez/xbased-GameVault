@@ -61,6 +61,8 @@ uint32_t hle_barrier_guard_drops(void);
  * hle_barrier_guard_stats: the accesses served so, the pages made hot. */
 int hle_mem_stale_neighbour(uint32_t lo, uint32_t hi);
 void hle_barrier_guard_stats(uint64_t *neighbours, uint64_t *hot);
+/* Whether the page of pa is hot so (any thread) */
+bool hle_barrier_page_hot(uint32_t pa);
 /* Guest memory freed (native/core/vm.c): the guards over it dropped, its
  * pages hot no more, the free counted. hle_barrier_frees: how often
  * [pa, pa + len)'s pages were freed so far, a count that moves when the

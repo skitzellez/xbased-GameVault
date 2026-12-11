@@ -7,8 +7,10 @@
  *   0x8008  ACPI power-management timer: free-running at 3.375 MHz
  *   0x80C0  MCPX GPIO: bit 5 the video field, odd / even by turns at each
  *           vblank (the other bits as an unclaimed port's)
+ *   0x4000-0x40FF  a Chihiro's media board (native/arcade/chihiro.c)
  */
 #include "native/dev/dev.h"
+#include "native/arcade/chihiro.h"
 
 #include <time.h>
 
@@ -59,6 +61,9 @@ static uint32_t acpi_timer(void)
 uint32_t nc_port_in(uint16_t port, unsigned bytes)
 {
     uint32_t v;
+    if (nc_chihiro_port_in(port, bytes, &v)) {
+        return v;   /* a Chihiro's media board */
+    }
     switch (port) {
     case ACPI_PM_TIMER:
         return acpi_timer();
@@ -75,5 +80,8 @@ uint32_t nc_port_in(uint16_t port, unsigned bytes)
 
 void nc_port_out(uint16_t port, unsigned bytes, uint32_t value)
 {
+    if (nc_chihiro_port_out(port, bytes, value)) {
+        return;
+    }
     note(port, true, bytes, value);
 }

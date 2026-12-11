@@ -36,7 +36,7 @@ static void dump(const char *name)
 static void test_program(void)
 {
     HleVshKey k = { .in_mask = (1u << 0) | (1u << 3) | (1u << 4) };
-    size_t n = hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, buf, sizeof(buf));
+    size_t n = hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf));
     HT_CHECK(n > 0 && n == strlen(buf));
     dump("vsh_program");
     HT_CHECK(strstr(buf, "layout(location = 0) in vec4 v0_in;") != NULL);
@@ -59,9 +59,9 @@ static void test_program(void)
     HT_CHECK(strstr(buf, "(mulz(oPos.xyzw, R1.xxxx) + c[59].xyzw)") != NULL);
     HT_CHECK(strstr(buf, "gl_Position") != NULL);
     HT_CHECK(strstr(buf, "flat out vec4 vDiffuse") == NULL);
-    HT_CHECK(strstr(buf, "layout(location = 22) flat out vec4 vSnap;") != NULL);   /* the texel edges' move (ff.h) */
+    HT_CHECK(strstr(buf, "layout(location = 22) noperspective out vec4 vSnap;") != NULL);   /* the 2D places (ff.h) */
     k.flat = 1;
-    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, buf, sizeof(buf)) > 0);
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
     HT_CHECK(strstr(buf, "layout(location = 0) flat out vec4 vDiffuse;") != NULL);
 }
 
@@ -96,7 +96,7 @@ static void test_uses(void)
 static void test_attr_kinds(void)
 {
     HleVshKey k = { .in_mask = 0x19, .int_mask = 0x08, .cmp_mask = 0x10 };
-    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, buf, sizeof(buf)) > 0);
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
     dump("vsh_kinds");
     HT_CHECK(strstr(buf, "layout(location = 0) in vec4 v0_in;") != NULL);
     HT_CHECK(strstr(buf, "layout(location = 3) in ivec4 v3_in;") != NULL);
@@ -106,7 +106,7 @@ static void test_attr_kinds(void)
     HT_CHECK(strstr(buf, "bitfieldExtract(v4p, 22, 10)") != NULL);
     /* a "3W" array (size 7, D3D's FLOAT2H): x, y and w, z 0 */
     HleVshKey k3 = { .in_mask = 0x19 | (1u << (16 + 3)), .int_mask = 0x08, .cmp_mask = 0x10 };
-    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k3, buf, sizeof(buf)) > 0);
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k3, -1, buf, sizeof(buf)) > 0);
     dump("vsh_3w");
     HT_CHECK(strstr(buf, "v3 = vec4(v3.xy, 0.0, v3.z);") != NULL);
     HT_CHECK(strstr(buf, "v0 = vec4(v0.xy, 0.0, v0.z);") == NULL);
@@ -116,7 +116,7 @@ static void test_attr_kinds(void)
 static void test_no_final(void)
 {
     HleVshKey k = { .in_mask = 1 };
-    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS - 1, &k, buf, sizeof(buf)) == 0);
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS - 1, &k, -1, buf, sizeof(buf)) == 0);
 }
 
 /* stops at the FINAL instruction (trailing garbage ignored) */
@@ -126,7 +126,7 @@ static void test_stops_at_final(void)
     memcpy(t, k_prog, sizeof(k_prog));
     memset(t[NSLOTS], 0xFF, sizeof(t[NSLOTS]));
     HleVshKey k = { .in_mask = 1 };
-    size_t a = hle_vsh_glsl(&t[0][0], NSLOTS + 1, &k, buf, sizeof(buf));
+    size_t a = hle_vsh_glsl(&t[0][0], NSLOTS + 1, &k, -1, buf, sizeof(buf));
     HT_CHECK(a > 0);
     HT_CHECK(strstr(buf, "slot 8") == NULL);
 }
@@ -143,14 +143,14 @@ static void test_unwritten_fog(void)
     memset(t[3], 0, sizeof(t[3]));              /* RCP oFog -> NOP */
     HleVshKey k = { .in_mask = 1 };
     const char *carry = "{ int m = gl_VertexIndex % 6; vFog = pc.mvp[m >> 2][m & 3]; }";
-    HT_CHECK(hle_vsh_glsl(&t[0][0], NSLOTS, &k, buf, sizeof(buf)) > 0);
+    HT_CHECK(hle_vsh_glsl(&t[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
     HT_CHECK(strstr(buf, carry) != NULL);
     HT_CHECK(strstr(buf, "oFog.x =") == NULL);
     k.fog_table = 1;
-    HT_CHECK(hle_vsh_glsl(&t[0][0], NSLOTS, &k, buf, sizeof(buf)) > 0);
+    HT_CHECK(hle_vsh_glsl(&t[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
     HT_CHECK(strstr(buf, carry) != NULL);
     memcpy(t, k_prog, sizeof(k_prog));
-    HT_CHECK(hle_vsh_glsl(&t[0][0], NSLOTS, &k, buf, sizeof(buf)) > 0);
+    HT_CHECK(hle_vsh_glsl(&t[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
     HT_CHECK(strstr(buf, "vFog = oFog.x;") != NULL && strstr(buf, carry) == NULL);
 }
 
@@ -158,7 +158,7 @@ static void test_unwritten_fog(void)
 static void test_overflow(void)
 {
     HleVshKey k = { .in_mask = 1 };
-    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, buf, 512) == 0);
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, 512) == 0);
 }
 
 int main(void)

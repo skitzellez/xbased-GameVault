@@ -377,6 +377,16 @@ static void *net_thread(void *arg)
     return NULL;
 }
 
+void nc_net_stop(void)
+{
+    static bool s_stopped;
+    if (!__atomic_load_n(&g_net.running, __ATOMIC_ACQUIRE) || !g_net.be->stop ||
+        __atomic_exchange_n(&s_stopped, true, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    g_net.be->stop();
+}
+
 void nc_net_start(void)
 {
     /* nc_net_wait_rx's deadline is CLOCK_MONOTONIC's: the condition's clock too

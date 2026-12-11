@@ -125,6 +125,10 @@ int64_t hle_host_flip_slot(int64_t want, int64_t every);
 void hle_host_display_sync(uint64_t vsync_ns, uint64_t period_ns, uint64_t lead_ns);
 /* True while the vblank keeps to them so. */
 bool hle_host_vblank_timed(void);
+/* A vsync of the display, as the presenter saw a picture of its go on screen
+ * (CLOCK_MONOTONIC ns; Linux: the presents' completions, vk/swapchain.c).
+ * The vblank keeps to them as to the compositor's on Windows (app/vsync.c). */
+void hle_host_display_vsync(uint64_t vsync_ns);
 
 /* ---- the GPU's registers (push-buffer mode) ------------------------------- */
 
@@ -200,6 +204,9 @@ const char *hle_host_base_path(void);
 int hle_host_render_scale(void);
 /* Anisotropic filtering forced on the game's textures, 0 (the game's) or 2-16. */
 int hle_host_anisotropy(void);
+/* The memory the process may use, 0 if it has no limit of its own (an Xbox
+ * app's: 1 GB with Dev Home's App type, 5 GB with Game). */
+unsigned long long hle_host_mem_limit(void);
 /* vkGetInstanceProcAddr of the Vulkan driver to use (a custom driver's or
  * the system's), as a void pointer; NULL if none. */
 void *hle_host_vk_loader(void);

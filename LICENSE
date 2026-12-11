@@ -32,6 +32,9 @@ above:
   The rest of native/dev/apu (apu_base.h, out.c, state.c, vp/mix_inline.h,
   vp/resample.*) is under the license above.
 - native/kernel/xboxkrnl.exe.def comes from nxdk: CC0-1.0.
+- native/cpu/rcp_p3.h: its RCPSS table is Bochs' (cpu/sse_rcp.cc, Stanislav
+  Shwartsman), GNU Lesser General Public License, version 2 or later
+  (licenses/LGPL-2.1.txt).
 - The window presenter's shaders (hw/xbox/hle/vk/swapchain.c): its FXAA is
   FXAA 3.11 Quality (Timothy Lottes) as PCSX2's fxaa.fx tunes it, GNU
   General Public License, version 3 or later; its upscaler is AMD
@@ -49,6 +52,13 @@ above:
   glslang, volk, SPIRV-Reflect, nv2a_vsh_cpu, libchdr with its LZMA SDK and
   zstd decoders, xxHash, libslirp, zlib, and on Windows the LLVM C++ runtime
   (libc++, compiler-rt) and winpthreads. Their licenses are in licenses/.
+- A disc in a PC drive is read through GDOX's drive code
+  (https://gdox.korze.org, https://github.com/korzewarrior/gdox), CC0 1.0
+  (licenses/gdox.license.txt), with xbased's own hashes in its place
+  (native/core/gdox_hash.c). On Linux it reads the drives through libusb
+  1.0.29 (https://libusb.info), built into the executable, GNU Lesser General
+  Public License version 2.1 or later (licenses/libusb.license.txt). The Xbox
+  package has none of it.
 - The Xbox Series X|S package (tools/release/package_xbox.ps1) also carries
   three prebuilt libraries, each in its licenses folder: SDL3 as the
   SDL3-uwp project builds it for UWP apps (zlib,

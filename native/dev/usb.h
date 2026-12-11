@@ -92,6 +92,11 @@ NcUsbDev *nc_xmu_new(void);
 
 /* xid.c: an Xbox gamepad (Duke) for player 0-3, and its input. */
 NcUsbDev *nc_xid_gamepad_new(unsigned player);
+/* The kind of controller player 0-3's port shows the title, from its next
+ * enumeration (a change takes the port's replug: nc_dev_ohci_set_pads);
+ * true when it changed */
+enum { NC_XID_GAMEPAD, NC_XID_WHEEL, NC_XID_SBC, NC_XID_GUN, NC_XID_KINDS };
+bool nc_xid_set_kind(unsigned player, int kind);
 /* Every gamepad's next poll reports (a savestate's load: xid.c sends only changes) */
 void nc_xid_resend(void);
 typedef struct NcPadState {
@@ -107,9 +112,62 @@ typedef struct NcPadState {
 #define NC_PAD_BACK       0x0020
 #define NC_PAD_LTHUMB     0x0040
 #define NC_PAD_RTHUMB     0x0080
+/* a light gun's (NC_XID_GUN): where it points in the left stick (-32768
+ * left and bottom of the picture to 32767; 0, 0 off the screen), and this
+ * bit while it sees the screen (XINPUT_LIGHTGUN_ONSCREEN) */
+#define NC_PAD_GUN_ONSCREEN 0x2000
 void nc_pad_set(unsigned player, const NcPadState *s);
+/* What the front end last set for player 0-3 (a Chihiro's I/O board reads it). */
+bool nc_pad_get(unsigned player, NcPadState *out);
 /* The last rumble strengths the title sent. */
 void nc_pad_rumble(unsigned player, uint16_t *left, uint16_t *right);
+/* A board's motor on player 0-3's controller (a Chihiro's drive board):
+ * these strengths for ms, 0 stops them. */
+void nc_pad_rumble_pulse(unsigned player, uint16_t left, uint16_t right, unsigned ms);
+
+/* Player 1's steering wheel's own force, as a Chihiro game runs its wheel's
+ * motor: a spring to a center (spring 0..32767 its stiffness, center -32768
+ * left to 32767 right of the middle), a damper (0..32767), a push (-32768 to
+ * the left to 32767 to the right) and a shake (0..32767, its period in ms).
+ * A push or a shake given ms lasts that long (0: until the next). on: the
+ * game runs the motor (an Xbox game only rumbles). Paused, it's all 0. */
+typedef struct NcWheelForce {
+    bool on;
+    int16_t spring, center, damper, push;
+    uint16_t shake, shake_period;
+} NcWheelForce;
+void nc_wheel_force(NcWheelForce *out);
+void nc_wheel_spring(int16_t spring, int16_t center);
+void nc_wheel_damper(int16_t damper);
+void nc_wheel_push(int16_t push, unsigned ms);
+void nc_wheel_shake(uint16_t shake, uint16_t period, unsigned ms);
+/* The motor stopped (the game's power to it off, a machine's start) */
+void nc_wheel_force_off(void);
+
+/* The Steel Battalion controller's state (#373), as its report gives it:
+ * the panel's buttons and switches (bits 0-31 the report's bytes 2-5,
+ * 32-38 its byte 6: Comm 5, the sight change, the five system switches,
+ * which stay where they were flipped), the aiming lever (0..255 each axis,
+ * 128 centred), the rotation lever and the sight's stick (centred 0), the
+ * three pedals (0 up), the radio's dial (0..15) and the gear lever (-2 R,
+ * -1 N, 1..5). */
+typedef struct NcSbcState {
+    uint64_t buttons;
+    uint8_t aim_x, aim_y;
+    int16_t rotation, sight_x, sight_y;
+    uint16_t pedal[3];      /* left (slide step), middle (brake), right (accelerator) */
+    uint8_t tuner;
+    int8_t gear;
+} NcSbcState;
+void nc_sbc_set(unsigned player, const NcSbcState *s);
+/* Its lights as the title last lit them, 0..15 each, in its report's order:
+ * the 30 the panel's buttons have (button bit i + 3's), one unused, then
+ * the gear lever's R, N, 1-5 */
+#define NC_SBC_LIGHTS 38
+void nc_sbc_lights(unsigned player, uint8_t out[NC_SBC_LIGHTS]);
+/* Where a state just loaded had its switches (bit n: Filt control + n up),
+ * gear lever and dial, once (true): the front end goes on from there */
+bool nc_sbc_restored(unsigned player, uint8_t *switches, int8_t *gear, uint8_t *tuner);
 
 /* ohci.c: the Xbox's first USB controller (0xFED00000, IRQ 1), with gamepads
  * for the players in NC_PAD_MASK (or NC_PADS from player 1; default 1). */

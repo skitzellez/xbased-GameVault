@@ -15,6 +15,11 @@
 
 static uint32_t g_lines;
 static uint32_t g_enabled;
+/* Lines in edge mode (the PIC's ELCR, a Latched interrupt): their rises,
+ * latched until the kernel takes them, are what is pending, not their level.
+ * A line still up after its ISR isn't delivered again. */
+static uint32_t g_edge;
+static uint32_t g_irr;
 static NcCpu *g_cpu;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv;
@@ -230,6 +235,9 @@ void nc_irq_set(unsigned line, bool level)
     if (__atomic_fetch_or(&g_lines, 1u << line, __ATOMIC_ACQ_REL) & (1u << line)) {
         return; /* another device thread asserted it meanwhile */
     }
+    if (__atomic_load_n(&g_edge, __ATOMIC_ACQUIRE) & (1u << line)) {
+        __atomic_fetch_or(&g_irr, 1u << line, __ATOMIC_ACQ_REL);
+    }
     if (!(__atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE) & (1u << line))) {
         return; /* masked */
     }
@@ -242,7 +250,34 @@ void nc_irq_set(unsigned line, bool level)
 
 uint32_t nc_irq_lines(void)
 {
-    return __atomic_load_n(&g_lines, __ATOMIC_ACQUIRE) & __atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE);
+    const uint32_t edge = __atomic_load_n(&g_edge, __ATOMIC_ACQUIRE);
+    const uint32_t up = (__atomic_load_n(&g_lines, __ATOMIC_ACQUIRE) & ~edge) |
+                        (__atomic_load_n(&g_irr, __ATOMIC_ACQUIRE) & edge);
+    return up & __atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE);
+}
+
+void nc_irq_edge(unsigned line, bool on)
+{
+    if (line >= NC_IRQ_LINES) {
+        return;
+    }
+    if (!on) {
+        __atomic_fetch_and(&g_edge, ~(1u << line), __ATOMIC_RELEASE);
+        __atomic_fetch_and(&g_irr, ~(1u << line), __ATOMIC_RELEASE);
+        return;
+    }
+    /* a line already up when its interrupt connects: one rise, taken once */
+    if (__atomic_load_n(&g_lines, __ATOMIC_ACQUIRE) & (1u << line)) {
+        __atomic_fetch_or(&g_irr, 1u << line, __ATOMIC_ACQ_REL);
+    }
+    __atomic_fetch_or(&g_edge, 1u << line, __ATOMIC_ACQ_REL);
+}
+
+void nc_irq_take(unsigned line)
+{
+    if (line < NC_IRQ_LINES) {
+        __atomic_fetch_and(&g_irr, ~(1u << line), __ATOMIC_ACQ_REL);
+    }
 }
 
 void nc_irq_enable(unsigned line, bool on)
@@ -380,14 +415,17 @@ bool nc_pause_cpu_work(void)
 
 void nc_irq_state(uint32_t *enabled, uint32_t *lines)
 {
-    *enabled = __atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE);
-    *lines = __atomic_load_n(&g_lines, __ATOMIC_ACQUIRE);
+    /* the edge lines and their latched rises in the high halves */
+    *enabled = __atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE) | __atomic_load_n(&g_edge, __ATOMIC_ACQUIRE) << 16;
+    *lines = __atomic_load_n(&g_lines, __ATOMIC_ACQUIRE) | __atomic_load_n(&g_irr, __ATOMIC_ACQUIRE) << 16;
 }
 
 void nc_irq_state_set(uint32_t enabled, uint32_t lines)
 {
-    __atomic_store_n(&g_enabled, enabled, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_lines, lines, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_edge, enabled >> 16, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_irr, lines >> 16, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_enabled, enabled & 0xFFFF, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_lines, lines & 0xFFFF, __ATOMIC_RELEASE);
 }
 
 void nc_pause_set(bool on)

@@ -49,6 +49,7 @@ static struct {
     uint32_t r[KV_REGS];
     uint32_t w[KV_REGS / 32];           /* written (bit per register) */
     uint32_t sgen;                      /* bumped when one hle_kelvin_state reads may change */
+    bool volumes_dark;                  /* the title's shadow volumes write no colour (hle_kelvin_title) */
 } g_kv;
 
 static bool state_method(uint32_t m)
@@ -227,8 +228,12 @@ void hle_kelvin_state(HleCmdState *st)
         rs[RS_FRONTFACE] = ff;
         rs[RS_CULLMODE] = !R(0x0308) ? 0 : R(0x039C) == 0x404 ? ff : (ff ^ 1);
     }
-    if (W(0x029C)) {                    /* 0x100: an _ABS mode (0x802 .. 0x804) */
-        uint32_t m = R(0x029C);
+    if (W(0x029C) || W(0x09C0) || W(0x09C4)) {
+        /* 0x100: an _ABS mode (0x802 .. 0x804). Never pushed: the NV2A's
+         * own, CONTROL_3's fog mode field at 0, linear. Whiplash pushes only
+         * a linear fog's parameters (10000 .. 95000), its D3D leaving the
+         * mode as it is; taken as no table, its far sky got no fog (#531). */
+        uint32_t m = W(0x029C) ? R(0x029C) : 0x2601;
         rs[RS_FOGTABLEMODE] = (m == 0x2601 || m == 0x804 ? 3 : m == 0x801 || m == 0x803 ? 2 : 1) |
                               (m >= 0x802 && m <= 0x804 ? 0x100 : 0);
     }
@@ -296,6 +301,29 @@ void hle_kelvin_state(HleCmdState *st)
     if (W(0x1D78)) {                    /* SET_ZMIN_MAX_CONTROL: ZCLAMP_EN (bits 4..7) CLAMP */
         st->zclamp = ((R(0x1D78) >> 4) & 0xF) == 1;
     }
+    /* Sonic Riders' cutscenes (#591): a character's shadow volume is drawn
+     * twice, a stencil test NOT_EQUAL 0xFF counting the faces in front of
+     * the ground (INCR_WRAP, then DECR_WRAP), and a screen quad darkens
+     * what is left at 0xFF by 30 %. The volumes' own colour is lit grey at
+     * alpha 1 with blending and every channel written, as the methods say
+     * (xemu and the Xbox 360's emulator draw the same opaque grey disc):
+     * the GameCube version shows the darkened ground only, and so do the
+     * races' volumes (blend ZERO, ONE). The volumes write the stencil
+     * alone here. */
+    if (g_kv.volumes_dark && rs[RS_STENCILENABLE] && rs[RS_STENCILFUNC] == 0x205 &&
+        (rs[RS_STENCILPASS] == 0x8507 || rs[RS_STENCILPASS] == 0x8508)) {
+        rs[RS_COLORWRITEENABLE] = 0;
+    }
+}
+
+void hle_kelvin_title(uint32_t title_id, const char *name)
+{
+    char low[64] = "";
+    for (unsigned i = 0; name && name[i] && i < sizeof(low) - 1; i++) {
+        low[i] = (char)(name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
+    }
+    g_kv.volumes_dark = title_id == 0x53450087u || strstr(low, "sonic riders") != NULL;
+    g_kv.sgen++;
 }
 
 /* ---- savestates (pb/pbstate.h) ------------------------------------------------------ */

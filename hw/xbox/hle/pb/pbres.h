@@ -52,9 +52,10 @@ void hle_res_upload(uint32_t id, uint32_t pa, uint32_t pitch, uint32_t n,
  * for the back end's copy (0: none needed, or no room: the readback is
  * skipped and guest memory stays), before the command (a full arena kicks
  * one); hle_res_rb_land, between the command's begin and commit, has the
- * copy land at rb->pa once the GPU reaches value. */
+ * copy land at rb->pa once the GPU reaches value (keep_hot: vk/back.h
+ * hle_tl_land). */
 uint32_t hle_res_rb_fb(uint32_t len);
-void hle_res_rb_land(HleCmdReadback *rb, uint32_t fb, uint32_t len, uint64_t value);
+void hle_res_rb_land(HleCmdReadback *rb, uint32_t fb, uint32_t len, uint64_t value, bool keep_hot);
 /* len bytes of the landing buffer (the arena without one) for a packed
  * readback (HLE_RB_PACKED): its fb (offset + 1), 0 if there's no room;
  * reserved before the command's value is taken (hle_fe_next_value). */

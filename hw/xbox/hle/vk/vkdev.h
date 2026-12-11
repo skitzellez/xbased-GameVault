@@ -119,6 +119,8 @@ typedef struct HleCaps {
                                    cache only (vk/draw.c, asynchronous builds) */
     bool swapchain;             /* the window's surface and VK_KHR_swapchain: the window's
                                    presenter (vk/swapchain.c) */
+    bool present_wait;          /* Linux: VK_KHR_present_id and VK_KHR_present_wait, the
+                                   display's vsyncs from the presents (vk/swapchain.c) */
     bool share;                 /* Windows: images and timeline semaphores exported as NT
                                    handles (the game's frame presents them: vk/share.h) */
     uint8_t luid[8];            /* the device's LUID (luid_valid), the frame's device found by it */

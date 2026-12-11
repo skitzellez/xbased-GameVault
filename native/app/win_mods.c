@@ -620,8 +620,29 @@ bool nc_win_mods_ips_fits(const char *exe_dir, int disc_fd, const char *dir, con
     return ok;
 }
 
+/* A widescreen patch on for the run: the database's, or a .jmp named so */
+static bool g_ws_patch;
+
+bool nc_win_mods_widescreen(void)
+{
+    return g_ws_patch;
+}
+
+/* a .jmp patch for the widescreen picture ("... {Widescreen} (NTSC)") */
+static bool jmp_widescreen(const char *id)
+{
+    char low[MAX_PATH];
+    size_t i = 0;
+    for (; id[i] && i + 1 < sizeof(low); i++) {
+        low[i] = (char)tolower((unsigned char)id[i]);
+    }
+    low[i] = 0;
+    return strstr(low, "{widescreen}") != NULL;
+}
+
 bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopts)
 {
+    g_ws_patch = false;
     nc_win_mods_cleanup(exe_dir);
     char key[32];
     if (disc_fd < 0 || !game_key(disc_fd, key, sizeof(key))) {
@@ -711,6 +732,7 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
             }
             nc_log("xbased-mods", "%s patch %s%s (%d records): %s", key, mods[i].id, mods[i].ext, recs,
                    mods[i].on ? "on" : "off (mod=<its name> turns it on)");
+            g_ws_patch |= mods[i].on && recs > 0 && jmp_widescreen(mods[i].id);
             continue;
         }
         if (mods[i].ips) {
@@ -768,6 +790,7 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
         const bool won = opt_has(opts, nopts, "mod", "widescreen-db") || gv_chosen("widescreen-db");
         const int hits = widescreen_patches(out, disc_fd, &ws, "widescreen-db", won);
         on += won;
+        g_ws_patch |= won && hits > 0;
         nc_log("xbased-mods", "%s widescreen database: %d of its %d patterns' matches in default.xbe: %s", key, hits,
                ws.n, won ? "on" : "off (mod=widescreen-db turns it on)");
     }

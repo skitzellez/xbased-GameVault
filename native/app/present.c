@@ -19,6 +19,7 @@
 
 static int g_aspect = NC_ASPECT_AUTO;
 static bool g_widescreen;
+static bool g_ws_patch;     /* a widescreen patch on: auto's SD frames 16:9 (#532) */
 static int g_overscan;          /* percent: > 0 the edges cut off, < 0 a border */
 static int g_crop_h, g_crop_v;  /* console pixels off each side, off the top and bottom */
 static bool g_fxaa;
@@ -90,6 +91,11 @@ void nc_present_set_aspect(int mode)
 void nc_present_set_widescreen(bool on)
 {
     g_widescreen = on;
+}
+
+void nc_present_set_widescreen_patch(bool on)
+{
+    g_ws_patch = on;
 }
 
 void nc_present_set_crop(int h, int v)
@@ -213,10 +219,16 @@ static void place(uint32_t fw, uint32_t fh, uint32_t ww, uint32_t wh, float *sx,
          * which D3D sets from it); else the console's setting. A frame
          * fills its shape: the 10x11 pixel modes
          * (D3DPRESENTFLAG_10X11PIXELASPECTRATIO, which on a TV leave 32
-         * pixels of black at each side) take the whole of it too. */
+         * pixels of black at each side) take the whole of it too. A
+         * widescreen patch's picture is 16:9 whatever the title says: Bloody
+         * Roar Extreme's and Rayman 3's still tell D3D 4:3, and their 16:9
+         * came out squeezed into a 4:3 box (#532). */
         if (fa < 1.6f) {
             const uint32_t t = nc_dev_nv2a_av_title(), m = nc_dev_nv2a_av_mode();
-            const bool wide = t ? t == 2 : m && !(m & 0x80000000u) ? (m & 0x10000000u) != 0 : g_widescreen;
+            const bool wide = g_ws_patch ? true
+                              : t        ? t == 2
+                              : m && !(m & 0x80000000u) ? (m & 0x10000000u) != 0
+                                                        : g_widescreen;
             fa = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
         }
         break;
@@ -277,6 +289,9 @@ static void tween(float *sx, float *sy)
     g_cur_sy = *sy;
 }
 
+static uint64_t g_presented_ns;     /* the last picture's present */
+static uint64_t g_fresh_ns;         /* the last one with a new frame of the game's */
+
 /* With nothing new to show, the refresh goes by: the panel keeps the image,
  * and the loop waits for the next vsync, as acquiring an image paced it. */
 static void wait_next_vsync(void)
@@ -321,7 +336,21 @@ bool nc_present_frame(HleWindow *win)
                          (uint64_t)(uint32_t)g_crop_v << 32 | (uint64_t)(nc_dev_nv2a_av_mode() >> 16) << 40 |
                          (uint64_t)nc_dev_nv2a_av_title() << 56;
     const bool as_they_come = !nc_dev_nv2a_vblank_locked() || nc_dev_nv2a_vblank_timed();
-    if (!g_tween_t0 && hle_present_unchanged(win, key)) {
+    /* Without a new frame of the game's, the overlay's changes (a notice
+     * fading in or out, a menu's) go out with its next one while it sends
+     * them (one in the last 50 ms), and at most once a refresh when it
+     * doesn't. Presented each time the loop came round, each picture the
+     * frame filtered and scaled down from its render size again, up to 360
+     * a second beside the game's 60, the game's own frames waited behind
+     * them on the GPU: Dead or Alive 2 Ultimate at 5x on a GTX 1060 dropped
+     * frames as the notice of a screenshot faded (#628). */
+    const bool fresh = hle_present_front_new();
+    bool again = false;
+    if (g_presented_ns && !fresh && !hle_present_each_refresh()) {
+        const uint64_t now = now_ns(), next = nc_dev_nv2a_next_vsync(g_presented_ns);
+        again = now < (next ? next : g_presented_ns + 4000000ull) || now - g_fresh_ns < 50000000ull;
+    }
+    if (again || (!g_tween_t0 && hle_present_unchanged(win, key))) {
         if (as_they_come) {
             wait_next_frame(fronts);
         } else {
@@ -352,5 +381,16 @@ bool nc_present_frame(HleWindow *win)
     }
     hle_present_set_osd(g_show_fps ? (g_fps > 0 ? g_fps : 0.01f) : 0);
     hle_present_end(sx, sy, fxaa, upscale, g_dbg.average, g_down, key);
+    g_presented_ns = now_ns();
+    if (fresh) {
+        g_fresh_ns = g_presented_ns;
+    }
+#ifdef XBASED_UWP
+    static uint32_t s_fronts;
+    if (fronts != s_fronts) {
+        s_fronts = fronts;
+        nc_vsync_presented(now_ns());   /* a new frame's (its lead after its vblank) */
+    }
+#endif
     return true;
 }

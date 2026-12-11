@@ -38,6 +38,9 @@ void nc_hle_set_anisotropy(int level);
 /* Before boot: the app's "Asynchronous shader compilation" and "Build cached
  * shaders before starting" settings (hw/xbox/hle/vk/pipeasync.h). */
 void nc_hle_set_pipeline_options(bool async, bool prebuild, bool hybrid);
+/* The process about to end (a quit, a relaunch): the shader caches written
+ * (not after the GPU was lost). */
+void nc_hle_save_caches(void);
 
 /* host_native.c (host.h on this core): the registers probes see, set up at
  * boot; the JIT flush the HLE asked for, at the end of a system op, or

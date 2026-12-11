@@ -202,7 +202,8 @@ size_t hle_ff_vs_glsl(const HleFfVsKey *k, char *buf, size_t cap)
                     "f[%u].z * d * d, 1e-12));\n", P, P + 1, P + 1, P + 1);
         }
         put(&b, "    gl_PointSize = clamp(ps, f[%u].y, f[%u].z) * f[%u].w *\n"
-                "                   float(max((pc.flags >> 16) & 255u, 1u)); }\n", P, P, P + 1);
+                "                   float(max((pc.flags >> 16) & 255u, 1u)) * " HLE_POINT_AA_GLSL "; }\n",
+            P, P, P + 1);
     }
     /* lighting (D3D8 fixed function) */
     if (xf && k->lighting) {
@@ -541,9 +542,13 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
                         "uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], uSmp[0]), 0)) /\n"
                         "      ((pc.flags & %uu) != 0u ? float(pc.flags >> 24) : 1.0);\n",
                     s, s, 1u << s, s, s, 256u << s);
+                /* a point-sampled stage a 256th of a texel on (ff.h HLE_TEX_NEAREST) */
+                put(&b, "  if ((pc.tex[%u] & 0x80000000u) != 0u) uv%u += (1.0 / 256.0) / vec2(textureSize("
+                        "sampler2D(uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], uSmp[0]), 0));\n",
+                    s, s, s);
             }
             put(&b, "  vec4 t%u = texture(sampler2D(uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], "
-                    "uSmp[nonuniformEXT((pc.tex[%u] >> 16) & 0x7FFFu)]), uv%u);\n",
+                    "uSmp[nonuniformEXT((pc.tex[%u] >> 16) & 0x3FFFu)]), uv%u);\n",
                 s, s, s, s);
             put(&b, "  t%u = bwhite(%uu, pc.tex[%u] & 0xFFFFu, uv%u, t%u);\n", s, s, s, s, s);
             if (st->alpha_kill) {               /* D3DTSS_ALPHAKILL */

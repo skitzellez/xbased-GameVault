@@ -132,15 +132,6 @@ void hle_surf_rec_end(void)
     g_rec_open = false;
 }
 
-static bool attach_ok(VkFormat f, bool depth)
-{
-    VkFormatProperties fp;
-    vkGetPhysicalDeviceFormatProperties(g_hvk.phys, f, &fp);
-    VkFormatFeatureFlags need = depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
-                                      : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
-    return (fp.optimalTilingFeatures & need) == need;
-}
-
 static VkFormat surf_format(uint32_t xfmt, VkImageAspectFlags *aspect, uint32_t *bytes)
 {
     *aspect = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -162,9 +153,9 @@ static VkFormat surf_format(uint32_t xfmt, VkImageAspectFlags *aspect, uint32_t 
     case HLE_XFMT_G8B8: case HLE_XFMT_LIN_G8B8: /* B in the low byte (R), G the high */
         *bytes = 2;
         return VK_FORMAT_R8G8_UNORM;
-    case HLE_XFMT_L16: case HLE_XFMT_LIN_L16:   /* a depth buffer's halves (zread) */
+    case HLE_XFMT_L16: case HLE_XFMT_LIN_L16:   /* a depth buffer's halves (zread): low byte R */
         *bytes = 2;
-        return attach_ok(VK_FORMAT_R16_UNORM, false) ? VK_FORMAT_R16_UNORM : VK_FORMAT_UNDEFINED;
+        return VK_FORMAT_R8G8_UNORM;
     case HLE_XFMT_D24S8: case HLE_XFMT_LIN_D24S8:
         *aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         *bytes = 4;
@@ -857,6 +848,11 @@ bool hle_surf_read_pending(HleVkSurf *s, uint32_t rt_id)
     return d != 0;
 }
 
+bool hle_surf_l16(const HleVkSurf *s)
+{
+    return s->d.xfmt == HLE_XFMT_L16 || s->d.xfmt == HLE_XFMT_LIN_L16;
+}
+
 bool hle_surf_x_alpha(const HleVkSurf *s)
 {
     switch (s->d.xfmt) {
@@ -883,9 +879,20 @@ void hle_surf_sample_views(HleVkSurf *s, VkImageView *view, VkImageView *cube)
             .subresourceRange = { s->aspect & VK_IMAGE_ASPECT_COLOR_BIT ?
                                   VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT,
                                   0, n, 0, 1 } };
-        if (s->fmt == VK_FORMAT_R8_UNORM || s->fmt == VK_FORMAT_R16_UNORM) {    /* L8, L16: (l, l, l, 1) */
+        if (s->fmt == VK_FORMAT_R8_UNORM) {    /* L8: (l, l, l, 1) */
             vci.components = (VkComponentMapping){
                 VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                VK_COMPONENT_SWIZZLE_ONE };
+        } else if (hle_surf_l16(s)) {
+            /* L16 (the NV2A's Y16), as its textures (draw.c tex_format): its
+             * two bytes as green (the high one) and blue, red and alpha 1.
+             * Midtown Madness 3's night lights read their depth from a
+             * buffer's halves so, the high byte through green and the low
+             * through blue, weighted 1 and 1/256: read as (l, l, l) the lights
+             * sat at the wrong depth, a car's headlight pool off to its side
+             * (#561) */
+            vci.components = (VkComponentMapping){
+                VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
                 VK_COMPONENT_SWIZZLE_ONE };
         } else if (s->fmt == VK_FORMAT_R8G8_UNORM) {    /* G8B8: (b, g, b, g), its texture map */
             vci.components = (VkComponentMapping){
@@ -926,7 +933,9 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
         VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
         VK_COMPONENT_SWIZZLE_A };
     const bool b8 = s->fmt == VK_FORMAT_R8_UNORM;   /* an 8-bit target: A8's or AL8's channels */
-    if (!ord || ord > (b8 ? HLE_DRAW_ORD_AL8 : HLE_DRAW_ORD_RGBA) || s->d.parent || !s->img ||
+    const bool xa = (ord & HLE_SURF_ORD_XA) && !b8; /* (its alpha 1) */
+    const uint32_t o = ord & ~HLE_SURF_ORD_XA;
+    if ((!o && !xa) || o > (b8 ? HLE_DRAW_ORD_AL8 : HLE_DRAW_ORD_RGBA) || s->d.parent || !s->img ||
         (s->fmt != VK_FORMAT_B8G8R8A8_UNORM && !b8) || !(s->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
         return VK_NULL_HANDLE;
     }
@@ -938,12 +947,15 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
     s->oview = VK_NULL_HANDLE;
     VkComponentSwizzle c[4];
     for (unsigned i = 0; i < 4; i++) {
-        c[i] = k_chan[k_byte[ord][i]];
+        c[i] = k_chan[k_byte[o][i]];
         if (c[i] == VK_COMPONENT_SWIZZLE_A && hle_surf_x_alpha(s)) {
             c[i] = VK_COMPONENT_SWIZZLE_ONE;    /* X8R8G8B8: alpha 1, as its own view */
         }
+        if (xa && i == 3) {
+            c[i] = VK_COMPONENT_SWIZZLE_ONE;    /* the texture's format has none */
+        }
         if (b8) {
-            c[i] = ord == HLE_DRAW_ORD_A8 && i < 3 ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_R;
+            c[i] = o == HLE_DRAW_ORD_A8 && i < 3 ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_R;
         }
     }
     VkImageViewCreateInfo vci = {
@@ -962,7 +974,7 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
     if (b8 && s_b8 < 8) {
         s_b8++;
         hle_log("xbased-hle-back", "surface %u: %ux%u 8-bit target read as %s (first 8 logged)", s->id, s->d.w,
-                s->d.h, ord == HLE_DRAW_ORD_A8 ? "A8" : "AL8");
+                s->d.h, o == HLE_DRAW_ORD_A8 ? "A8" : "AL8");
     }
     return s->oview;
 }

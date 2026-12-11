@@ -808,32 +808,30 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
                 }
             }
         }
-        /* Stereo: the six folded into the front pair, as the console's EP
-         * downmixes them for its analog out whatever the speaker setting (the
-         * XDK's multichannel white paper: the centre and the surrounds into
-         * the front speakers at reduced volume, the LFE dropped; the voices'
-         * own mix folds the same, vp.c). A title sends to the centre in
-         * stereo too: Dynasty Warriors 5, booted in stereo, puts its
-         * officers' lines there (#402), and the front pair alone lost them.
-         * A frame whose six are the pair three times (DirectSound's stereo
-         * layout, seen in Max Payne's) is the pair as it is: folding it
-         * would play it 7.6 dB louder. */
+        /* Stereo: the six folded into the front pair as the console's EP
+         * folds them for its analog out, whatever the speaker setting.
+         * DirectSound's EP program (Colin McRae Rally 3's, read for #635)
+         * takes L C R Ls Rs and plays L + 0.707 C + 0.707 Ls on the left and
+         * R + 0.707 C + 0.707 Rs on the right, the LFE dropped, nothing
+         * scaled down: the same for every frame. A title sends to the centre
+         * in stereo too (Dynasty Warriors 5's officers' lines, #402). One
+         * that plays its music on all six speakers (Colin McRae Rally 3's
+         * menus, Max Payne's start) comes out louder by the fold, as on the
+         * console; taken as the front pair alone while the six matched, that
+         * music jumped 7.6 dB whenever a sound played in the front pair
+         * only (#635). */
         if ((d->monitor.point == MCPX_APU_DEBUG_MON_GP) ||
             (d->monitor.point == MCPX_APU_DEBUG_MON_GP_OR_EP && !ep_enabled)) {
             int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
             int32_t s[6][NUM_SAMPLES_PER_FRAME];
-            bool pair3 = true;
             for (int c = 0; c < 6; c++) {
                 for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
                     const uint32_t v = dsp_read_memory(d->gp.dsp, 'X', 0x1400 + c * 0x20 + i);
                     s[c][i] = (int32_t)(v << 8) >> 8;   /* 24 bits, signed */
                 }
             }
-            for (int i = 0; i < NUM_SAMPLES_PER_FRAME && pair3; i++) {
-                pair3 = s[2][i] == s[0][i] && s[4][i] == s[0][i] && s[3][i] == s[1][i] && s[5][i] == s[1][i];
-            }
             /* -3 dB (0.70710678) in 16.16 */
-            const int64_t side = pair3 ? 0 : 46341;
+            const int64_t side = 46341;
             for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
                 const int64_t l = ((int64_t)s[0][i] << 16) + side * ((int64_t)s[2][i] + s[4][i]);
                 const int64_t r = ((int64_t)s[1][i] << 16) + side * ((int64_t)s[2][i] + s[5][i]);

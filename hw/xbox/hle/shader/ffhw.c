@@ -178,7 +178,7 @@ static void lighting(Buf *b, const HleFfhwKey *k)
     }
 }
 
-size_t hle_ffhw_glsl(const uint32_t *tokens, unsigned nslots, const HleVshKey *vk, char *buf,
+size_t hle_ffhw_glsl(const uint32_t *tokens, unsigned nslots, const HleVshKey *vk, bool points, char *buf,
                      size_t cap)
 {
     if (!hle_ffhw_is(tokens, nslots)) {
@@ -190,6 +190,8 @@ size_t hle_ffhw_glsl(const uint32_t *tokens, unsigned nslots, const HleVshKey *v
     Buf b = { body, sizeof(body), 0, false };
     put(&b, "#define XF(v, b) vec4(dot((v), c[(b)]), dot((v), c[(b) + 1]), "
             "dot((v), c[(b) + 2]), dot((v), c[(b) + 3]))\n"
+            "#define XFN(v, b) vec4(nvdot((v), c[(b)]), nvdot((v), c[(b) + 1]), "
+            "nvdot((v), c[(b) + 2]), nvdot((v), c[(b) + 3]))\n"
             "  {\n"
             "    vec4 pos = v0, n4 = vec4(v2.xyz, 0.0), tPos;\n"
             "    vec3 tN;\n");
@@ -244,20 +246,27 @@ size_t hle_ffhw_glsl(const uint32_t *tokens, unsigned nslots, const HleVshKey *v
     } else {
         put(&b, "    oPts.x = max(c[%u].z, 1.0);\n", HLE_FFHW_C_PARAMS);
     }
-    /* screen space: the composite (viewport scale included) over w, plus the
-     * viewport offset; w kept for the clip space (as RCC, its reciprocal's
-     * magnitude clamped) */
-    put(&b, "    vec4 sp = XF(%s, %u);\n"
+    /* screen space: the composite (viewport scale included) times w's RCC,
+     * plus the viewport offset; w kept for the clip space (as RCC, its
+     * reciprocal's magnitude clamped). The composite's rows are DP4s rounded
+     * once and the divide is RCC and a multiply, as a program's (vsh.c) and
+     * the NV2A's: a title that draws its world with the fixed function and
+     * lights it again with a program testing EQUAL gets the same w, the same
+     * depth, at every pixel. Splinter Cell: Pandora Tomorrow's lamps lost
+     * rows of the lit floor to thin dark lines that moved with the camera
+     * once programs rounded their dots once and this didn't (#596). */
+    put(&b, "    vec4 sp = XFN(%s, %u);\n"
             "    float aw = clamp(abs(sp.w), 5.421011e-20, 1.8446744e19);\n"
             "    float sw = sp.w < 0.0 ? -aw : aw;\n"
-            "    oPos = vec4(sp.xyz / sw + c[%u].xyz, sw);\n"
+            "    oPos = vec4((mulz(sp.xyzz, rcc4(sp.w)) + c[%u].xyzz).xyz, sw);\n"
             "  }\n"
-            "#undef XF\n",
+            "#undef XF\n"
+            "#undef XFN\n",
         k.skin ? "tPos" : "pos", HLE_FFHW_C_COMPOSITE, HLE_FFHW_C_VPOFF);
     if (b.overflow) {
         return 0;
     }
-    return hle_vsh_glsl_wrap(vk, body, k.fog != 0, buf, cap);
+    return hle_vsh_glsl_wrap(vk, body, k.fog != 0, points, buf, cap);
 }
 
 /* ---- the specular exponent ---- */

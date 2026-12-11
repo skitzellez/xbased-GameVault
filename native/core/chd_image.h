@@ -1,7 +1,8 @@
 /*
  * xbased native core — CHD disc images (chd_image.c): MAME's compressed hunks
  * (chdman createdvd, or createcd: its first track, from an XISO or a full
- * dump) read as the plain image they hold, through libchdr.
+ * dump; a GD-ROM's high-density area) read as the plain image they hold,
+ * through libchdr.
  */
 #ifndef NATIVE_CORE_CHD_IMAGE_H
 #define NATIVE_CORE_CHD_IMAGE_H
@@ -21,6 +22,9 @@ bool nc_chd_attach(int fd);
 void nc_chd_detach(int fd);
 /* fd registered as a CHD */
 bool nc_chd_is(int fd);
+/* ... of a GD-ROM: its image is the high-density area's data, its sector 0
+ * the disc's 45000 (native/arcade/gdrom.c) */
+bool nc_chd_gdrom(int fd);
 /* len bytes of the image it holds at off; zeros past its end. False: a
  * hunk that can't be read. Any thread. */
 bool nc_chd_read(int fd, void *buf, size_t len, uint64_t off);

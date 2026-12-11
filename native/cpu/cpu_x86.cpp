@@ -25,6 +25,7 @@
  */
 #include "native/cpu/cpu.h"
 #include "native/cpu/x64asm.h"
+#include "native/cpu/rcp_p3.h"
 #ifdef XBASED_UWP
 #include "native/core/jit_mem.h"
 #endif
@@ -37,6 +38,7 @@
 #endif
 
 #include <Zydis/Zydis.h>
+#include <xmmintrin.h>
 
 #include <algorithm>
 #include <string>
@@ -570,6 +572,50 @@ static bool guest_readable(uint32_t va, uint32_t n)
     return true;
 }
 
+/* RCPSS / RCPPS as the Pentium III gives them (rcp_p3.h): on a host whose
+ * own approximation differs (an AMD one), the translator puts the model in
+ * their place; an Intel host's are the console's and stay. */
+static bool g_rcp_model;
+
+enum { RC_7FF, RC_253, RC_ABS, RC_MINNORM, RC_INF, RC_UNDER, RC_QUIET, RC_SIGN, RC_COUNT };
+alignas(16) static const uint32_t k_rcp_const[RC_COUNT][4] = {
+    {0x7FF, 0x7FF, 0x7FF, 0x7FF}, {253, 253, 253, 253}, {0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF},
+    {0x00800000, 0x00800000, 0x00800000, 0x00800000}, {0x7F800000, 0x7F800000, 0x7F800000, 0x7F800000},
+    {0x7E7FFFFF, 0x7E7FFFFF, 0x7E7FFFFF, 0x7E7FFFFF}, {0x00400000, 0x00400000, 0x00400000, 0x00400000},
+    {0x80000000, 0x80000000, 0x80000000, 0x80000000},
+};
+
+/* The host's RCPSS against the model: every table index at several
+ * exponents and both signs, the low mantissa bits varied, and the special
+ * values. */
+static bool rcp_host_is_model()
+{
+    static const uint32_t special[] = {0, 0x80000000u, 1, 0x807FFFFFu, 0x7F800000u, 0xFF800000u, 0x7FC00000u,
+                                       0xFFC00000u, 0x7F800001u, 0xBF800000u, 0x7F7FFFFFu, 0x7E800000u, 0x7E7FFFFFu};
+    auto agree = [](uint32_t x) {
+        float f, r;
+        memcpy(&f, &x, 4);
+        r = _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(f)));
+        uint32_t h;
+        memcpy(&h, &r, 4);
+        return h == nc_rcp_model(x);
+    };
+    for (uint32_t x : special) {
+        if (!agree(x)) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < 2048; i++) {
+        for (uint32_t e = 2; e < 254; e += 25) {
+            const uint32_t x = e << 23 | i << 12 | ((i * 2654435761u) & 0xFFFu);
+            if (!agree(x) || !agree(x | 0x80000000u)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 struct Translator {
     NcCpu *cpu;
     Asm a;
@@ -964,6 +1010,85 @@ struct Translator {
         a.op(ZYDIS_MNEMONIC_PUSH, {R(ZYDIS_REGISTER_R13)});
         a.op(ZYDIS_MNEMONIC_POPFQ, {});
         return true;
+    }
+
+    /* RCPSS / RCPPS by the model (rcp_p3.h), in XMM8-15 (the guest has
+     * XMM0-7), R8, R13 and R14: no flags touched. The source to XMM8 first
+     * (an FS operand goes through r13); the table's entries by PEXTRW /
+     * PINSRW, SSE2's (no gather on the hosts it has to run on). */
+    bool rcp_source(const ZydisDecodedOperand &s, bool ps)
+    {
+        if (s.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+            return a.op(ZYDIS_MNEMONIC_MOVAPS, {R(ZYDIS_REGISTER_XMM8), R(s.reg.value)});
+        }
+        ZydisEncoderOperand m;
+        if (s.type != ZYDIS_OPERAND_TYPE_MEMORY || !mem_operand(s, m)) {
+            return false;
+        }
+        /* (MOVAPS: the packed form's alignment fault where it would have one) */
+        m.mem.size = ps ? 16 : 4;
+        return a.op(ps ? ZYDIS_MNEMONIC_MOVAPS : ZYDIS_MNEMONIC_MOVSS, {R(ZYDIS_REGISTER_XMM8), m}, true);
+    }
+
+    bool rcp(const ZydisDecodedInstruction &in, const ZydisDecodedOperand *ops)
+    {
+        const bool ps = in.mnemonic == ZYDIS_MNEMONIC_RCPPS;
+        const ZydisDecodedOperand &d = ops[0], &s = ops[1];
+        if (in.encoding != ZYDIS_INSTRUCTION_ENCODING_LEGACY || d.type != ZYDIS_OPERAND_TYPE_REGISTER ||
+            !rcp_source(s, ps)) {
+            return false;
+        }
+        const ZydisRegister X8 = ZYDIS_REGISTER_XMM8, X9 = ZYDIS_REGISTER_XMM9, X10 = ZYDIS_REGISTER_XMM10,
+                            X11 = ZYDIS_REGISTER_XMM11, X12 = ZYDIS_REGISTER_XMM12, X13 = ZYDIS_REGISTER_XMM13,
+                            X14 = ZYDIS_REGISTER_XMM14, X15 = ZYDIS_REGISTER_XMM15;
+        const ZydisRegister K = ZYDIS_REGISTER_R13, T = ZYDIS_REGISTER_R14;
+        auto C = [&](int i) { return M(K, i * 16, 16); };
+        a.op(ZYDIS_MNEMONIC_MOV, {R(K), I((int64_t)(uintptr_t)k_rcp_const)});
+        a.op(ZYDIS_MNEMONIC_MOV, {R(T), I((int64_t)(uintptr_t)k_rcp_tab)});
+        /* the mantissa: table[(x >> 12) & 2047] << 8 */
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X9), R(X8)});
+        a.op(ZYDIS_MNEMONIC_PSRLD, {R(X9), I(12)});
+        a.op(ZYDIS_MNEMONIC_PAND, {R(X9), C(RC_7FF)});
+        a.op(ZYDIS_MNEMONIC_PXOR, {R(X10), R(X10)});
+        for (int i = 0; i < (ps ? 4 : 1); i++) {
+            a.op(ZYDIS_MNEMONIC_PEXTRW, {R(ZYDIS_REGISTER_R8D), R(X9), I(2 * i)});
+            a.op(ZYDIS_MNEMONIC_MOVZX, {R(ZYDIS_REGISTER_R8D), M(T, 0, 2, ZYDIS_REGISTER_R8, 2)});
+            a.op(ZYDIS_MNEMONIC_PINSRW, {R(X10), R(ZYDIS_REGISTER_R8D), I(2 * i)});
+        }
+        a.op(ZYDIS_MNEMONIC_PSLLD, {R(X10), I(8)});
+        /* the exponent: 253 - e */
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X13), R(X8)});
+        a.op(ZYDIS_MNEMONIC_PAND, {R(X13), C(RC_ABS)});
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X11), R(X13)});
+        a.op(ZYDIS_MNEMONIC_PSRLD, {R(X11), I(23)});
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X12), C(RC_253)});
+        a.op(ZYDIS_MNEMONIC_PSUBD, {R(X12), R(X11)});
+        a.op(ZYDIS_MNEMONIC_PSLLD, {R(X12), I(23)});
+        a.op(ZYDIS_MNEMONIC_POR, {R(X12), R(X10)});
+        /* the masks: zero / denormal (X14), NaN (X15), an infinity or a
+         * result under the normal range (X9) */
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X14), C(RC_MINNORM)});
+        a.op(ZYDIS_MNEMONIC_PCMPGTD, {R(X14), R(X13)});
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X15), R(X13)});
+        a.op(ZYDIS_MNEMONIC_PCMPGTD, {R(X15), C(RC_INF)});
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X9), R(X13)});
+        a.op(ZYDIS_MNEMONIC_PCMPGTD, {R(X9), C(RC_UNDER)});
+        /* the result, the stronger case last: zero under the range, a NaN
+         * quieted, zero or a denormal an infinity; then the input's sign */
+        a.op(ZYDIS_MNEMONIC_PANDN, {R(X9), R(X12)});
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X10), R(X15)});
+        a.op(ZYDIS_MNEMONIC_PANDN, {R(X10), R(X9)});
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X11), R(X8)});
+        a.op(ZYDIS_MNEMONIC_POR, {R(X11), C(RC_QUIET)});
+        a.op(ZYDIS_MNEMONIC_PAND, {R(X11), R(X15)});
+        a.op(ZYDIS_MNEMONIC_POR, {R(X10), R(X11)});
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X11), R(X14)});
+        a.op(ZYDIS_MNEMONIC_PANDN, {R(X11), R(X10)});
+        a.op(ZYDIS_MNEMONIC_PAND, {R(X14), C(RC_INF)});
+        a.op(ZYDIS_MNEMONIC_POR, {R(X11), R(X14)});
+        a.op(ZYDIS_MNEMONIC_PAND, {R(X8), C(RC_SIGN)});
+        a.op(ZYDIS_MNEMONIC_POR, {R(X11), R(X8)});
+        return a.op(ps ? ZYDIS_MNEMONIC_MOVAPS : ZYDIS_MNEMONIC_MOVSS, {R(d.reg.value), R(X11)});
     }
 
     /* Stores a 16-bit then a 32-bit value at a memory operand (SIDT/SGDT). */
@@ -1399,6 +1524,11 @@ struct Translator {
             }
             return generic(in, ops) ? CONTINUE : FAIL;
         }
+        case ZYDIS_MNEMONIC_RCPSS: case ZYDIS_MNEMONIC_RCPPS:
+            if (g_rcp_model) {
+                return rcp(in, ops) ? CONTINUE : FAIL;
+            }
+            return generic(in, ops) ? CONTINUE : FAIL;
         default:
             return generic(in, ops) ? CONTINUE : FAIL;
         }
@@ -2230,6 +2360,13 @@ extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
     cpu->cfg = *cfg;
     cpu->fs_base = fs_base;
     ZydisDecoderInit(&cpu->dec, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+    static bool rcp_probed;
+    if (!rcp_probed) {
+        rcp_probed = true;
+        g_rcp_model = !rcp_host_is_model();
+        nc_log("xbased-native", "cpu: RCPSS/RCPPS %s", g_rcp_model ? "by the Pentium III's table (the host's differ)"
+                                                                   : "native (the host's are the Pentium III's)");
+    }
 
 #ifdef XBASED_UWP
     cpu->region = (uint8_t *)nc_jit_alloc(REGION_SIZE);

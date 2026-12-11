@@ -1,0 +1,7 @@
+section XID
+record NcXidState
+  sbc BOOL x4 since 1
+  switches U8 x4 since 1
+  gear I8 x4 since 1
+  tuner U8 x4 since 1
+  lights U8 x80 since 1

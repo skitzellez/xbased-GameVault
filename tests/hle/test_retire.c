@@ -111,8 +111,38 @@ static void test_parked_overflow(void)
     free(t.e);
 }
 
+/* A few at a time (#588): the first retired go first, the rest wait for
+ * later calls in their order, the count of those left returned. */
+static void test_reap_some(void)
+{
+    HleRetireTab t = { .max = 16 };
+    uint64_t done = 0;
+    g_gone = g_full = 0;
+    g_gone_sum = 0;
+    for (uint64_t i = 1; i <= 10; i++) {
+        HleRetired r = ent(i);
+        HT_CHECK(hle_retire_put(&t, &r, full, &done));
+    }
+    hle_retire_stamp(&t, 3);
+    HleRetired r11 = ent(11);
+    HT_CHECK(hle_retire_put(&t, &r11, full, &done));   /* parked: never counted */
+    HT_EQ_U32(hle_retire_reap_n(&t, 3, 4, gone, NULL), 6);
+    HT_EQ_U32(g_gone, 4);
+    HT_EQ_U32((uint32_t)g_gone_sum, 1 + 2 + 3 + 4);
+    HT_EQ_U32(t.n, 7);
+    HT_EQ_U32((uint32_t)t.e[0].h[0], 5);
+    HT_EQ_U32(hle_retire_reap_n(&t, 3, 0, gone, NULL), 6);   /* none now */
+    HT_EQ_U32(g_gone, 4);
+    HT_EQ_U32(hle_retire_reap_n(&t, 3, 100, gone, NULL), 0);
+    HT_EQ_U32(g_gone, 10);
+    HT_EQ_U32(t.n, 1);
+    HT_EQ_U32((uint32_t)t.e[0].h[0], 11);
+    free(t.e);
+}
+
 int main(void)
 {
+    HT_RUN(test_reap_some);
     HT_RUN(test_lifecycle);
     HT_RUN(test_full_waits);
     HT_RUN(test_parked_overflow);

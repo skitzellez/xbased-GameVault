@@ -24,6 +24,7 @@ void nc_present_set_aspect(int mode);
 /* The console is set to widescreen: auto shows a 4:3-sized frame as 16:9
  * (a widescreen title renders anamorphic into it). */
 void nc_present_set_widescreen(bool on);
+void nc_present_set_widescreen_patch(bool on);
 /* Overscan as a TV's: pct percent of the frame hidden past the screen's
  * edges (a CRT hid some 5-10%: 90% was the classic action-safe area), the
  * frame grown about its middle to do it; pct < 0 underscan, the frame
@@ -57,5 +58,9 @@ bool nc_present_shown(void);
 
 /* vsync.c — the panel's vsyncs to the emulated display's vblank clock. */
 void nc_vsync_start(void);
+#ifdef XBASED_UWP
+/* A frame presented then (the Xbox: how long after its vblank, for the lead) */
+void nc_vsync_presented(uint64_t ns);
+#endif
 
 #endif

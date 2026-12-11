@@ -12,7 +12,9 @@
  * to a stub. The interrupted thread is resumed first if it was at
  * DISPATCH_LEVEL or above; otherwise queued DPCs run, then the scheduler
  * picks as usual. Lines are level triggered: one still asserted after its
- * ISR is delivered again.
+ * ISR is delivered again. A Latched interrupt's (Mode 1) is edge triggered,
+ * as the HAL sets the PIC's ELCR for it: one ISR a rise, the device acked
+ * later (Chihiro's media board, OutRun 2 SP's DPC).
  */
 #include "native/kernel/kernel.h"
 #include "hw/xbox/hle/host.h"
@@ -26,6 +28,8 @@
 #define KI_LEVEL     0x08
 #define KI_IRQL      0x0C
 #define KI_CONNECTED 0x10
+#define KI_MODE      0x12
+#define KI_LATCHED   1
 
 #define PCR_IRQL      0x24
 #define ISR_STACK     0x4000u
@@ -56,7 +60,7 @@ static uint64_t KeInitializeInterrupt(NcKernel *k, NcFrame *f, const uint32_t *a
     uint8_t *i = nc_vm_host(k->vm, a[0]);
     i[KI_CONNECTED] = 0;
     i[0x11] = (uint8_t)a[6];
-    i[0x12] = (uint8_t)a[5];
+    i[KI_MODE] = (uint8_t)a[5];
     return 0;
 }
 
@@ -70,9 +74,11 @@ static uint64_t KeConnectInterrupt(NcKernel *k, NcFrame *f, const uint32_t *a)
     }
     i[KI_CONNECTED] = 1;
     k->irq_obj[level] = a[0];
+    nc_irq_edge(level, i[KI_MODE] == KI_LATCHED);
     nc_irq_enable(level, true);
-    nc_log("xbased-native", "ke: interrupt connected: level %u, irql %u, routine %08x", level,
-           nc_vm_rd32(k->vm, a[0] + KI_IRQL), nc_vm_rd32(k->vm, a[0] + KI_ROUTINE));
+    nc_log("xbased-native", "ke: interrupt connected: level %u, irql %u, routine %08x, %s", level,
+           nc_vm_rd32(k->vm, a[0] + KI_IRQL), nc_vm_rd32(k->vm, a[0] + KI_ROUTINE),
+           i[KI_MODE] == KI_LATCHED ? "latched" : "level");
     return 1;
 }
 
@@ -88,6 +94,7 @@ static uint64_t KeDisconnectInterrupt(NcKernel *k, NcFrame *f, const uint32_t *a
     if (level < NC_IRQ_LINES && k->irq_obj[level] == a[0]) {
         k->irq_obj[level] = 0;
         nc_irq_enable(level, false);
+        nc_irq_edge(level, false);
     }
     return 1;
 }
@@ -208,6 +215,7 @@ bool nc_intr_dispatch(NcKernel *k, bool cpu_enabled)
             continue;
         }
         hold_report(level);
+        nc_irq_take(level);
         g_isr_line = (uint8_t)level;
         if (!k->isr_thread) {
             k->isr_thread = nc_ps_kernel_thread(k, ISR_STACK, ISR_PRIORITY);

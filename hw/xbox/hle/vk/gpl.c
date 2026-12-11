@@ -20,6 +20,7 @@
 #include "hw/xbox/hle/vk/gpl.h"
 #include "hw/xbox/hle/vk/drvcrash.h"
 #include "hw/xbox/hle/vk/pcache.h"
+#include "hw/xbox/hle/vk/quirks.h"
 #include "hw/xbox/hle/vk/vkdev.h"
 
 #define T (g_hvk.t)
@@ -60,6 +61,10 @@ bool hle_gpl_on(void)
         bool on = g_hvk.caps.gpl && g_hvk.caps.vids && g_hvk.caps.eds1 && g_hvk.caps.eds2 &&
                   !(e && *e && atoi(e) == 0);
         char why[200];
+        if (on && hle_quirk(HLE_QUIRK_NO_GPL)) {
+            hle_log("xbased-hle-pipe", "pipelines linked from libraries: off for this driver (it crashes linking them)");
+            on = false;
+        }
         if (on && hle_drvcrash_gpl_blocked(why, sizeof(why))) {
             hle_log("xbased-hle-pipe", "pipelines linked from libraries: off for this GPU and driver (%s)", why);
             on = false;

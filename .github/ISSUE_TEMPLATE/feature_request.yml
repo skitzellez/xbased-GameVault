@@ -1,0 +1,20 @@
+name: Feature request
+description: Something you'd like xbased to do
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you'd like
+      description: What it should do and how you'd use it.
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Where you run it
+      multiple: true
+      options:
+        - Windows
+        - Linux
+        - Steam Deck
+        - Xbox Series X|S

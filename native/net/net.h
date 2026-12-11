@@ -74,6 +74,10 @@ NcNetMode nc_net_mode(void);
 void nc_net_start(void);
 /* Whether the NIC's link is up (a backend running). */
 bool nc_net_link(void);
+/* The process ending (the app's exit and a run started again end it with
+ * neither atexit's handlers nor the network thread's last turn): the backend
+ * says goodbye to the far end, once. */
+void nc_net_stop(void);
 
 /* The NIC: a frame to send (copied; dropped when the queue is full). */
 void nc_net_send(const uint8_t *frame, size_t len);
@@ -103,6 +107,8 @@ typedef struct NcNetBackend {
     int (*fill)(struct pollfd *fds, int max, int *timeout_ms);
     /* after the poll (the same descriptors, their revents) */
     void (*poll)(struct pollfd *fds, int n);
+    /* the process ending, on its thread (nc_net_stop; NULL: nothing to say) */
+    void (*stop)(void);
 } NcNetBackend;
 
 extern const NcNetBackend nc_net_nat, nc_net_lan, nc_net_kai;

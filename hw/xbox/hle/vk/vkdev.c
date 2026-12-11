@@ -434,6 +434,15 @@ int hle_vk_init(void)
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
     VkPhysicalDevicePipelineCreationCacheControlFeatures q_pcc = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES };
+#ifdef __linux__
+    const bool e_pw = has_ext(ext, ne, VK_KHR_SWAPCHAIN_EXTENSION_NAME) &&
+                      has_ext(ext, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
+                      has_ext(ext, ne, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+    VkPhysicalDevicePresentIdFeaturesKHR q_pid = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR };
+    VkPhysicalDevicePresentWaitFeaturesKHR q_pw = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR };
+#endif
     VkBaseOutStructure *tail = v13 ? (VkBaseOutStructure *)&q13 : (VkBaseOutStructure *)&q;
     if (!v13) {
         if (e_tl) chain(&tail, &q_tl);
@@ -456,6 +465,12 @@ int hle_vk_init(void)
     if (e_gpl) chain(&tail, &q_gpl);
     if (e_lr) chain(&tail, &q_lr);
     if (e_fbl) chain(&tail, &q_fbl);
+#ifdef __linux__
+    if (e_pw) {
+        chain(&tail, &q_pid);
+        chain(&tail, &q_pw);
+    }
+#endif
     vkGetPhysicalDeviceFeatures2(v->phys, &q);
     /* the limits the bindless set and the samplers need (Vulkan 1.2's: a 1.1
      * device fails the floor without them) */
@@ -585,6 +600,9 @@ int hle_vk_init(void)
                            : e_pcc && q_pcc.pipelineCreationCacheControl;
     c->occl_precise = q.features.occlusionQueryPrecise;
     c->swapchain = nix && has_ext(ext, ne, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+#ifdef __linux__
+    c->present_wait = c->swapchain && e_pw && q_pid.presentId && q_pw.presentWait && !getenv("XBASED_HLE_NO_PRESENT_WAIT");
+#endif
 #ifdef _WIN32
     c->share = e_tl && has_ext(ext, ne, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) &&
                has_ext(ext, ne, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
@@ -728,6 +746,14 @@ int hle_vk_init(void)
     if (c->gpl) chain(&tail, &f_gpl);
     if (c->fbfetch) chain(&tail, &f_lr);
     if (c->fbloop) chain(&tail, &f_fbl);
+#ifdef __linux__
+    VkPhysicalDevicePresentIdFeaturesKHR f_pid = { .sType = q_pid.sType, .presentId = VK_TRUE };
+    VkPhysicalDevicePresentWaitFeaturesKHR f_pw = { .sType = q_pw.sType, .presentWait = VK_TRUE };
+    if (c->present_wait) {
+        chain(&tail, &f_pid);
+        chain(&tail, &f_pw);
+    }
+#endif
 
     const char *exts[32];
     uint32_t nx = 0;
@@ -780,6 +806,12 @@ int hle_vk_init(void)
     if (c->swapchain) {
         exts[nx++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     }
+#ifdef __linux__
+    if (c->present_wait) {
+        exts[nx++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+        exts[nx++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+    }
+#endif
 #ifdef _WIN32
     if (c->share) {
         exts[nx++] = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
@@ -809,12 +841,13 @@ int hle_vk_init(void)
     v->t.vkGetDeviceQueue(v->dev, v->qfam, 0, &v->queue);
     hle_log("xbased-hle-back", "vk: device \"%s\" api %u.%u.%u driver 0x%x floor=ok "
             "plus: gpl=%d eds3=%d dbuf=%d m5=%d sscaled=%d local_read=%d fbfetch=%d fbloop=%d "
-            "cache_control=%d swapchain=%d legacy_vattr=%d",
+            "cache_control=%d swapchain=%d legacy_vattr=%d present_wait=%d",
             v->props.deviceName, VK_API_VERSION_MAJOR(v->props.apiVersion),
             VK_API_VERSION_MINOR(v->props.apiVersion),
             VK_API_VERSION_PATCH(v->props.apiVersion), v->props.driverVersion,
             c->gpl, c->eds3, c->descriptor_buffer, c->maint5, c->sscaled,
-            c->local_read, c->fbfetch, c->fbloop, c->cache_control, c->swapchain, c->legacy_vattr);
+            c->local_read, c->fbfetch, c->fbloop, c->cache_control, c->swapchain, c->legacy_vattr,
+            c->present_wait);
     hle_log("xbased-hle-back", "vk: bc=%d vids=%d push=%d push_desc=%d cbc=%d cbc_any=%d "
             "x4444=%d d24s8=%d vk13=%d dyn_render=%d sync2=%d eds1=%d eds2=%d "
 #ifdef XBASED_DOZEN
@@ -827,7 +860,7 @@ int hle_vk_init(void)
             c->push_desc, c->cbc, c->cbc_any, c->x4444, c->d24s8, c->vk13,
             c->dyn_render, c->sync2, c->eds1, c->eds2, c->bindless, c->depth_clamp);
 #endif
-    hle_quirks_init(v->phys);           /* what this driver needs worked around */
+    hle_quirks_init(v->phys, c->legacy_vattr); /* what this driver needs worked around */
     hle_drvcrash_init(v->phys);         /* pipelines that crashed it before (drvcrash.h) */
     return 0;
 }

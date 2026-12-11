@@ -79,9 +79,10 @@ enum {
     HLE_FFHW_LIGHT_VEC4,
 };
 
-/* The shader for key tokens (a program's slots holding an HleFfhwKey);
- * 0 when they don't hold one or the text does not fit. */
-size_t hle_ffhw_glsl(const uint32_t *tokens, unsigned nslots, const HleVshKey *vk, char *buf,
+/* The shader for key tokens (a program's slots holding an HleFfhwKey),
+ * points: for a point list's (vsh.h hle_vsh_glsl_wrap); 0 when they don't
+ * hold one or the text does not fit. */
+size_t hle_ffhw_glsl(const uint32_t *tokens, unsigned nslots, const HleVshKey *vk, bool points, char *buf,
                      size_t cap);
 
 /* Is a program's tokens an HleFfhwKey? */

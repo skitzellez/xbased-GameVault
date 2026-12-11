@@ -23,6 +23,10 @@ bool nc_chd_is(int fd)
 {
     return false;
 }
+bool nc_chd_gdrom(int fd)
+{
+    return false;
+}
 bool nc_chd_read(int fd, void *buf, size_t len, uint64_t off)
 {
     return false;
@@ -51,6 +55,8 @@ typedef struct Chd {
     uint64_t size;          /* the image's bytes */
     uint32_t unit_bytes;    /* a CD's frames (createcd): 2448, each sector's 2048 */
     uint32_t data_off;      /* bytes at data_off in it; 0: a DVD's (createdvd) */
+    uint64_t frame0;        /* the track's first frame in the CHD */
+    bool gdrom;             /* a GD-ROM's: the track is its high-density area's first */
     pthread_mutex_t mu;
     uint8_t *cache[2];
     int64_t cached[2];      /* the hunks there (-1: none) */
@@ -115,29 +121,58 @@ static Chd *find(int fd)
 /* A CD's CHD (chdman createcd, what most guides give: an ISO taken as one
  * mode 1 track): each 2048-byte sector in a 2448-byte frame (2352 and the
  * subcode's 96), at its start for a cooked track, after the sync and header
- * for a raw one. The image is the first track's sectors. False: a DVD's or a
- * hard disk's, the bytes as they are. */
+ * for a raw one. The image is the first track's sectors; a GD-ROM's (a
+ * Chihiro game's, MAME's), its third's, the high-density area's first, its
+ * sector 0 the disc's 45000 (native/arcade/gdrom.c). Each track's frames
+ * are padded to 4 in the CHD, its pregap's there when its type says (V...).
+ * False: a DVD's or a hard disk's, the bytes as they are. */
 static bool cd_track(Chd *c, const chd_header *h)
 {
     static const uint32_t tags[] = {CDROM_TRACK_METADATA2_TAG, CDROM_TRACK_METADATA_TAG, GDROM_TRACK_METADATA_TAG};
     char meta[256];
-    uint32_t len = 0;
-    bool found = false;
-    for (unsigned i = 0; i < sizeof(tags) / sizeof(tags[0]) && !found; i++) {
-        found = chd_get_metadata(c->chd, tags[i], 0, meta, sizeof(meta) - 1, &len, NULL, NULL) == CHDERR_NONE;
+    uint32_t len = 0, tag = 0;
+    for (unsigned i = 0; i < sizeof(tags) / sizeof(tags[0]) && !tag; i++) {
+        tag = chd_get_metadata(c->chd, tags[i], 0, meta, sizeof(meta) - 1, &len, NULL, NULL) == CHDERR_NONE ? tags[i] : 0;
     }
-    if (!found || h->unitbytes != CD_FRAME_SIZE || h->hunkbytes % CD_FRAME_SIZE) {
+    if (!tag || h->unitbytes != CD_FRAME_SIZE || h->hunkbytes % CD_FRAME_SIZE) {
         return false;
     }
-    meta[len < sizeof(meta) ? len : sizeof(meta) - 1] = 0;
+    const unsigned want = tag == GDROM_TRACK_METADATA_TAG ? 2 : 0;
     char type[32] = "";
     int frames = 0;
-    const char *t = strstr(meta, "TYPE:"), *f = strstr(meta, "FRAMES:");
-    if (t) {
-        sscanf(t + 5, "%31s", type);
-    }
-    if (f) {
-        frames = atoi(f + 7);
+    uint64_t frame0 = 0;
+    for (unsigned i = 0;; i++) {
+        if (i && chd_get_metadata(c->chd, tag, i, meta, sizeof(meta) - 1, &len, NULL, NULL) != CHDERR_NONE) {
+            nc_log("xbased-native", "disc: CHD image of a GD-ROM without its high-density area");
+            return false;
+        }
+        meta[len < sizeof(meta) ? len : sizeof(meta) - 1] = 0;
+        char pgtype[32] = "";
+        int pregap = 0;
+        const char *t = strstr(meta, "TYPE:"), *f = strstr(meta, "FRAMES:"), *g = strstr(meta, "PREGAP:"),
+                   *gt = strstr(meta, "PGTYPE:");
+        type[0] = 0;
+        frames = 0;
+        if (t) {
+            sscanf(t + 5, "%31s", type);
+        }
+        if (f) {
+            frames = atoi(f + 7);
+        }
+        if (g) {
+            pregap = atoi(g + 7);
+        }
+        if (gt) {
+            sscanf(gt + 7, "%31s", pgtype);
+        }
+        if (i == want) {
+            if (pgtype[0] == 'V' && pregap > 0 && pregap < frames) {
+                frame0 += (uint64_t)pregap;     /* its pregap's frames in the CHD first */
+                frames -= pregap;
+            }
+            break;
+        }
+        frame0 += (uint64_t)(frames + CD_TRACK_PADDING - 1) / CD_TRACK_PADDING * CD_TRACK_PADDING;
     }
     uint32_t off;
     if (!strcmp(type, "MODE1") || !strcmp(type, "MODE2_FORM1")) {
@@ -147,13 +182,20 @@ static bool cd_track(Chd *c, const chd_header *h)
     } else if (!strcmp(type, "MODE2_RAW")) {
         off = 24;                        /* and form 1's subheader 8 */
     } else {
-        nc_log("xbased-native", "disc: CHD image of a CD whose first track is %s, not data", type[0] ? type : "unknown");
+        nc_log("xbased-native", "disc: CHD image of a %s whose %s track is %s, not data", want ? "GD-ROM" : "CD",
+               want ? "high-density" : "first", type[0] ? type : "unknown");
         return false;
     }
     const uint64_t units = h->logicalbytes / CD_FRAME_SIZE;
+    if (frame0 >= units) {
+        return false;
+    }
     c->unit_bytes = CD_FRAME_SIZE;
     c->data_off = off;
-    c->size = (uint64_t)(frames > 0 && (uint64_t)frames < units ? (uint64_t)frames : units) * NC_XDVDFS_SECTOR;
+    c->frame0 = frame0;
+    c->gdrom = want != 0;
+    c->size = (uint64_t)(frames > 0 && (uint64_t)frames < units - frame0 ? (uint64_t)frames : units - frame0) *
+              NC_XDVDFS_SECTOR;
     return true;
 }
 
@@ -199,7 +241,8 @@ bool nc_chd_attach(int fd)
         c->cached[i] = -1;
     }
     pthread_mutex_unlock(&g_mu);
-    nc_log("xbased-native", "disc: CHD image%s, %llu MiB in %u-byte hunks", cd ? " (a CD's, chdman createcd)" : "",
+    nc_log("xbased-native", "disc: CHD image%s, %llu MiB in %u-byte hunks",
+           c->gdrom ? " (a GD-ROM's high-density area)" : cd ? " (a CD's, chdman createcd)" : "",
            (unsigned long long)(c->size >> 20), c->hunk_bytes);
     return true;
 }
@@ -231,6 +274,15 @@ bool nc_chd_is(int fd)
 {
     pthread_mutex_lock(&g_mu);
     const bool r = find(fd) != NULL;
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+
+bool nc_chd_gdrom(int fd)
+{
+    pthread_mutex_lock(&g_mu);
+    const Chd *c = find(fd);
+    const bool r = c && c->gdrom;
     pthread_mutex_unlock(&g_mu);
     return r;
 }
@@ -274,7 +326,7 @@ bool nc_chd_read(int fd, void *buf, size_t len, uint64_t off)
         uint64_t at = off, run = c->hunk_bytes - off % c->hunk_bytes;
         if (c->unit_bytes) {
             const uint64_t sector = off / NC_XDVDFS_SECTOR, in_sector = off % NC_XDVDFS_SECTOR;
-            at = sector * c->unit_bytes + c->data_off + in_sector;
+            at = (c->frame0 + sector) * c->unit_bytes + c->data_off + in_sector;
             run = NC_XDVDFS_SECTOR - in_sector;
         }
         const uint64_t n = at / c->hunk_bytes;

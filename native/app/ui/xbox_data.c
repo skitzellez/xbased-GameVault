@@ -4,7 +4,12 @@
 #include "native/app/ui/xbox_data.h"
 #include "native/core/chd_image.h"
 #include "native/core/nbd_image.h"
+#include "native/core/gdox_image.h"
 #include "native/core/fold_image.h"
+#include "native/arcade/chihiro.h"
+#include "native/arcade/fatx.h"
+#include "native/arcade/gdrom.h"
+#include "native/arcade/profiles.h"
 
 #include <SDL3/SDL.h>
 #include <stdio.h>
@@ -110,8 +115,9 @@ typedef struct {
 static bool rd_at(Disc *d, int64_t off, void *buf, size_t n)
 {
     if (d->chd >= 0) {
-        return nc_nbd_is(d->chd) ? nc_nbd_read(d->chd, buf, n, (uint64_t)(d->base + off))
-                                 : nc_chd_read(d->chd, buf, n, (uint64_t)(d->base + off));
+        return nc_nbd_is(d->chd)    ? nc_nbd_read(d->chd, buf, n, (uint64_t)(d->base + off))
+               : nc_gdox_is(d->chd) ? nc_gdox_read(d->chd, buf, n, (uint64_t)(d->base + off))
+                                    : nc_chd_read(d->chd, buf, n, (uint64_t)(d->base + off));
     }
 #ifdef _WIN32
     if (_fseeki64(d->f, d->base + off, SEEK_SET) != 0) {
@@ -251,11 +257,111 @@ static int year_of(uint32_t t)
     return y >= 2000 && y <= 2010 ? y : 0;
 }
 
+bool xd_is_arcade(const XdGame *g)
+{
+    return NC_ARC_IS_ID(g->title_id);
+}
+
+/* A Chihiro game's GD-ROM: its header's number (the title ID and version),
+ * date and name (the game's own, when xbased knows it), and its files (what
+ * tells this disc from another of the game). 1 read, 0 another machine's
+ * disc or one that can't be read, -1 a CHD that isn't a GD-ROM's (an Xbox
+ * disc's, read as one). */
+static int read_arcade(const char *path, XdGame *g)
+{
+    NcGdrom *d = nc_gdrom_open(path);
+    const char *dot = strrchr(path, '.');
+    if (!d) {
+        if (dot && !SDL_strcasecmp(dot, ".chd")) {
+            return -1;
+        }
+        g->foreign = true;
+        return 0;
+    }
+    const NcGdromInfo *in = nc_gdrom_info(d);
+    if (!nc_arc_ids(in->serial, &g->title_id, &g->version)) {
+        g->foreign = true;  /* a Dreamcast's, a NAOMI's */
+        nc_gdrom_close(d);
+        return 0;
+    }
+    const NcArcGame *a = nc_arc_game(in->serial);
+    if (a && a->kind == NC_ARC_NONE) {
+        g->foreign = true;  /* a board's firmware update, a Mahjong: nothing to play here */
+        nc_gdrom_close(d);
+        return 0;
+    }
+    snprintf(g->title, sizeof(g->title), "%s", a ? a->title : in->name);
+    g->regions = a && a->japan ? 2 : 7;
+    g->year = in->year >= 2000 && in->year <= 2012 ? in->year : 0;
+    NcGdromFile f[64];
+    const int n = nc_gdrom_files(d, f, 64);
+    uint32_t h = 0x811C9DC5u;
+    for (int i = 0; i < n && i < 64; i++) {
+        for (const char *c = f[i].name; *c; c++) {
+            h = (h ^ (uint8_t)*c) * 16777619u;
+        }
+        h = (h ^ f[i].lba) * 16777619u;
+        h = (h ^ f[i].size) * 16777619u;
+    }
+    g->disc_sig = h ? h : 1;
+    snprintf(g->key, sizeof(g->key), "%08X.%u", g->title_id, g->version);
+    nc_gdrom_close(d);
+    return 1;
+}
+
+/* A Chihiro game's image already decrypted (#639: a netboot image): the
+ * game its boot.id names, as an extracted game's folder has it */
+static bool read_fatx_image(const char *path, XdGame *g)
+{
+    NcFatx *v = nc_fatx_open_gdrom(path);
+    if (!v) {
+        return false;
+    }
+    NcFatxEntry *l = NULL;
+    const int n = nc_fatx_list(v, nc_fatx_root(v), &l);
+    uint8_t b[NC_CHIHIRO_BOOTID_SIZE];
+    NcChihiroBootId bid;
+    bool have = false;
+    for (int i = 0; i < n && !have; i++) {
+        if (!l[i].dir && !SDL_strcasecmp(l[i].name, "boot.id") && l[i].size >= sizeof(b)) {
+            have = nc_fatx_read(v, l[i].cluster, 0, b, sizeof(b)) && nc_chihiro_bootid(b, sizeof(b), &bid);
+        }
+    }
+    free(l);
+    g->size = (int64_t)nc_fatx_size(v);
+    nc_fatx_close(v);
+    const NcArcGame *arc = have ? nc_arc_game_boot(bid.game_id) : NULL;
+    if (!arc || arc->kind == NC_ARC_NONE) {
+        return false;
+    }
+    g->title_id = NC_ARC_TITLE_ID(arc->number);
+    g->version = nc_arc_boot_version(bid.game_id, bid.name);     /* each release its own */
+    snprintf(g->title, sizeof(g->title), "%s", arc->title);
+    g->regions = arc->japan ? 2 : 7;
+    g->year = bid.year >= 2000 && bid.year <= 2012 ? bid.year : 0;
+    uint32_t h = 0x811C9DC5u ^ (uint32_t)g->size;
+    for (size_t i = 0; i < sizeof(b); i++) {
+        h = (h ^ b[i]) * 16777619u;
+    }
+    g->disc_sig = h ? h : 1;
+    snprintf(g->key, sizeof(g->key), "%08X.%u", g->title_id, g->version);
+    return true;
+}
+
 bool xd_read_game(const char *path, XdGame *g)
 {
     memset(g, 0, sizeof(*g));
     snprintf(g->path, sizeof(g->path), "%s", path);
     xd_clean_name(path, g->title, sizeof(g->title));
+    if (nc_fatx_image_name(path)) {
+        return read_fatx_image(path, g);
+    }
+    if (nc_gdrom_name(path)) {
+        const int r = read_arcade(path, g);
+        if (r >= 0) {
+            return r > 0;
+        }
+    }
     /* an extracted game (its folder, or its default.xbe): the XBE read as
      * it is, the folder's name its title until the certificate's */
     char xbe[1024];
@@ -271,15 +377,17 @@ bool xd_read_game(const char *path, XdGame *g)
         xd_clean_name(dir, g->title, sizeof(g->title));
     }
     Disc d = {NULL, 0, folder ? -1 : open(path, O_RDONLY | O_BINARY)};
-    if (d.chd >= 0 && !nc_chd_attach(d.chd) && !nc_nbd_attach(d.chd)) {
-        close(d.chd);       /* not a CHD or an NBD server's image: the file as it is */
+    if (d.chd >= 0 && !nc_chd_attach(d.chd) && !nc_nbd_attach(d.chd) && !nc_gdox_attach(d.chd)) {
+        close(d.chd);       /* not a CHD, an NBD server's image or a drive's disc: the file as it is */
         d.chd = -1;
     }
     if (d.chd < 0 && !(d.f = fopen(folder ? xbe : path, "rb"))) {
         return false;
     }
     if (d.chd >= 0) {
-        g->size = nc_nbd_is(d.chd) ? (int64_t)nc_nbd_size(d.chd) : (int64_t)lseek(d.chd, 0, SEEK_END);
+        g->size = nc_nbd_is(d.chd)    ? (int64_t)nc_nbd_size(d.chd)
+                  : nc_gdox_is(d.chd) ? (int64_t)nc_gdox_size(d.chd)
+                                      : (int64_t)lseek(d.chd, 0, SEEK_END);
     } else {
 #ifdef _WIN32
         _fseeki64(d.f, 0, SEEK_END);
@@ -358,9 +466,24 @@ bool xd_read_game(const char *path, XdGame *g)
         }
     }
     free(x);
+    /* a Chihiro game's folder (its boot.id): the game's arcade identity,
+     * the same as its GD-ROM's */
+    NcChihiroBootId bid;
+    const NcArcGame *arc = folder && nc_chihiro_bootid_of(xbe, &bid) ? nc_arc_game_boot(bid.game_id) : NULL;
+    if (arc && arc->kind != NC_ARC_NONE) {
+        g->title_id = NC_ARC_TITLE_ID(arc->number);
+        g->version = nc_arc_boot_version(bid.game_id, bid.name);     /* each release its own */
+        snprintf(g->title, sizeof(g->title), "%s", arc->title);
+        g->regions = arc->japan ? 2 : 7;
+        if (bid.year >= 2000 && bid.year <= 2012) {
+            g->year = bid.year;
+        }
+        ok = true;
+    }
     if (d.chd >= 0) {
         nc_chd_detach(d.chd);
         nc_nbd_detach(d.chd);
+        nc_gdox_detach(d.chd);
         close(d.chd);
     } else {
         fclose(d.f);

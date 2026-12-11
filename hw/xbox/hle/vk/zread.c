@@ -43,7 +43,8 @@ static const char k_fs[] =
      * pixel's centre samples the odd texel at 1x (the depth's top 16 bits),
      * but half of a scaled pixel's samples fell on the even one (the low
      * depth byte and the stencil): Midtown Madness 3's sky mask became a
-     * grid over the whole frame */
+     * grid over the whole frame. The half's low byte red, the high green
+     * (vk/surf.c: an L16 surface is R8G8, sampled as the NV2A's Y16) */
     "  bool halves = pc.map.x == 5u;\n"
     "  ivec2 q = halves ? ivec2(p.x >> 1, p.y) : p;\n"
     /* clamped: 1.0 * 16777215 + 0.5 rounds to 2^24 in fp32, and d << 8 would
@@ -55,7 +56,7 @@ static const char k_fs[] =
     "  if (halves) {\n"
     "    uint h = pc.map.y > 1u || ((uint(p.x) / max(pc.map.y, 1u)) & 1u) != 0u ? w >> 16\n"
     "                                                                          : w & 0xFFFFu;\n"
-    "    o = vec4(float(h) / 65535.0);\n"
+    "    o = vec4(float(h & 0xFFu) / 255.0, float(h >> 8) / 255.0, 0.0, 1.0);\n"
     "    return;\n"
     "  }\n"
     "  o = vec4(ch(w, pc.map.x), ch(w, pc.map.y), ch(w, pc.map.z), ch(w, pc.map.w));\n"

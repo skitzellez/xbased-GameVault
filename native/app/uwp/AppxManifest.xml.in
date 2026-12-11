@@ -34,7 +34,10 @@
         BackgroundColor="#101410" Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" ShortName="xbased" />
-        <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#101410" />
+        <!-- the console shows it at each of the app's starts, a title's
+             relaunch (XLaunchNewImage) and a state loaded too: plain black,
+             as between the dashboard and a game -->
+        <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#000000" />
       </uap:VisualElements>
       <Extensions>
         <!-- Game Vault starts a game with xbased-gv:?disc=<path>&launchOnExit=<link back> -->

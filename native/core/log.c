@@ -6,6 +6,15 @@
 #include <stdio.h>
 #include <unistd.h>
 
+/* the log's own file where stderr can't be turned into one (the Xbox: an
+ * app there has no standard streams, so freopen left xbased.log empty) */
+static FILE *g_log_file;
+
+void nc_log_set_file(FILE *f)
+{
+    g_log_file = f;
+}
+
 void nc_log(const char *tag, const char *fmt, ...)
 {
     char buf[1024];
@@ -13,7 +22,7 @@ void nc_log(const char *tag, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    fprintf(stderr, "%s: %s\n", tag, buf);
+    fprintf(g_log_file ? g_log_file : stderr, "%s: %s\n", tag, buf);
 }
 
 void nc_dump_line(int fd, const char *line, size_t len)

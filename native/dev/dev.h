@@ -44,6 +44,12 @@ void nc_dev_nv2a_display_vsync(uint64_t ns);
 /* The display's own refresh period (its mode's, ns; 0: unknown): the vblank
  * locks to the vsyncs seen only while they keep to it. */
 void nc_dev_nv2a_display_nominal(uint64_t period_ns);
+#ifdef XBASED_UWP
+/* The display's refresh period as its vsyncs have it (ns; 0: not yet), and
+ * when the last vblank came (the Xbox's vsync.c) */
+uint64_t nc_dev_nv2a_display_period(void);
+uint64_t nc_dev_nv2a_last_vblank(void);
+#endif
 /* True while the vblank is locked to the display's vsyncs (a fixed refresh
  * rate that a frame is a whole number of). */
 bool nc_dev_nv2a_vblank_locked(void);

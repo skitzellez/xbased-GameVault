@@ -156,6 +156,9 @@ void hle_pbd_cpu_display(uint32_t pa);
  * not served within timeout_ns). */
 void hle_pbd_keep(uint32_t pa, uint32_t len);
 bool hle_pbd_keep_wait(uint64_t timeout_ns);
+/* Any thread: the time between the game's frames, smoothed (vk/draw.c: a
+ * frame's wait for its new shaders) */
+int64_t hle_pbd_frame_us(void);
 /* debug: what the decode thread waits for in a draw ("arena", "ring"), or NULL */
 const char *hle_pbd_phase(void);
 void hle_pbd_draw_counts(uint64_t *draws, uint64_t *ff, uint64_t *skipped, uint64_t *tex_defs);

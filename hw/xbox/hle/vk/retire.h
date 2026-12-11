@@ -35,6 +35,11 @@ typedef struct HleRetireTab {
 void hle_retire_reap(HleRetireTab *t, uint64_t completed, void (*gone)(const HleRetired *e, void *ctx),
                      void *ctx);
 
+/* The same, at most max of them (the ones retired first): how many the
+ * timeline has completed are left for a later call. */
+unsigned hle_retire_reap_n(HleRetireTab *t, uint64_t completed, unsigned max,
+                           void (*gone)(const HleRetired *e, void *ctx), void *ctx);
+
 /* The parked entries take value. */
 void hle_retire_stamp(HleRetireTab *t, uint64_t value);
 

@@ -1,0 +1,69 @@
+section ARC
+record NcMbState
+  handshake U32 x1 since 1
+  net U8 x512 since 1
+  sys U8 x512 since 1
+  test_run BOOL x1 since 1
+  win_addr U32 x1 since 1
+  win_mode U32 x1 since 1
+  ind_addr U32 x1 since 1
+  ind_mode U32 x1 since 1
+  run U32 x1 since 1
+  link U32 x1 since 1
+  cause U8 x1 since 1
+  nb U8 x96 since 1
+  part U8 x64 since 1
+record NcJvsIo
+  address U8 x1 since 1
+  resets I32 x1 since 1
+  coins U16 x2 since 1
+  coin_was BOOL x2 since 1
+  outputs U8 x1 since 1
+  wheel U16 x1 since 1
+  free_play BOOL x1 since 1
+  polls U32 x1 since 1
+  free_at U32 x2 since 1
+  start_was BOOL x2 since 1
+  start_hold I32 x2 since 1
+  gear I32 x1 since 1
+  paddle BOOL x2 since 1
+record NcCardState
+  seen BOOL x1 since 1
+  rx U8 x1024 since 1
+  rx_len I32 x1 since 1
+  tx U8 x1024 since 1
+  tx_len I32 x1 since 1
+  cmd U8 x1 since 1
+  step I32 x1 since 1
+  param U8 x512 since 1
+  param_len I32 x1 since 1
+  pos U8 x1 since 1
+  p U8 x1 since 1
+  s U8 x1 since 1
+  out U8 x512 since 1
+  out_len I32 x1 since 1
+  track U8 x207 since 1
+  has BOOL x3 since 1
+  given_back I32 x1 since 1
+record NcBoard
+  nv U8 x73984 since 1
+  jvs_in U8 x32768 since 1
+  jvs_in_len I32 x1 since 1
+  jvs_out U8 x32768 since 1
+  jvs_out_used I32 x1 since 1
+  jvs_out_packets I32 x1 since 1
+  uart_buf U8 x256 since 1
+  packet U8 x4 since 1
+  step I32 x1 since 1
+  reply_len I32 x1 since 1
+  centered BOOL x1 since 1
+  reply U8 x256 since 1
+  mode U8 x1 since 1
+  wheel_on BOOL x1 since 1
+  wheel_h BOOL x1 since 1
+  uart0_buf U8 x256 since 1
+record NcArcEps
+  in_off I32 x6 since 1
+  in_remain I32 x6 since 1
+  out_off I32 x6 since 1
+  out_remain I32 x6 since 1

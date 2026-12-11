@@ -34,10 +34,19 @@ bool hle_pipe_hybrid(void);
 /* This thread below the emulation's (a builder of pipelines). */
 void hle_pipe_lower_priority(void);
 /* The device can't have the interpreters (draw.c uber_init, before
- * hle_pipe_init): hybrid's new shaders built asynchronously instead. */
+ * hle_pipe_init): hybrid's new shaders built asynchronously instead, their
+ * draws waiting a little for them (hle_pipe_wait_on). */
 void hle_pipe_no_interpreters(void);
-/* The host's threads beyond the emulation's own, 6 at most, least at least. */
-unsigned hle_pipe_spare_threads(unsigned least);
+/* The interpreters are built whole (no pipeline libraries; draw.c uber_init,
+ * before hle_pipe_init): the draws' own pipelines built asynchronously, a
+ * key the interpreters can't draw yet waiting a little for its own. */
+void hle_pipe_whole_interpreters(void);
+/* The threads that build pipelines (the workers, the look-ahead's, the
+ * prebuild's): before the game every processor, while it runs all but the
+ * two the emulation keeps busy; least at least, HLE_BUILD_THREADS_MAX at
+ * most. */
+#define HLE_BUILD_THREADS_MAX 16
+unsigned hle_pipe_build_threads(bool in_game, unsigned least);
 /* draw.c's init: the key size and the build function; the debug overrides
  * (debug.xbased.asyncpipe, debug.xbased.prebuild, debug.xbased.nocache) read.
  * variant: a suffix of the record's name for keys of another kind (the
@@ -62,9 +71,16 @@ bool hle_pipe_queue(uint64_t hash, const void *key, uint64_t vsh, const uint32_t
                     uint32_t nslots);
 /* Render thread: a build finished since the last call (recorded when made);
  * false when none. */
-bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r);
+bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r, uint64_t *vsh);
 /* Builds queued or running. */
 uint32_t hle_pipe_inflight(void);
+/* Hybrid with no interpreters (hle_pipe_no_interpreters), or with theirs
+ * built whole (hle_pipe_whole_interpreters): a new shader's draw waits a
+ * little for its build (vk/draw.c pipe_wait) before it is skipped. */
+bool hle_pipe_wait_on(void);
+/* Render thread: hash's queued build waited for until `until`
+ * (g_get_monotonic_time); true once it is done (hle_pipe_take has it). */
+bool hle_pipe_wait(uint64_t hash, int64_t until);
 
 /* The title (back end start): its record read, kept compact, appended to. */
 void hle_pipe_title(uint32_t title_id, uint32_t timedate);
@@ -82,5 +98,7 @@ void hle_pipe_flush(bool now);
  * recorded pipelines built, the most recently used first and at most max,
  * each made handed to add on this thread. Nothing when the setting is off. */
 void hle_pipe_prebuild(uint32_t max, void (*add)(uint64_t hash, VkPipeline p));
+/* The record's keys, each with its program (before the prebuild) */
+void hle_pipe_each(void (*fn)(const void *key, const uint32_t *tok, uint32_t ns, void *u), void *u);
 
 #endif

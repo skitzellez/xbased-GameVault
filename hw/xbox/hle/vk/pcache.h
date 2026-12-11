@@ -18,7 +18,8 @@ VkPipelineCache hle_pcache_get(void);
  * something new to write. Any thread. */
 void hle_pcache_compiled(void);
 /* Writes the pipeline cache when pipelines were compiled since the last
- * write, at most once a minute unless forced. Back-end thread. */
+ * write, at most once a minute unless forced. Back-end thread; forced, any
+ * thread (the process about to end). */
 void hle_pcache_save(bool force);
 
 /* SPIR-V for src (g_malloc'd, *nwords): from the disk cache, else compiled

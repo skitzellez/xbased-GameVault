@@ -93,3 +93,16 @@ One entry per section version (tools/native/statelock.py).
 
 - RoRun list and NcMmState.nro: the pages a title made read-only (PAGE_READONLY / PAGE_EXECUTE_READ), a store to which faults to the title (v2 states: none, every page writable)
 - upgraded: v1..v2 states load
+
+## XID v1 (2026-12-07, after 525ac02cfe)
+
+- first version: per port, the Steel Battalion controller's switches, gear lever, radio dial and lights (states from before it load with the controller as it is)
+
+## THRD v7 (2026-12-07, after 79104c1ed8)
+
+- NcThread.wait_irql: the IRQL a thread waited at when it waited at DISPATCH_LEVEL or above (NT's WaitIrql); the KPCR's drops to PASSIVE meanwhile so the idle loop runs DPCs (v6 states: 0, the IRQL stays on the CPU as before)
+- upgraded: v1..v6 states load
+
+## ARC v1 (2026-12-08, after 79104c1ed8)
+
+- first version: a Chihiro's media board, JVS I/O board, card reader and the base board's two controllers (an Xbox run's: one byte, none of them)

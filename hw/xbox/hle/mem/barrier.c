@@ -509,6 +509,11 @@ int hle_mem_stale_neighbour(uint32_t lo, uint32_t hi)
     return r;
 }
 
+bool hle_barrier_page_hot(uint32_t pa)
+{
+    return g_hot && (uint64_t)pa < g_ram && __atomic_load_n(&g_hot[pa >> 12], __ATOMIC_RELAXED);
+}
+
 uint32_t hle_barrier_frees(uint32_t pa, uint32_t len)
 {
     return hle_pagefree_count(&g_pf, pa, len);

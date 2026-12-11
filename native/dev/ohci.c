@@ -20,6 +20,10 @@
  */
 #include <stdio.h>
 #include "native/dev/usb.h"
+#include "native/arcade/baseboard.h"
+#include "native/arcade/chihiro.h"
+#include "native/arcade/jvs.h"
+#include "native/arcade/profiles.h"
 #include "native/core/irq.h"
 #include "native/core/mmio.h"
 #include "native/core/vm.h"
@@ -149,6 +153,7 @@ static bool g_trace; /* NC_TRACE_USB: every transfer but NAKed polls */
 static const unsigned k_port_map[4] = {3, 4, 1, 2};
 static NcUsbDev *g_pad_hub[4];
 static bool g_front_hub;
+static bool g_chihiro;                  /* a Chihiro's base board on the ports, no controllers */
 static bool g_ready;                    /* nc_dev_ohci_init done */
 static int g_early_mask = -1;           /* nc_dev_ohci_set_pads before it: the boot's */
 
@@ -816,6 +821,18 @@ void nc_dev_ohci_init(struct NcVm *vm)
     NcUsbDev *front = front_hub && players ? nc_usb_hub_new(4) : NULL;
     const char *voice = getenv("NC_VOICE");
     const char *mu = getenv("NC_MU");
+    g_chihiro = nc_chihiro_on();
+    if (g_chihiro) {
+        /* a Chihiro: its base board's two controllers on root ports 1 and 2,
+         * the players' controls behind the first (its JVS I/O board) */
+        const NcChihiroBootId *id = nc_chihiro_game();
+        const NcArcGame *g = id ? nc_arc_game_boot(id->game_id) : NULL;
+        nc_jvs_start(g);
+        o->dev[0] = nc_baseboard_jvs_new(vm);
+        o->dev[1] = nc_baseboard_serial_new();
+        mask = 0;
+        players = 0;
+    }
     for (unsigned p = 0; p < 4; p++) {
         g_pad_hub[p] = nc_usb_hub_new(3);
         nc_usb_hub_attach(g_pad_hub[p], 1, nc_xid_gamepad_new(p));
@@ -882,7 +899,7 @@ void nc_dev_ohci_set_pads(unsigned mask)
         pthread_mutex_unlock(&o->lock);
         return;
     }
-    if (g_front_hub) {
+    if (g_front_hub || g_chihiro) {
         pthread_mutex_unlock(&o->lock);
         return;
     }
@@ -930,8 +947,10 @@ bool nc_usb_state_save(NcBuf *b)
             continue;
         }
         nc_rec_put(b, &nc_rec_NcUsbDev, hub);
-        NcUsbHubState hs;
-        nc_usb_hub_state(hub, &hs);
+        NcUsbHubState hs = {0};
+        if (!g_chihiro) {
+            nc_usb_hub_state(hub, &hs);     /* a Chihiro's base board: no ports of its own */
+        }
         nc_rec_put(b, &nc_rec_NcUsbHubState, &hs);
         for (unsigned p = 1; p <= hs.nports; p++) {
             NcUsbDev *c = nc_usb_hub_child(hub, p);
@@ -984,21 +1003,22 @@ bool nc_usb_state_load(NcRd *r, unsigned v)
          * stored fields only (descriptors and callbacks stay) */
         NcUsbDev scratch;
         NcUsbHubState hs = {0};
+        NcUsbDev *const as_hub = g_chihiro ? NULL : hub;    /* a Chihiro's base board isn't one */
         nc_rec_get(r, &nc_rec_NcUsbDev, hub ? hub : &scratch, v);
         nc_rec_get(r, &nc_rec_NcUsbHubState, &hs, v);
         if (hs.nports > 4 || !dev_fits(hub ? hub : &scratch)) {
             pthread_mutex_unlock(&o->lock);
             return false;
         }
-        if (hub) {
-            nc_usb_hub_state_set(hub, &hs);
-        } else {
+        if (as_hub) {
+            nc_usb_hub_state_set(as_hub, &hs);
+        } else if (!hub) {
             /* unplugged since: the guest sees it go */
             o->port[i] = (o->port[i] & ~(PORT_CCS | PORT_PES | PORT_LSDA)) | PORT_CSC;
             changes++;
         }
         for (unsigned p = 1; p <= hs.nports; p++) {
-            NcUsbDev *c = hub ? nc_usb_hub_child(hub, p) : NULL;
+            NcUsbDev *c = as_hub ? nc_usb_hub_child(as_hub, p) : NULL;
             const bool had = nc_rd_u8(r);
             if (had) {
                 nc_rec_get(r, &nc_rec_NcUsbDev, c ? c : &scratch, v);
@@ -1007,8 +1027,8 @@ bool nc_usb_state_load(NcRd *r, unsigned v)
                     return false;
                 }
             }
-            if (hub && had != (c != NULL)) {
-                nc_usb_hub_port_changed(hub, p);    /* plugged in or out since */
+            if (as_hub && had != (c != NULL)) {
+                nc_usb_hub_port_changed(as_hub, p);     /* plugged in or out since */
                 changes++;
             }
         }

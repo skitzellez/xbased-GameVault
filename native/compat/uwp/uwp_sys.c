@@ -23,6 +23,8 @@
 
 #include <SDL3/SDL.h>
 
+#include "native/core/nc.h"
+
 #define UWP_OVERRIDE(name)                                                                                            \
     void *__imp_##name = (void *)uwp_##name;                                                                          \
     __asm__(".text\n.globl " #name "\n.p2align 4\n" #name ":\n\tjmp *__imp_" #name "(%rip)\n");
@@ -169,6 +171,40 @@ static bool g_started;
 void uwp_app_started(void)
 {
     g_started = true;
+}
+
+/* Windows.System.IMemoryManagerStatics */
+static const GUID k_iid_memstat = {0x5c6c279c, 0xd7ca, 0x4779, {0x91, 0x88, 0x40, 0x57, 0x21, 0x9c, 0xe6, 0x4c}};
+
+static Insp *mem_manager(void)
+{
+    static const wchar_t name[] = L"Windows.System.MemoryManager";
+    HSTRING_HEADER hh;
+    HSTRING hs;
+    Insp *f = NULL;
+    if (!g_started || FAILED(WindowsCreateStringReference(name, (UINT32)(sizeof(name) / sizeof(name[0]) - 1), &hh, &hs)) ||
+        FAILED(RoGetActivationFactory(hs, &k_iid_memstat, (void **)&f))) {
+        return NULL;
+    }
+    return f;
+}
+
+unsigned long long uwp_mem_limit(void)
+{
+    static UINT64 s_lim;
+    if (!s_lim) {
+        Insp *m = mem_manager();
+        if (m) {
+            /* get_AppMemoryUsage, get_AppMemoryUsageLimit, ... */
+            ((HRESULT(STDMETHODCALLTYPE *)(Insp *, UINT64 *))m->v->m[1])(m, &s_lim);
+            m->v->Release(m);
+        }
+        if (s_lim) {
+            nc_log("xbased-app", "memory: the app may use %llu MiB%s", (unsigned long long)(s_lim >> 20),
+                   s_lim < (2048ull << 20) ? " (Dev Home's App type: App, not Game)" : "");
+        }
+    }
+    return s_lim;
 }
 
 /* LocalState without the Windows Runtime: an app container's LOCALAPPDATA

@@ -23,6 +23,14 @@ int cc_lang(const Config *c);
 /* ... and its video flags: video=, else 480p */
 unsigned cc_video(const Config *c);
 
+/* A game's own video flags, each over the global ones (#593 widescreen,
+ * then 480p, 720p and 1080i): a flag's key in the game's file, NULL for a
+ * flag it can't have alone */
+const char *cc_video_key(unsigned bit);
+/* ... and the flags the game runs with: its whole video= (an older
+ * version's), else the global ones with its own each over them */
+unsigned cc_game_video(const Config *global, const Config *game);
+
 /* The EEPROM and the global settings made one: what changed in the EEPROM
  * since the app last wrote it (a title's setting, an editor's) taken into
  * the settings (saved), then the settings written to it. True when the

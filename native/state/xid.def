@@ -1,0 +1,14 @@
+/* The controllers (native/dev/xid.c): per port, whether it was a Steel
+ * Battalion controller, with where its system switches, gear lever and
+ * radio dial were and the lights the title last sent it. The title's copy
+ * of its last report is the state's: a load keeps the controller as that
+ * copy has it. */
+NC_SECTION(XID)
+
+NC_REC(NcXidState, 96)
+NC_F(NcXidState, sbc, BOOL, 4, 1, 0)
+NC_F(NcXidState, switches, U8, 4, 1, 0)
+NC_F(NcXidState, gear, I8, 4, 1, 0)
+NC_F(NcXidState, tuner, U8, 4, 1, 0)
+NC_F(NcXidState, lights, U8, 80, 1, 0)
+NC_END(NcXidState)

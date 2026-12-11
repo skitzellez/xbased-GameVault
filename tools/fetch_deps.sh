@@ -34,6 +34,8 @@ fetch spirv_reflect https://github.com/KhronosGroup/SPIRV-Reflect.git           
 fetch Vulkan-Headers https://github.com/KhronosGroup/Vulkan-Headers.git                       9a0f3099c8a9607a7c0f3127d8abfdc19a93e8c5
 fetch root/subprojects/nv2a_vsh_cpu https://github.com/xemu-project/nv2a_vsh_cpu.git         1115255708c10c4841b65dcd2223262e7a316598
 fetch libchdr       https://github.com/rtissera/libchdr.git                                  47d794151b2b64f6aba60304e6480f4f5a2bc24b
+fetch gdox          https://github.com/korzewarrior/gdox.git                                 0a957a0a051a2baa3d0965cac4493efdc21b2fe8
+fetch libusb        https://github.com/libusb/libusb.git                                     15a7ebb4d426c5ce196684347d2b7cafad862626
 
 # Zydis' own dependency
 if [ ! -f "$DEPS/zydis/dependencies/zycore/CMakeLists.txt" ]; then

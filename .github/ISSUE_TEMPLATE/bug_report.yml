@@ -1,0 +1,69 @@
+name: Bug report
+description: A game or xbased itself doesn't work as it should
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before you report a game, turn off its patches, cheats and widescreen options and set its frame rate back to Original, then try again. They change how the game itself runs and many games break with them. If the problem goes away with them off, it's the patch or the unlock, not a bug in xbased, and only a patch made for that game can fix it.
+  - type: checkboxes
+    id: clean
+    attributes:
+      label: Tried without patches
+      options:
+        - label: It still happens with every patch, cheat and widescreen option off and the frame rate on Original
+          required: true
+  - type: input
+    id: version
+    attributes:
+      label: xbased version
+      placeholder: "1.2.32"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Where you run it
+      options:
+        - Windows
+        - Linux
+        - Steam Deck
+        - Xbox Series X|S
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: CPU, GPU and driver version
+      description: Not needed on the Xbox.
+      placeholder: "Ryzen 5 5600, RTX 3060, driver 566.36"
+  - type: input
+    id: game
+    attributes:
+      label: Game and region
+      description: The name the dashboard shows for it.
+      placeholder: "Fable (USA, Europe)"
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: What you see, and what you expected instead. Screenshots and videos help a lot.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to get there
+      description: Where in the game it happens and what you do before it. A save or a savestate near that point helps too.
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        Drag xbased.log here, from the run where it happened. On Windows it's beside xbased.exe, on Linux and the Steam Deck in ~/.local/share/xbased/, and on the Xbox in the app's LocalState folder (the Device Portal's File explorer).
+    validations:
+      required: true
+  - type: input
+    id: before
+    attributes:
+      label: Did an older version run it fine?
+      placeholder: "1.2.29 was fine"

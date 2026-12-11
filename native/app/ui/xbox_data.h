@@ -20,6 +20,7 @@ typedef struct XdGame {
     int icon_w, icon_h;
     int64_t size;
     uint32_t disc_sig;      /* this disc (xd_read_game): another dump of it the same, a modified one not; 0 unknown */
+    bool foreign;           /* another machine's disc (a CD's list, a Dreamcast's GD-ROM): not a game here */
     /* the certificate's save signing keys: its own (+0xC0), and for each
      * alternate title ID (+0x5C) that title's (+0xD0); not in the library's
      * cache (xemu_import.c reads the disc again) */
@@ -29,9 +30,13 @@ typedef struct XdGame {
     uint8_t alt_keys[16][16];
 } XdGame;
 
-/* The game on an Xbox disc image (XISO, or a full dump's game partition).
- * False when it isn't one; the title is the file's name then. */
+/* The game on an Xbox disc image (XISO, or a full dump's game partition),
+ * or a Sega Chihiro's GD-ROM (.cue, .gdi, .chd: native/arcade, its title ID
+ * NC_ARC_TITLE_ID's). False when it isn't one; the title is the file's
+ * name then. */
 bool xd_read_game(const char *path, XdGame *g);
+/* g is a Chihiro game's */
+bool xd_is_arcade(const XdGame *g);
 void xd_free_game(XdGame *g);
 /* Every XBE's titles on a disc image (XISO, or a full dump's game partition; a 2-in-1 disc's games each have their
  * own, beside its menu's default.xbe): each XBE's own title and its alternate titles, with their save signing keys.
