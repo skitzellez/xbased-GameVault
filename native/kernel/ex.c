@@ -1267,16 +1267,13 @@ static bool chihiro_next(NcKernel *k, NcFrame *f, uint32_t routine, uint32_t pag
  * the core again, which boots the XBE the page names: on the
  * disc, on the hard disk (when it's there), or the dashboard a title asked
  * a page of (dashboard_page). */
-static uint64_t HalReturnToFirmware(NcKernel *k, NcFrame *f, const uint32_t *a)
+/* The launch data page names an XBE to boot (another of the disc's, one on the hard disk, or the dashboard for one
+ * of its pages): it goes to the relaunch file and the core stops to boot it; true when it did */
+static bool relaunch_page(NcKernel *k, NcFrame *f, uint32_t page)
 {
-    const uint32_t slot = data_va(k, "LaunchDataPage");
-    const uint32_t page = slot ? nc_vm_rd32(k->vm, slot) : 0;
     char xbe[LAUNCH_PATH_LEN] = "", host[512];
     bool go = false;
-    if (nc_chihiro_on() && chihiro_next(k, f, a[0], page)) {
-        return 0;
-    }
-    if (a[0] == 2 && page) {
+    if (page) {
         uint8_t *pg = nc_vm_host(k->vm, page);
         const bool named = nc_kernel_launch_xbe(pg, xbe, sizeof(xbe));
         go = dashboard_page(pg, xbe, sizeof(xbe)) ||
@@ -1299,9 +1296,23 @@ static uint64_t HalReturnToFirmware(NcKernel *k, NcFrame *f, const uint32_t *a)
             nc_mm_keep_drop(page);              /* it goes in the relaunch file */
             nc_mm_keep_save(k, g_av_saved);
             nc_kernel_request_stop(k, f, "relaunch into %s (launch type %u)", xbe, nc_vm_rd32(k->vm, page));
-            return 0;
+            return true;
         }
         nc_log("xbased-native", "relaunch: can't write %s", path);
+    }
+    return false;
+}
+
+static uint64_t HalReturnToFirmware(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    const uint32_t slot = data_va(k, "LaunchDataPage");
+    const uint32_t page = slot ? nc_vm_rd32(k->vm, slot) : 0;
+    char host[512];
+    if (nc_chihiro_on() && chihiro_next(k, f, a[0], page)) {
+        return 0;
+    }
+    if (a[0] == 2 && relaunch_page(k, f, page)) {
+        return 0;
     }
     char launch[LAUNCH_PATH_LEN + 1] = "";
     if (page) {
@@ -1356,6 +1367,21 @@ static uint64_t HalReadSMBusValue(NcKernel *k, NcFrame *f, const uint32_t *a)
 static uint64_t HalWriteSMBusValue(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     if ((a[0] & 0xFE) == 0x20 && a[1] == 0x02 && (a[3] & 0xC1u)) {
+        /* xbased for Game Vault: a reset (not a power off) with a launch data page set is a title going to the
+         * dashboard the hard way: Halo 2's Register New Account persists the dashboard's "new account" page, then
+         * resets the console through the SMC (Retro-Riot 12-10: back to the dash, xbased gone). The page's XBE
+         * boots, as after HalReturnToFirmware */
+        const uint32_t slot = data_va(k, "LaunchDataPage");
+        const uint32_t page = slot ? nc_vm_rd32(k->vm, slot) : 0;
+        /* (only a page asking the dashboard for one of its pages: a game's own page left from its start must not
+         * boot it again in place of quitting) */
+        if (!(a[3] & 0x80u) && page && !nc_chihiro_on() && nc_rd32(nc_vm_host(k->vm, page)) == LDT_LAUNCH_DASHBOARD) {
+            nc_log("xbased-native", "ex: the title resets the console with launch data (type %u): its XBE boots",
+                   nc_vm_rd32(k->vm, page));
+            if (relaunch_page(k, f, page)) {
+                return NC_STATUS_SUCCESS;
+            }
+        }
         k->quit = true;
         nc_kernel_request_stop(k, f, "title %s the console through the SMC",
                                a[3] & 0x80u ? "shut down" : "reset");
