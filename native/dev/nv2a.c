@@ -1149,6 +1149,7 @@ void nc_dev_nv2a_title_pace(uint32_t title_id, const char *name)
 {
     g_title_id = title_id;
     hle_kelvin_title(title_id, name);
+    hle_pb_title(title_id, name);
     g_own_pace = nc_dev_nv2a_title_pace_mode(title_id, name);
     if (g_own_pace) {
         nc_log("xbased-native", "nv2a: the frame rate stays %08x's own (%s): uncapped, its threads race",
@@ -1705,15 +1706,24 @@ void nc_dev_nv2a_init(void)
  * times this; a frame-locked title paced by vblanks then runs that much
  * faster unless the mod halves its steps. */
 static unsigned g_mode_hz = 60, g_vblank_mul = 1;
+static bool g_pal60_vblank;     /* a 50 Hz mode's vblank at 60 Hz (nc_dev_nv2a_pal60_vblank) */
 
 void nc_dev_nv2a_refresh(unsigned hz)
 {
     g_mode_hz = hz == 50 ? 50 : 60;
-    const uint64_t f = (hz == 50 ? 20000000ull : FRAME_NS) / g_vblank_mul;
+    const unsigned run = g_mode_hz == 50 && g_pal60_vblank ? 60 : g_mode_hz;
+    const uint64_t f = (run == 50 ? 20000000ull : FRAME_NS) / g_vblank_mul;
     if (__atomic_exchange_n(&g_frame_ns, f, __ATOMIC_RELAXED) != f) {
-        nc_log("xbased-native", "nv2a: vblank at %u Hz (the video mode%s)", g_mode_hz * g_vblank_mul,
+        nc_log("xbased-native", "nv2a: vblank at %u Hz (the video mode%s%s)", run * g_vblank_mul,
+               run != g_mode_hz ? " at 50 Hz, PAL-60's rate" : "",
                g_vblank_mul > 1 ? ", a mod's rate" : "");
     }
+}
+
+void nc_dev_nv2a_pal60_vblank(bool on)
+{
+    g_pal60_vblank = on;
+    nc_dev_nv2a_refresh(g_mode_hz);
 }
 
 /* A standard-definition or 480p mode's width by its timing (the AV mode's

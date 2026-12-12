@@ -78,6 +78,12 @@ static const HleQuirk k_quirks[] = {
     /* Dozen without options13 (the console's caps emulated on a GeForce,
      * 2026-12-03): SNK vs. Capcom at two thirds of its speed */
     { HLE_QUIRK_COPY_ALIGN, "copy_align", dozen },
+    /* Dozen on the Xbox Series X (2026-12-11): Halo's lake reflected black
+     * on its left half. Its sky is a 64x64 DXT1 cube whose faces 2 and 3
+     * sampled black at their full size and face 4 at a quarter of it; the
+     * same cube decoded samples whole, and desktop Dozen on a GeForce
+     * samples the DXT one right */
+    { HLE_QUIRK_CUBE_DXT, "cube_dxt", dozen },
 #endif
 };
 

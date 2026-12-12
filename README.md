@@ -140,9 +140,9 @@ feel like a console. You don't need a BIOS, an MCPX ROM or a hard disk image.
 
 | Platform | File | |
 |---|---|---|
-| **Windows** 10/11 (x64) | `xbased-1.3.2-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
-| **Linux** (x86-64) | `xbased-1.3.2-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
-| **Xbox** Series X\|S (Developer Mode) | `xbased-1.3.2-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
+| **Windows** 10/11 (x64) | `xbased-1.3.4-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
+| **Linux** (x86-64) | `xbased-1.3.4-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
+| **Xbox** Series X\|S (Developer Mode) | `xbased-1.3.4-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
 
 You can get all three from **[Releases](https://github.com/crazyriddler/xbased/releases/latest)**.
 
@@ -510,6 +510,17 @@ here thanks to them.
 - **[P1Login](https://github.com/P1Login)**, for testing on AMD hardware, for
   the logs and workarounds shared with other users, and for the help across
   many issues.
+- **[linkmendez](https://github.com/linkmendez)**,
+  **[RetroGamingX](https://github.com/RetroGamingX)**,
+  **[JasonFyre2k](https://github.com/JasonFyre2k)**,
+  **[osricen](https://github.com/osricen)**,
+  **[GoodWall533](https://github.com/GoodWall533)**,
+  **[Adad-G](https://github.com/Adad-G)**,
+  **[ehw](https://github.com/ehw)**,
+  **[Jakster-1](https://github.com/Jakster-1)** and
+  **[rizaumami](https://github.com/rizaumami)**, for reporting issues week
+  after week with their logs and pictures, trying the fixes and helping other
+  users in their threads.
 - Everyone who reports issues, tests games and shares saves and logs. That's
   how the games on the list got fixed.
 

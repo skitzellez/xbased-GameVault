@@ -1346,24 +1346,46 @@ static uint64_t MmSetAddressProtect(NcKernel *k, NcFrame *f, const uint32_t *a)
     return 0;
 }
 
+/* The GPU's instance memory pages in [pa, pa + len) D3D left back to RAM:
+ * the ones still kept from boot, no block's nor mapped (a state saved before
+ * D3D started by a build that kept only D3D's part may have them in use). */
+static void gpu_instance_give_back(NcKernel *k, uint32_t pa, uint32_t len)
+{
+    NcVm *vm = k->vm;
+    uint32_t back = 0;
+    for (uint32_t p = pa; p < pa + len; p += NC_PAGE) {
+        const uint32_t va = vm->rmap[p / NC_PAGE];
+        if (vm->page_used[p / NC_PAGE] == 1 && !contig_holding(NC_CONTIG_WINDOW | p) &&
+            !(va && vm->pte[va / NC_PAGE] == (p | NC_PTE_VALID))) {
+            nc_vm_free_phys(vm, p, NC_PAGE);
+            back += NC_PAGE;
+        }
+    }
+    nc_log("xbased-native", "mm: the GPU's instance memory: %u KiB at %08x back to RAM", back >> 10, pa);
+}
+
 /* MmClaimGpuInstanceMemory(NumberOfBytes, NumberOfPaddingBytes): the GPU's
  * instance memory sits at the top of RAM below a 64 KiB pad; the result is
- * the end of that block. */
+ * the end of that block. Its pages below the size claimed go back to RAM, as
+ * the console's kernel frees them (MAXULONG: the end asked for only). */
 static uint64_t MmClaimGpuInstanceMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     const uint32_t pad = NC_GPU_PAD;
     if (a[1]) {
         nc_vm_wr32(k->vm, a[1], pad);
     }
-    if (!g_gpu_instance_end) {
+    if (!g_gpu_instance_end && a[0] != UINT32_MAX) {
         g_gpu_instance_end = k->vm->ram_size - pad;
-        /* kept from boot (NC_GPU_TOP, kernel.c): only a larger block's rest */
+        /* kept from boot (NC_GPU_TOP, kernel.c): the rest freed, or a
+         * larger block's claimed */
         const uint32_t size = nc_align_up(a[0], NC_PAGE), kept = NC_GPU_TOP - pad;
         if (size > kept) {
             nc_vm_claim_phys(k->vm, g_gpu_instance_end - size, size - kept);
+        } else if (size < kept) {
+            gpu_instance_give_back(k, g_gpu_instance_end - kept, kept - size);
         }
     }
-    return NC_CONTIG_WINDOW | g_gpu_instance_end;
+    return NC_CONTIG_WINDOW | (k->vm->ram_size - pad);
 }
 
 /* MmMapIoSpace(PhysicalAddress, NumberOfBytes, ProtectType): device windows

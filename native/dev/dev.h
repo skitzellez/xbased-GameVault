@@ -17,6 +17,9 @@ void nc_dev_nv2a_set_ram(uint32_t bytes);
 uint64_t nc_dev_nv2a_vblanks(void);
 /* The video mode's refresh rate (50 or 60 Hz): the vblank clock's. */
 void nc_dev_nv2a_refresh(unsigned hz);
+/* A 50 Hz mode's vblank at 60 Hz from now on (native/kernel/ex.c: a PAL
+ * title kept off PAL-60's flag, run at 60 Hz all the same) */
+void nc_dev_nv2a_pal60_vblank(bool on);
 /* The video mode's frame buffer pitch and format (AvSetDisplayMode): the
  * push-buffer decoder's display size; fb, the frame buffer it shows (a title
  * drawing it with the CPU). */

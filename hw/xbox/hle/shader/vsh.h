@@ -73,6 +73,11 @@ typedef struct HleVshUse {
  * decode (then take it all). */
 bool hle_vsh_uses(const uint32_t *tokens, unsigned nslots, HleVshUse *u);
 
+/* Whether the program writes oB0 or oB1, the colours of the faces turned away
+ * (two-sided lighting, NV097_SET_LIGHT_TWO_SIDE_ENABLE); false when a slot
+ * does not decode. */
+bool hle_vsh_writes_back(const uint32_t *tokens, unsigned nslots);
+
 /* Parses nslots 4-dword instructions (stopping at the FINAL one) and writes
  * the GLSL into buf. pts: -1 for primitives drawn without points (the size
  * left out), else points, whose size where the program writes no oPts is

@@ -421,6 +421,10 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
      * blocks in groups of four slices), depth halving per level */
     bool vol = d.kind == HLE_RK_VOLUME;
     bool dxtd = (fi->flags & HLE_FI_DXT) && (vol || !g_hvk.caps.bc);
+#ifdef XBASED_DOZEN
+    /* HLE_QUIRK_CUBE_DXT: a DXT cube decoded too */
+    dxtd |= (fi->flags & HLE_FI_DXT) && d.kind == HLE_RK_CUBE && hle_quirk(HLE_QUIRK_CUBE_DXT);
+#endif
     /* A4R4G4B4 on a GPU without the 4444 formats: A8R8G8B8 as well (expand_4444),
      * a linear texture a linear one */
     bool x4444 = (d.fmt == HLE_XFMT_A4R4G4B4 || d.fmt == HLE_XFMT_LIN_A4R4G4B4) &&
@@ -898,9 +902,10 @@ uint32_t hle_res_land_alloc(uint32_t len)
     return off == HLE_ARENA_FULL ? 0 : off + 1;
 }
 
-void hle_res_rb_land(HleCmdReadback *rb, uint32_t fb, uint32_t len, uint64_t value, bool keep_hot)
+void hle_res_rb_land(HleCmdReadback *rb, uint32_t fb, uint32_t len, uint64_t value, bool keep_hot,
+                     uint32_t need_pa, uint32_t need_len)
 {
-    if (fb && hle_tl_land(value, fb - 1, rb->pa, len, keep_hot)) {
+    if (fb && hle_tl_land(value, fb - 1, rb->pa, len, keep_hot, need_pa, need_len)) {
         rb->fb = fb;
         rb->fb_len = len;
     }

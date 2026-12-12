@@ -55,7 +55,8 @@ void hle_res_upload(uint32_t id, uint32_t pa, uint32_t pitch, uint32_t n,
  * copy land at rb->pa once the GPU reaches value (keep_hot: vk/back.h
  * hle_tl_land). */
 uint32_t hle_res_rb_fb(uint32_t len);
-void hle_res_rb_land(HleCmdReadback *rb, uint32_t fb, uint32_t len, uint64_t value, bool keep_hot);
+void hle_res_rb_land(HleCmdReadback *rb, uint32_t fb, uint32_t len, uint64_t value, bool keep_hot,
+                     uint32_t need_pa, uint32_t need_len);
 /* len bytes of the landing buffer (the arena without one) for a packed
  * readback (HLE_RB_PACKED): its fb (offset + 1), 0 if there's no room;
  * reserved before the command's value is taken (hle_fe_next_value). */

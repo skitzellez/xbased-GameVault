@@ -288,7 +288,8 @@ static const char k_vs_tail[] =
     "  vTex0 = O[9]; vTex1 = O[10]; vTex2 = O[11]; vTex3 = O[12];\n"
     "  uint ft = (fl >> 8) & 255u;\n"
     "  vFog = fogw ? oFog.x : ft != 0u ? 0.0 : 1.0;\n"
-    "  gl_PointSize = max(oPts.x, 1.0) * float(max((pc.flags >> 16) & 255u, 1u)) * " HLE_POINT_AA_GLSL ";\n"
+    /* (the NV2A's 64-pixel point limit, vsh.c) */
+    "  gl_PointSize = clamp(oPts.x, 1.0, 63.875) * float(max((pc.flags >> 16) & 255u, 1u)) * " HLE_POINT_AA_GLSL ";\n"
     "  float w = oPos.w;\n"
     "  if (w == 0.0) w = 1.0;\n"
     "  if (isinf(w)) w = w > 0.0 ? uintBitsToFloat(0x5F800000u) : uintBitsToFloat(0xDF800000u);\n"
@@ -930,7 +931,8 @@ size_t hle_uber_fs_glsl(char *buf, size_t cap, unsigned set, unsigned depth, boo
         wb ? HLE_WBUF_STORE_GLSL :
         depth == 1 ? "  { float zo = uintBitsToFloat(pc.psc[18]) + uintBitsToFloat(pc.psc[19]) *\n"
         "        max(abs(dFdx(gl_FragCoord.z)), abs(dFdy(gl_FragCoord.z))) * 16777215.0;\n"
-        "    gl_FragDepth = clamp(floor(gl_FragCoord.z * 16777215.0 + zo) / 16777215.0, 0.0, 1.0); }\n" : "");
+        "    float zd = clamp(floor(gl_FragCoord.z * 16777215.0 + zo), 0.0, 16777215.0);\n"
+        HLE_D24_STEP_GLSL("zd", "gl_FragDepth") "  }\n" : "");
     return b.overflow ? 0 : b.len;
 }
 
@@ -970,12 +972,12 @@ bool hle_uber_vs_ok(const HleVshKey *k, const uint32_t *tokens, unsigned nslots)
 
 bool hle_uber_ps_ok(const HlePshKey *k)
 {
-    /* psh.c's text past this subset: the target's pixel, signed blending, point
-     * sprites, debug views */
+    /* psh.c's text past this subset: the target's pixel, signed blending, back
+     * colours, point sprites, debug views */
     if (k->compare & ~0xFFFFFu) {
         return false;
     }
-    if (k->fbfetch || k->sblend || k->wbuf > 1 || k->point_sprite || k->debug || k->fog > 4 ||
+    if (k->fbfetch || k->sblend || k->two_side || k->wbuf > 1 || k->point_sprite || k->debug || k->fog > 4 ||
         (k->alpha_test && k->alpha_func >= 8)) {
         return false;
     }

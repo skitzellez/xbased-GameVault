@@ -108,6 +108,9 @@ typedef struct HlePshKey {
                                            tex_zcol): the depth from its texels' A, R, G.
                                            Last, in what was padding (zero): the keys
                                            before it are the same bytes */
+    uint8_t two_side;                   /* two-sided lighting with a program writing oB0 /
+                                           oB1: the faces turned away read those for v0 /
+                                           v1 (vk/draw.c). In the last padding byte */
 } HlePshKey;
 /* The NV2A's dither into a 16-bit target, a 4x4 ordered pattern added below
  * the channels' step before the colour is rounded to it: m the step's

@@ -10,6 +10,7 @@
 #include "native/app/ui/cheat_text.h"
 #include "native/app/ui/input_map.h"
 #include "native/app/ui/sbc.h"
+#include "native/arcade/profiles.h"
 #include "native/app/mod_fit.h"
 #include "native/app/mod_jmp.h"
 #include "native/app/presets.h"
@@ -320,9 +321,9 @@ static void rows_ram(List *l)
  * ones need component) */
 static void rows_avpack(List *l)
 {
-    static const char *pv[] = {"hdtv", "standard", "svideo", "scart", "vga"};
-    static const char *pn[] = {"HDTV (component)", "Standard (composite)", "S-Video", "SCART (RGB)", "VGA"};
-    opt_choice(l, S_AVPACK, "avpack", pv, pn, 5, "hdtv");
+    static const char *pv[] = {"hdtv", "standard", "svideo", "scart"};
+    static const char *pn[] = {"HDTV (component)", "Standard (composite)", "S-Video", "SCART (RGB)"};
+    opt_choice(l, S_AVPACK, "avpack", pv, pn, 4, "hdtv");
 }
 
 /* The console's language: "auto" (the interface's, named) or one; a game's
@@ -571,7 +572,7 @@ void scr_settings(void)
         static const char *av[] = {"stereo", "5.1"};
         const char *an[] = {T(S_STEREO), T(S_SURROUND51)};
         opt_choice(&l, S_AUDIO_OUTPUT, "audio", av, an, 2, "stereo");
-        opt_int(&l, S_VOLUME, "volume", 0, 100, 5, 100, "%");
+        opt_int(&l, S_VOLUME, "volume", 0, 200, 5, 100, "%");
         opt_bool(&l, S_HRTF, "hrtf", true, false);
 #ifndef XBASED_UWP
         opt_bool(&l, S_MUTE_BG, "mutebg", true, false);
@@ -692,6 +693,9 @@ void scr_settings(void)
         opt_bool(&l, S_CLOCK_12H, "ui.clock12", false, false);
         opt_bool(&l, S_FAV_FIRST, "ui.favfirst", true, false);
         opt_bool(&l, S_LAST_FIRST, "ui.lastfirst", true, false);
+        if (dash_find_has_arcade()) {
+            opt_bool(&l, S_ARCADE_LAST, "ui.arcadelast", true, false);
+        }
         const char *dirs[16];
         const int nd = cfg_all(&D.global, "gamedir", dirs, 16);
         for (int i = 0; i < nd; i++) {
@@ -1082,6 +1086,7 @@ void scr_game_settings(void)
     switch (D.tab) {
     case 0:
         rows_video(&l);
+        opt_brightness(&l);     /* a game's alone (#692) */
         rows_display(&l);
         break;
     case 1: {
@@ -1090,7 +1095,7 @@ void scr_game_settings(void)
         static const char *av[] = {"stereo", "5.1"};
         const char *an[] = {T(S_STEREO), T(S_SURROUND51)};
         opt_choice(&l, S_AUDIO_OUTPUT, "audio", av, an, 2, "stereo");
-        opt_int(&l, S_VOLUME, "volume", 0, 100, 5, 100, "%");
+        opt_int(&l, S_VOLUME, "volume", 0, 200, 5, 100, "%");
         opt_bool(&l, S_HRTF, "hrtf", true, false);
 #ifndef XBASED_UWP
         opt_bool(&l, S_MUTE_BG, "mutebg", true, false);
@@ -2201,7 +2206,11 @@ void scr_remap(void)
     const bool wset = !hotkey && D.remap_set == 1, sset = !hotkey && D.remap_set == 2;
     const bool gset = !hotkey && D.remap_set == 3;     /* a light gun's */
     const int wk = wset ? D.remap_wheel : -1;
-    const char *what = hotkey ? T(im_hotkey_label(D.remap_target - 1000))
+    /* a Chihiro game's Back: its coin (jvs.c, #665) */
+    const bool coin = !hotkey && !sset && NC_ARC_IS_ID(dash_seen_title()) &&
+                      D.remap_target == (wset ? IW_BACK : gset ? IG_BACK : IM_BACK);
+    const char *what = coin     ? T(S_IN_BACK_COIN)
+                       : hotkey ? T(im_hotkey_label(D.remap_target - 1000))
                        : wset ? im_wheel_label(D.remap_target)
                        : sset ? sbc_input_label(D.remap_target)
                        : gset ? im_gun_label(D.remap_target)

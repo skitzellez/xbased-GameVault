@@ -3,7 +3,9 @@
  * XBASED_DEVCTL; a local tool drives it). Not in a release.
  *
  * A socket on 127.0.0.1 (XBASED_DEVCTL_PORT, 47860 by default; with
- * XBASED_DEVCTL_TOKEN set, a connection's first line is "auth <token>"): one
+ * XBASED_DEVCTL_TOKEN set, a connection's first line is "auth <token>"), or
+ * on every address with XBASED_DEVCTL_BIND=lan and a token (the Xbox's
+ * default, driven from the PC; files through the Device Portal): one
  * command a line, one JSON object a line back. The window's thread runs what
  * touches the window, the input and the pause (nc_devctl_tick); the guest's
  * CPU thread at each vblank the memory writes and the frozen values
@@ -50,6 +52,10 @@ void nc_devctl_tick(bool *paused, bool minimized);
 /* (win_main.c) the "mouse" command's: held 1 or 0 (-1 as it is), its move
  * and buttons, as a held mouse's */
 void nc_win_dev_mouse(float dx, float dy, uint32_t buttons, int held);
+/* (win_main.c) the "gun" command's: player 1's light gun pointed at x, y on
+ * the frame (-1..1, past it: off the screen) with the mouse's buttons down,
+ * as the mouse over the window would (on 0: the mouse's own again) */
+void nc_win_dev_gun(int on, float x, float y, uint32_t buttons);
 #endif
 
 #endif

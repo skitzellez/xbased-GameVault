@@ -48,7 +48,8 @@ typedef struct LandEnt {
     HleLandDone done;
     uint32_t token;
     bool keep_hot;                      /* ROWS, SWZ: its bytes on hot edge pages stay
-                                           (land_edges) */
+                                           (land_edges), */
+    uint32_t need_pa, need_len;         /* ... but for these (a new target's over it) */
 } LandEnt;
 static struct {
     HleMutex lock;
@@ -91,6 +92,24 @@ static void land_edges(const LandEnt *e, uint32_t epa[2], uint32_t elen[2])
     }
 }
 
+/* The guest's bytes [pa, pa + len) on a hot edge page back where a landing
+ * wrote, but for those of the new target it landed for (need): that one's
+ * first upload takes them (pb/pbdraw.c coh_land_over) */
+static void land_keep(const LandEnt *e, uint8_t *dst, uint32_t pa, uint32_t len, const uint8_t *keep)
+{
+    const uint32_t end = pa + len, nlo = e->need_pa, nhi = e->need_pa + e->need_len;
+    if (!e->need_len || nhi <= pa || nlo >= end) {
+        memcpy(dst + (pa - e->pa), keep, len);
+        return;
+    }
+    if (nlo > pa) {
+        memcpy(dst + (pa - e->pa), keep, nlo - pa);
+    }
+    if (nhi < end) {
+        memcpy(dst + (nhi - e->pa), keep + (nhi - pa), end - nhi);
+    }
+}
+
 /* One whose value land() went through already lands at once (its own
  * landings, older, are in) */
 static bool land_add(const LandEnt *e)
@@ -125,18 +144,20 @@ uint64_t hle_tl_land_oldest(void)
     return v;
 }
 
-bool hle_tl_land(uint64_t value, uint32_t arena_off, uint32_t pa, uint32_t len, bool keep_hot)
+bool hle_tl_land(uint64_t value, uint32_t arena_off, uint32_t pa, uint32_t len, bool keep_hot,
+                 uint32_t need_pa, uint32_t need_len)
 {
     const LandEnt e = { .value = value, .kind = LAND_ROWS, .off = arena_off, .pa = pa, .len = len,
-                        .keep_hot = keep_hot };
+                        .keep_hot = keep_hot, .need_pa = need_pa, .need_len = need_len };
     return land_add(&e);
 }
 
 bool hle_tl_land_swz(uint64_t value, uint32_t off, uint32_t pa, uint32_t w, uint32_t h, uint32_t bpp,
-                     HleLandDone done, uint32_t token, bool keep_hot)
+                     HleLandDone done, uint32_t token, bool keep_hot, uint32_t need_pa, uint32_t need_len)
 {
     const LandEnt e = { .value = value, .kind = LAND_SWZ, .off = off, .pa = pa, .len = w * h * bpp,
-                        .w = w, .h = h, .bpp = bpp, .done = done, .token = token, .keep_hot = keep_hot };
+                        .w = w, .h = h, .bpp = bpp, .done = done, .token = token, .keep_hot = keep_hot,
+                        .need_pa = need_pa, .need_len = need_len };
     return land_add(&e);
 }
 
@@ -256,7 +277,7 @@ static void land_one(const LandEnt *e)
         }
         for (unsigned k = 0; k < 2; k++) {
             if (elen[k]) {
-                memcpy(dst + (epa[k] - e->pa), keep[k], elen[k]);
+                land_keep(e, dst, epa[k], elen[k], keep[k]);
             }
         }
         landed = dst != NULL;

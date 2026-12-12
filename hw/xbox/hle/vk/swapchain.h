@@ -81,6 +81,10 @@ void hle_present_set_subframes(uint32_t n);
 void hle_present_set_vsync(int mode);
 /* The frame rate shown in the window's corner, 0 none (any thread). */
 void hle_present_set_osd(float fps);
+/* A game's brightness (#692), -50 to +50, 0 the picture as the game makes
+ * it: a gamma curve after the game's own ramp, black and white kept and the
+ * tones between them lifted or lowered (any thread; the next present). */
+void hle_present_set_brightness(int b);
 /* Fast forward on (#404): a >> in the picture's top right corner. */
 void hle_present_set_ff(bool on);
 /* Windows: the pictures drawn for the game's frame (vk/share.h, token: its

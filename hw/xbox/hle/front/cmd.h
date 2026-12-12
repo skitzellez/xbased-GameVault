@@ -50,9 +50,11 @@ typedef struct HleCmdZRead {
  * colour surface src (same size), which a pass wrote after dst's last
  * write. Each word a << 24 | r << 16 | g << 8 | b there is D24S8 depth << 8 |
  * stencil to the NV2A: dst's depth becomes the word's top 24 bits (the back
- * end skips it when dst is newer). */
+ * end skips it when dst is newer). stencil: the low byte alone, as the
+ * stencil, the depth as it is (pbdraw.c zalias). */
 typedef struct HleCmdZWrite {
     uint32_t dst, src;          /* object ids */
+    uint32_t stencil;
 } HleCmdZWrite;
 
 /* The video overlay (UpdateOverlay / EnableOverlay): on = 0 turns it off;

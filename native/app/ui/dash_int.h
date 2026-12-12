@@ -166,6 +166,9 @@ void opt_choice_avail(List *l, enum UiStr label, const char *key, const char *co
 void opt_next_game_default(const char *v);
 void opt_bool(List *l, enum UiStr label, const char *key, bool def, bool flag_style);
 void opt_int(List *l, enum UiStr label, const char *key, int lo, int hi, int step, int def, const char *unit);
+/* A game's brightness (#692), its Game settings' alone: -50 to +50 in 5s, 0
+ * (Original, nothing kept) the picture as the game makes it. */
+void opt_brightness(List *l);
 void opt_videoflag(List *l, enum UiStr label, unsigned bit);
 
 /* drawing helpers */
@@ -207,6 +210,8 @@ void scr_states(void);
 int dash_find_list(LibGame **out, int max);
 int dash_find_group(const LibGame *g);
 const char *dash_find_group_name(const LibGame *g);
+/* the library has Chihiro games (the row that puts them last shows then) */
+bool dash_find_has_arcade(void);
 const char *dash_find_desc(void);
 int dash_find_view(void);   /* 0 large covers, 1 small covers, 2 icons and names */
 void dash_find_next_view(void);

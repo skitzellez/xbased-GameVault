@@ -32,7 +32,7 @@ enum {
     RS_WIREFRAMEOFFSETENABLE = 80, RS_SOLIDOFFSETENABLE = 81,
     RS_FOGENABLE = 92, RS_FOGTABLEMODE = 93, RS_FOGSTART = 94, RS_FOGEND = 95,
     RS_FOGDENSITY = 96, RS_SPECULARENABLE = 103, RS_POINTSPRITEENABLE = 118,
-    RS_FOGCOLOR = 138, RS_ZENABLE = 143, RS_STENCILENABLE = 144, RS_STENCILFAIL = 145,
+    RS_FOGCOLOR = 138, RS_TWOSIDEDLIGHTING = 141, RS_ZENABLE = 143, RS_STENCILENABLE = 144, RS_STENCILFAIL = 145,
     RS_FRONTFACE = 146, RS_CULLMODE = 147, RS_SHADOWFUNC = 156,
     /* not D3D's: the NV2A's polygon modes and line width as pushed (vk/draw.c) */
     RS_NV_FRONTMODE = 160, RS_NV_BACKMODE = 161, RS_NV_LINEWIDTH = 162,
@@ -50,6 +50,7 @@ static struct {
     uint32_t w[KV_REGS / 32];           /* written (bit per register) */
     uint32_t sgen;                      /* bumped when one hle_kelvin_state reads may change */
     bool volumes_dark;                  /* the title's shadow volumes write no colour (hle_kelvin_title) */
+    bool swz_no_z;                      /* no depth test into swizzled targets (hle_kelvin_title) */
 } g_kv;
 
 static bool state_method(uint32_t m)
@@ -209,6 +210,7 @@ static const struct { uint16_t m, rs; } k_rs_map[] = {
      * shadow), SET_POINT_SMOOTH_ENABLE (point sprites) */
     { 0x1E6C, RS_SHADOWFUNC }, { 0x031C, RS_POINTSPRITEENABLE },
     { 0x0310, RS_DITHERENABLE },        /* SET_DITHER_ENABLE (vk/draw.c dither_mode) */
+    { 0x17C4, RS_TWOSIDEDLIGHTING },    /* SET_LIGHT_TWO_SIDE_ENABLE (vk/draw.c two_side) */
 };
 
 void hle_kelvin_state(HleCmdState *st)
@@ -314,6 +316,24 @@ void hle_kelvin_state(HleCmdState *st)
         (rs[RS_STENCILPASS] == 0x8507 || rs[RS_STENCILPASS] == 0x8508)) {
         rs[RS_COLORWRITEENABLE] = 0;
     }
+    /* Silent Scope 2 draws its scope's zoomed view into a 256 x 256
+     * swizzled texture over a linear depth surface of its own, tested
+     * LESSEQUAL and written, and clears that depth surface nowhere (no
+     * clear, no 2D fill, no CPU write; its memory is nothing else's): the
+     * scope's draws left the nearest depths of every place it had swept
+     * over, the scene behind them failed, and only its sky (ALWAYS, first)
+     * was left, a white disc (#640). The console shows the scene, so the
+     * depth doesn't carry over there. The scope's scene is drawn back to
+     * front and blended: without the test a frame is the one drawn over a
+     * fresh depth buffer (the same pixels after a load, and a clear each
+     * time the target is bound draws the same). Burnout 3's cube faces,
+     * Forza's, Fable's and XIII's swizzled passes depth test and clear
+     * theirs (Burnout 3's car reflects the sky in a tunnel without it):
+     * this title only. */
+    if (g_kv.swz_no_z && ((R(0x0208) >> 8) & 0xF) == 2) {   /* SET_SURFACE_FORMAT: TYPE SWIZZLE */
+        rs[RS_ZENABLE] = 0;
+        rs[RS_ZWRITEENABLE] = 0;
+    }
 }
 
 void hle_kelvin_title(uint32_t title_id, const char *name)
@@ -323,6 +343,9 @@ void hle_kelvin_title(uint32_t title_id, const char *name)
         low[i] = (char)(name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
     }
     g_kv.volumes_dark = title_id == 0x53450087u || strstr(low, "sonic riders") != NULL;
+    /* Silent Scope Complete's ss2.xbe (its launcher and the other two
+     * share the id 4B4E001A, each with its own name) */
+    g_kv.swz_no_z = title_id == 0x4B4E001Au && strcmp(low, "silent scope 2") == 0;
     g_kv.sgen++;
 }
 

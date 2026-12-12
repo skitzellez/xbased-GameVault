@@ -156,6 +156,11 @@ static void vis_rec_begin(VkCommandBuffer cb)
 }
 
 /* A draw inside the open pass while a test is open: its query starts. */
+bool hle_back_vis_open(void)
+{
+    return g_vis.active;
+}
+
 static void vis_draw(VkCommandBuffer cb)
 {
     if (!g_vis.active || g_vis.in_pass >= 0 || g_vis.nparts >= VIS_MAX_PARTS ||
@@ -2523,7 +2528,7 @@ static void cmd_zwrite(const HleCmdZWrite *c)
                       !(s->aspect & VK_IMAGE_ASPECT_COLOR_BIT) || s->texel_bytes != 4 ?
                       "not 32-bit colour" :
                       !(d->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? "not depth" :
-                      hle_zwrite_pass(cb_get(), g_back.cur, s, d);
+                      hle_zwrite_pass(cb_get(), g_back.cur, s, d, c->stencil != 0);
     if (why) {
         if (g_back.st.zread_skips++ < 8) {
             hle_log("xbased-hle-back", "zwrite %u -> %u skipped: %s", c->src, c->dst, why);
@@ -2533,8 +2538,8 @@ static void cmd_zwrite(const HleCmdZWrite *c)
     hle_surf_written(d);
     static unsigned s_logged;
     if (!s_logged++) {
-        hle_log("xbased-hle-back", "zwrite: colour surface %u's words as depth surface %u "
-                "(first logged)", c->src, c->dst);
+        hle_log("xbased-hle-back", "zwrite: colour surface %u's words as depth surface %u's %s "
+                "(first logged)", c->src, c->dst, c->stencil ? "stencil" : "depth");
     }
 }
 

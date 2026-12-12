@@ -438,27 +438,41 @@ static uint32_t *g_code_va;     /* per physical page: its VA | 1 while watched, 
 static uint8_t *g_code_hits;
 static uint64_t *g_code_t0;     /* ... the first of its hits within the window (ns) */
 
-static bool code_exec_va(NcKernel *k, uint32_t va)
+/* Phantasy Star Online runs the programs its server sends where it received
+ * them, in its heap, one after the other at the same address: the first
+ * one's translation ran for the next, returned the version the server had
+ * asked for in eax, and the title died at a write to that value + 0x330 on
+ * the way to the lobby (#658). Code a title put in its own memory outside
+ * the XBE is watched as the XBE's is. */
+enum { CODE_NOT, CODE_XBE, CODE_OWN };
+
+static int code_watch_kind(NcKernel *k, uint32_t va)
 {
     const uint32_t base = k->xbe_base;
     if (!base || nc_vm_phys(k->vm, base + 0x120) == UINT32_MAX) {
-        return false;
+        return CODE_NOT;
     }
     const uint32_t nsec = nc_vm_rd32(k->vm, base + 0x11C), secs = nc_vm_rd32(k->vm, base + 0x120);
+    bool in_xbe = false;
     for (uint32_t i = 0; i < nsec && i < 256; i++) {
         const uint32_t o = secs + i * 0x38;
         if (nc_vm_phys(k->vm, o + 0x0C) == UINT32_MAX) {
-            return false;
+            return CODE_NOT;
         }
         const uint32_t flags = nc_vm_rd32(k->vm, o), sva = nc_vm_rd32(k->vm, o + 4), size = nc_vm_rd32(k->vm, o + 8);
-        /* (not a writable one: the XDK's libraries keep their data beside
-         * their code there, D3D's and DSOUND's pages written all the time) */
-        if ((flags & HLE_XBE_SEC_EXECUTABLE) && !(flags & HLE_XBE_SEC_WRITABLE) &&
-            (uint64_t)va + NC_PAGE > sva && va < (uint64_t)sva + size) {
-            return true;
+        if ((uint64_t)va + NC_PAGE > sva && va < (uint64_t)sva + size) {
+            /* (not a writable one: the XDK's libraries keep their data
+             * beside their code there, D3D's and DSOUND's pages written all
+             * the time) */
+            if ((flags & HLE_XBE_SEC_EXECUTABLE) && !(flags & HLE_XBE_SEC_WRITABLE)) {
+                return CODE_XBE;
+            }
+            in_xbe = true;
         }
     }
-    return false;
+    const uint64_t image_end = nc_align_up(base + nc_vm_rd32(k->vm, base + 0x10C), NC_PAGE);
+    /* (the title's half of the address space: no stacks, no kernel) */
+    return !in_xbe && va < 0x80000000u && va >= image_end ? CODE_OWN : CODE_NOT;
 }
 
 static void core_code_page(void *opaque, uint32_t va)
@@ -478,11 +492,17 @@ static void core_code_page(void *opaque, uint32_t va)
         g_code_k = k;
     }
     const uint32_t pg = pa / NC_PAGE;
-    if (g_code_va[pg] == CODE_GIVEN_UP || !code_exec_va(k, va)) {
+    const int kind = g_code_va[pg] == CODE_GIVEN_UP ? CODE_NOT : code_watch_kind(k, va);
+    if (kind == CODE_NOT) {
         return;
     }
     g_code_va[pg] = (va & ~(NC_PAGE - 1)) | 1u;
-    hle_host_mem_test_and_clear(pa & ~(NC_PAGE - 1), NC_PAGE);
+    if (kind == CODE_XBE) {
+        hle_host_mem_test_and_clear(pa & ~(NC_PAGE - 1), NC_PAGE);
+    } else {
+        /* (that it was written kept: the GPU's trackers may hold its data) */
+        hle_host_mem_rearm(pa & ~(NC_PAGE - 1), NC_PAGE);
+    }
 }
 
 void nc_core_code_written(uint32_t pa)

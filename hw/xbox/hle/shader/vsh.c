@@ -527,6 +527,31 @@ static void zs_write(const Nv2aVshOperation *o, const int16_t *v, int16_t (*t)[4
     }
 }
 
+bool hle_vsh_writes_back(const uint32_t *tokens, unsigned nslots)
+{
+    for (unsigned s = 0; s < nslots && s < HLE_VSH_MAX_SLOTS; s++) {
+        Nv2aVshStep st;
+        memset(&st, 0, sizeof(st));
+        if (nv2a_vsh_parse_step(&st, tokens + 4 * s) != NV2AVPR_SUCCESS) {
+            return false;
+        }
+        const Nv2aVshOperation *op[2] = { &st.mac, &st.ilu };
+        for (unsigned u = 0; u < 2; u++) {
+            for (unsigned o = 0; op[u]->opcode != NV2AOP_NOP && o < 2; o++) {
+                const Nv2aVshOutput *w = &op[u]->outputs[o];
+                if (w->type == NV2ART_OUTPUT && w->writemask &&
+                    ((w->index & 15) == 7 || (w->index & 15) == 8)) {
+                    return true;
+                }
+            }
+        }
+        if (st.is_final) {
+            break;
+        }
+    }
+    return false;
+}
+
 bool hle_vsh_uses(const uint32_t *tokens, unsigned nslots, HleVshUse *u)
 {
     bool any = false;
@@ -677,8 +702,12 @@ static void tail(Buf *bp, const HleVshKey *k, bool fogw, bool carry, bool points
     }
     /* a point's size in the target's pixels, the console's on an
      * antialiased one (ff.h HLE_POINT_AA_GLSL); other primitives' texts as
-     * they were */
-    put(&b, points ? "  gl_PointSize = max(oPts.x, 1.0) * float(max((pc.flags >> 16) & 255u, 1u)) * "
+     * they were. The NV2A draws no point past 64 pixels (its 6.3 size,
+     * 63.875 at most, as ffhw.c's): PGR2's tree leaves ask for ~1320, so
+     * each covered the screen where the host has no limit of its own
+     * (Dozen's squares, #644) and came out far too big under NVIDIA's
+     * 2048 device pixels */
+    put(&b, points ? "  gl_PointSize = clamp(oPts.x, 1.0, 63.875) * float(max((pc.flags >> 16) & 255u, 1u)) * "
                      HLE_POINT_AA_GLSL ";\n"
                    : "  gl_PointSize = max(oPts.x, 1.0) * float(max((pc.flags >> 16) & 255u, 1u));\n");
     put(&b, /* screen space -> clip space (the NV2A rasterizer's subpixel

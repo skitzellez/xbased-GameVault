@@ -11,11 +11,16 @@
 #include "hw/xbox/hle/vk/retire.h"
 
 #define T (g_hvk.t)
-#define HLE_MAX_VK_SURF 256
+/* The decoder's objects (pb/pbdraw.c: MAX_OBJS targets, and the cubes' and
+ * mipmaps' on top) and the ones parked until the recording that used them
+ * is submitted. The loops go as far as the highest slot used so far
+ * (g_surf_top), so a game that never needs more pays for none of it. */
+#define HLE_MAX_VK_SURF 1024
 
 #define HLE_MAX_VIEW_RETIRE 128
 
 static HleVkSurf g_surf[HLE_MAX_VK_SURF];
+static unsigned g_surf_top;         /* one past the highest slot used */
 
 /* Lookup by id (several per draw): a hint by id (vk/idhint.h), set only
  * while that surface is live (unhint takes it away when it is parked or
@@ -211,7 +216,7 @@ static void destroy_now(HleVkSurf *s)
     if (s->cube_view) {
         T.vkDestroyImageView(g_hvk.dev, s->cube_view, NULL);
     }
-    for (unsigned i = 0; s->img && s->general && i < HLE_MAX_VK_SURF; i++) {
+    for (unsigned i = 0; s->img && s->general && i < g_surf_top; i++) {
         HleVkSurf *v = &g_surf[i];
         if (v->alive && v->d.parent == s->id && v->owner_img == s->img) {
             if (v->view) {                      /* last used before the owner was parked */
@@ -248,7 +253,7 @@ HleVkSurf *hle_surf_get(uint32_t id)
     if (hle_idhint_missed(&g_surf_hint, id)) {
         return NULL;
     }
-    for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+    for (unsigned i = 0; i < g_surf_top; i++) {
         if (surf_live(&g_surf[i], id)) {
             hle_idhint_set(&g_surf_hint, id, i + 1);
             return &g_surf[i];
@@ -322,6 +327,7 @@ static HleVkSurf *surf_new(const HleSurfDesc *d, uint32_t scale)
     for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
         if (!g_surf[i].alive) {
             s = &g_surf[i];
+            g_surf_top = MAX(g_surf_top, i + 1);
             memset(s, 0, sizeof(*s));
             s->alive = true;
             s->id = d->id;
@@ -369,7 +375,7 @@ static HleVkSurf *surf_new(const HleSurfDesc *d, uint32_t scale)
         /* what holds the table: live surfaces by size / format / kind */
         struct { uint32_t w, h, f, k, n; } hist[24];
         unsigned nh = 0, parked = 0;
-        for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+        for (unsigned i = 0; i < g_surf_top; i++) {
             const HleVkSurf *q = &g_surf[i];
             parked += q->destroy_after != 0;
             uint32_t k = q->d.parent ? 2 : q->general ? 1 : 0;
@@ -516,7 +522,7 @@ static void down_gone(const HleRetired *e, void *ctx);
 
 void hle_surf_stamp_parked(uint64_t value)
 {
-    for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+    for (unsigned i = 0; i < g_surf_top; i++) {
         if (g_surf[i].alive && g_surf[i].destroy_after == HLE_SURF_PARKED) {
             g_surf[i].destroy_after = value;
         }
@@ -531,7 +537,7 @@ void hle_surf_stamp_parked(uint64_t value)
 
 void hle_surf_reap(uint64_t completed)
 {
-    for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+    for (unsigned i = 0; i < g_surf_top; i++) {
         HleVkSurf *s = &g_surf[i];
         if (s->alive && s->destroy_after && s->destroy_after != HLE_SURF_PARKED &&
             s->destroy_after <= completed) {
@@ -690,11 +696,12 @@ void hle_surf_destroy_all(void)
     memset(g_down, 0, sizeof(g_down));
     hle_retire_stamp(&g_down_retire, 0);            /* (the device is idle: all of them) */
     hle_retire_reap(&g_down_retire, HLE_RETIRE_PARKED - 1, down_gone, NULL);
-    for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+    for (unsigned i = 0; i < g_surf_top; i++) {
         if (g_surf[i].alive) {
             destroy_now(&g_surf[i]);
         }
     }
+    g_surf_top = 0;
     for (unsigned i = 0; i < HLE_MAX_VIEW_RETIRE; i++) {
         if (g_vretire[i].v) {
             T.vkDestroyImageView(g_hvk.dev, g_vretire[i].v, NULL);

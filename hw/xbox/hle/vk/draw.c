@@ -59,7 +59,7 @@ enum {
     RS_LOCALVIEWER = 104, RS_COLORVERTEX = 105, RS_SPECULARMATERIALSOURCE = 110,
     RS_DIFFUSEMATERIALSOURCE = 111, RS_AMBIENTMATERIALSOURCE = 112,
     RS_EMISSIVEMATERIALSOURCE = 113, RS_POINTSPRITEENABLE = 118, RS_POINTSCALEENABLE = 119,
-    RS_VERTEXBLEND = 137,
+    RS_VERTEXBLEND = 137, RS_TWOSIDEDLIGHTING = 141,
     RS_NORMALIZENORMALS = 142, RS_FOGCOLOR = 138, RS_ZENABLE = 143, RS_STENCILENABLE = 144,
     RS_STENCILFAIL = 145, RS_FRONTFACE = 146, RS_CULLMODE = 147, RS_TEXTUREFACTOR = 148,
     RS_SHADOWFUNC = 156,
@@ -234,7 +234,8 @@ static struct {
     VkDescriptorPool fbpool[HLE_FRAMES];
     unsigned fbslot;
     struct { VkImageView rt; VkImageLayout rl; VkDescriptorSet set; } fblast;
-    struct { uint64_t hash; uint32_t nslots; uint32_t *tok; } prog[HLE_MAX_PROGS];
+    /* back: the program writes oB0 / oB1 (hle_vsh_writes_back) */
+    struct { uint64_t hash; uint32_t nslots; uint32_t *tok; bool back; } prog[HLE_MAX_PROGS];
     uint32_t nprog;
     int8_t vfmt[256];                   /* vertex-buffer support: 0 unknown, 1 yes, -1 no */
     uint64_t draws, pipe_fail, compiles, prog_draws, layout_skips;
@@ -1382,19 +1383,62 @@ static unsigned shadow_fmt(uint32_t id)
  * result's bits stored, the target's bright texels read as negative and
  * came out as garbage: Dead or Alive 2 Ultimate's palace floor, whose step
  * edges it draws with REVSUBTRACTSIGNED ONE / ONE, white and blue specks. */
-static unsigned signed_blend(const HleCmdState *s)
+static unsigned signed_eq(const HleCmdState *s)
 {
     uint32_t op = s->rs[RS_BLENDOP];
-    if (!g_hvk.caps.fbfetch || !s->rs[RS_ALPHABLENDENABLE] || (op != 0xF005 && op != 0xF006)) {
+    if (!s->rs[RS_ALPHABLENDENABLE] || (op != 0xF005 && op != 0xF006)) {
         return 0;
     }
     return op == 0xF006 ? 1 : 2;
+}
+
+static unsigned signed_blend(const HleCmdState *s)
+{
+    return g_hvk.caps.fbfetch ? signed_eq(s) : 0;
 }
 
 static bool is_colour_rt(uint32_t rt_id)
 {
     HleVkSurf *rt = hle_surf_get(rt_id);
     return rt && (rt->aspect & VK_IMAGE_ASPECT_COLOR_BIT);
+}
+
+static VkStencilOp stencil_op(uint32_t o);
+
+/* A signed blend the GPU's own blending does in two passes of the same
+ * triangles, ordered and whole for each pixel as the NV2A's: the output's
+ * positive part added (sblend 3 or 4 with ADD), then its negative part
+ * taken away (REVERSE_SUBTRACT), exact for 8-bit channels while the sum
+ * stays from 0 to 255 between them. The shader's own blend (subpassLoad)
+ * has no order between a draw's triangles over one pixel: Scaler counts its
+ * shadow volume's front and back faces (+1 and -1 from 128) into the
+ * stencil byte, the faces raced, and the counts came out +1 and -1 at
+ * random in a box round the character instead of the footprint on the
+ * ground (#682). Only draws writing neither depth nor stencil (each pass
+ * would test against the first's), with no stage sampling the target and
+ * no visibility test open (it would count the pixels twice). */
+static bool sblend_two_pass(const HleCmdDraw *c, const HleCmdState *s, uint32_t rt_id)
+{
+    const HleVkSurf *rt = rt_id ? hle_surf_get(rt_id) : NULL;
+    if (!rt || !(rt->aspect & VK_IMAGE_ASPECT_COLOR_BIT) ||
+        (rt->fmt != VK_FORMAT_B8G8R8A8_UNORM && rt->fmt != VK_FORMAT_R8G8B8A8_UNORM &&
+         rt->fmt != VK_FORMAT_R8_UNORM && rt->fmt != VK_FORMAT_R8G8_UNORM)) {
+        return false;
+    }
+    if (s->rs[RS_ZENABLE] && s->rs[RS_ZWRITEENABLE]) {
+        return false;
+    }
+    if (s->rs[RS_STENCILENABLE] && (s->rs[RS_STENCILWRITEMASK] & 0xFF) &&
+        (stencil_op(s->rs[RS_STENCILFAIL]) | stencil_op(s->rs[RS_STENCILZFAIL]) |
+         stencil_op(s->rs[RS_STENCILPASS])) != VK_STENCIL_OP_KEEP) {
+        return false;
+    }
+    for (unsigned st = 0; st < HLE_TSS_STAGES; st++) {
+        if (c->tex[st] == rt_id) {
+            return false;
+        }
+    }
+    return !hle_quirk(HLE_QUIRK_STATE_AFTER_PIPELINE) && !hle_back_vis_open();
 }
 
 /* A colour target a copy before the draw can stand for (hle_draw_snap): its
@@ -1470,7 +1514,7 @@ unsigned hle_draw_fb_stages(const HleCmdDraw *c, uint32_t rt_id)
     if (!g_hvk.caps.fbfetch || !rt_id || !g_dr.st_valid) {
         return 0;
     }
-    if (signed_blend(&g_dr.st)) {
+    if (signed_blend(&g_dr.st) && !sblend_two_pass(c, &g_dr.st, rt_id)) {
         return is_colour_rt(rt_id) ? 0x10 : 0;
     }
     if (!g_dr.st.psh) {
@@ -2387,9 +2431,22 @@ void hle_draw_cmd_vsh(const HleCmdVsh *c)
                 (unsigned long long)c->hash, g_dr.nprog, c->nslots);
         return;
     }
+    const uint32_t *tok = (const uint32_t *)(c + 1);
     g_dr.prog[g_dr.nprog].hash = c->hash;
     g_dr.prog[g_dr.nprog].nslots = c->nslots;
+    g_dr.prog[g_dr.nprog].back = !hle_ffhw_is(tok, c->nslots) && hle_vsh_writes_back(tok, c->nslots);
     g_dr.prog[g_dr.nprog++].tok = g_memdup2(c + 1, 16 * c->nslots);
+}
+
+/* the program writes the faces' back colours (hle_vsh_writes_back) */
+static bool prog_back(uint64_t hash)
+{
+    for (uint32_t i = 0; i < g_dr.nprog; i++) {
+        if (g_dr.prog[i].hash == hash) {
+            return g_dr.prog[i].back;
+        }
+    }
+    return false;
 }
 
 static const uint32_t *prog_find(uint64_t hash, uint32_t *nslots)
@@ -4955,7 +5012,14 @@ typedef struct UbWarmSet {
 static void ub_warm_one(const void *key, const uint32_t *tok, uint32_t ns, void *u)
 {
     UbWarmSet *w = u;
-    const PipeKey *kf = key;
+    /* a recorded key holds g_key_bytes, the part before vi where the device
+     * takes the vertex layout and the depth states at the draw: a whole key
+     * copied from it (uber_key, the set's) read past its end, a crash at boot
+     * when that end met the end of the heap's pages (Splinter Cell, #668) */
+    PipeKey full;
+    memset(&full, 0, sizeof(full));
+    memcpy(&full, key, g_key_bytes);
+    const PipeKey *kf = &full;
     if (!uber_key_ok(kf, tok, ns)) {
         return;
     }
@@ -6668,6 +6732,24 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
         k.pk.fog_abs = (s->rs[RS_FOGTABLEMODE] >> 8) & 1;
         k.pk.specular = s->rs[RS_SPECULARENABLE] != 0;
         k.pk.point_sprite = c->prim == 0 && s->rs[RS_POINTSPRITEENABLE] != 0;
+        /* Two-sided lighting (SET_LIGHT_TWO_SIDE_ENABLE): the faces turned
+         * away take the program's oB0 / oB1 for their colours, as the console
+         * draws them. Scaler counts its shadow volumes' faces into the frame
+         * that way, +1 in front (oD0) and -1 behind (oB0) through ADDSIGNED:
+         * with the front colour on both, every face added and the hero's
+         * shadow came out a pale patch (#682). Triangles of programs that
+         * write a back colour alone (points and lines face no way). */
+        k.pk.two_side = s->rs[RS_TWOSIDEDLIGHTING] && c->vsh &&
+                        (c->prim == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+                         c->prim == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+                         c->prim == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) && prog_back(c->vsh);
+        if (k.pk.two_side) {
+            static unsigned s_logged;
+            if (s_logged++ < 2) {
+                hle_log("xbased-hle-back", "two-sided lighting: program %llx's back colours "
+                        "on faces turned away", (unsigned long long)c->vsh);
+            }
+        }
         k.pk.out_bgra = rt && hle_surf_out_bgra(rt->fmt);
         for (unsigned st = 0; st < 4; st++) {
             k.pk.alpha_kill |= (c->tex[st] && s->tss[st][TSS_ALPHAKILL] != 0) << st;
@@ -7006,9 +7088,24 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
      * saturating: Midnight Club 3 counts its headlight volumes' front and back
      * faces into the alpha of a cleared light mask, so the faces in front of
      * the road cancel to 0 (an unsigned subtract clamps at 0 and the add then
-     * lights everything in front of the volume). The shader does the
-     * equation on the target's pixel (fbfetch), the blend is off. */
-    if (k.blend_en && (k.op == 0xF005 || k.op == 0xF006)) {
+     * lights everything in front of the volume). The GPU's own blending does
+     * it in two passes where it can (sblend_two_pass), else the shader does
+     * the equation on the target's pixel (fbfetch) with the blend off. */
+    unsigned two = 0;                   /* sblend_two_pass: the second pass's shader (sblend) */
+    if (k.blend_en && (k.op == 0xF005 || k.op == 0xF006) && signed_eq(s) &&
+        sblend_two_pass(c, s, rt_id)) {
+        /* first the output's part that raises the target: ADDSIGNED's
+         * positive, REVSUBTRACTSIGNED's negative */
+        k.ps.sblend = k.pk.sblend = (uint8_t)(k.op == 0xF006 ? 3 : 4);
+        two = k.op == 0xF006 ? 4 : 3;
+        static unsigned s_logged;
+        if (s_logged++ < 2) {
+            hle_log("xbased-hle-back", "signed blend equation %x: blended in two passes", k.op);
+        }
+        k.op = 0x8006;
+        k.src = k.dst = 1;              /* (ONE: any factors, as the console) */
+        g_dr.signed_blends++;
+    } else if (k.blend_en && (k.op == 0xF005 || k.op == 0xF006)) {
         unsigned sb = signed_blend(s);
         if (sb && rt && (rt->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
             k.blend_en = 0;
@@ -7268,14 +7365,30 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
         k.ds.zslope = bias ? zslope : 0.0f;
     }
 #endif
+    PipeKey k2;                         /* a signed blend's second pass (two) */
+    if (two) {
+        k2 = k;
+        k2.ps.sblend = k2.pk.sblend = (uint8_t)two;
+        k2.op = 0x800B;
+    }
     if (g_dry) {
         dry_note(&k);                   /* (the look-ahead: the key alone) */
+        if (two) {
+            dry_note(&k2);
+        }
         return;
     }
     bool pending;
     g_ub_draw_ok = g_ub.on && prog && s->psh && uber_vi_ok(c, ad, na);
     VkPipeline p = pipeline(&k, rt ? rt : ds, &pending);
     const int us = g_ub_slot;           /* (the interpreters': their config's slot) */
+    VkPipeline p2 = VK_NULL_HANDLE;
+    if (p && two) {
+        p2 = pipeline(&k2, rt ? rt : ds, &pending);
+        if (!p2) {
+            p = VK_NULL_HANDLE;         /* (both passes or none) */
+        }
+    }
 #ifdef XBASED_DEVCTL
     if (g_dc.on) {
         dc_rec(c, rt_id, ds_id, p ? (us >= 0 ? DC_INTERP : DC_OWN) : pending ? DC_PENDING : DC_FAILED,
@@ -7716,6 +7829,25 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
         }
         if (q >= 0) {
             T.vkCmdEndQuery(cb, g_probe.pool, (uint32_t)q);
+        }
+    }
+    if (p2 && !g_hle_gpucut) {
+        /* the signed blend's second pass (sblend_two_pass): the same
+         * triangles, the output's part that lowers the target */
+        T.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p2);
+        g_rec.pipe = p2;
+        g_dr.emits[EM_PIPE]++;
+        if (c->ib_off != UINT32_MAX) {
+            const bool restart = c->restart && g_hvk.caps.eds2;
+            if (restart) {
+                T.vkCmdSetPrimitiveRestartEnable(cb, VK_TRUE);
+            }
+            T.vkCmdDrawIndexed(cb, c->count, 1, c->ib_off / 2, (int32_t)vfirst, 0);
+            if (restart) {
+                T.vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+            }
+        } else {
+            T.vkCmdDraw(cb, c->count, 1, vfirst, 0);
         }
     }
     g_rec.valid = true;

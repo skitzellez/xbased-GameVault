@@ -1682,6 +1682,39 @@ static struct {
  * start (the last frame end or a flip since, whichever came later) */
 static int64_t g_fl_flip_ns, g_fl_every_ns, g_fl_end_ns, g_fl_work_ns;
 
+/* The titles held with the GPU a swap short of the frame before too (the
+ * test is otherwise the GPU through every frame but this one). Tony Hawk's
+ * Pro Skater 3 moves its world by the vblanks counted between its frames
+ * (its vblank callback's count, the last 4 averaged) and fills its push
+ * buffer until D3D waits for room, freed by the GPU's trap a little after
+ * each flip: its CPU then ends the frame some 0.05 ms before the GPU swaps
+ * the one before, and the hold went in one frame and not the next. Held, a
+ * frame began at the flip; unheld, the next began 1 ms later in the same
+ * vblank: steps of 2 and 0 vblanks, a judder at an even 60 fps (#645, its
+ * Foundry: 99 such pairs in 30 s; held this way too, 1). Every edition: the
+ * id and the certificate's title. */
+static uint32_t g_fl_lag;
+
+void hle_pb_title(uint32_t title_id, const char *name)
+{
+    static const struct {
+        uint32_t id;
+        const char *name;   /* in the certificate's title, any case (NULL: the id only) */
+    } k_lag[] = {
+        {0x41560004, "pro skater 3"},
+    };
+    char low[64] = "";
+    for (unsigned i = 0; name && name[i] && i < sizeof(low) - 1; i++) {
+        low[i] = (char)(name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
+    }
+    g_fl_lag = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(k_lag); i++) {
+        if (k_lag[i].id == title_id || (k_lag[i].name && strstr(low, k_lag[i].name))) {
+            g_fl_lag = 1;
+        }
+    }
+}
+
 /*
  * What a hold costs the display. The hold is for a CPU much quicker than
  * the display (the quick test, hle_pb_pushed), and costs nothing there: the
@@ -1994,8 +2027,8 @@ void hle_pb_pushed(uint32_t put)
     /* only with the GPU through every frame but this one (its swaps): held
      * while the GPU still drew the one before, the CPU's next frame waited
      * on it and the two no longer ran side by side (GTA San Andreas, its GPU
-     * the busier: 30 fps down to 20) */
-    const bool gpu_caught_up = (int32_t)(hle_pbd_frames_swapped() - (g_fl.ends - 1u)) >= 0;
+     * the busier: 30 fps down to 20; a swap short for the titles in g_fl_lag) */
+    const bool gpu_caught_up = (int32_t)(hle_pbd_frames_swapped() - (g_fl.ends - 1u - g_fl_lag)) >= 0;
     /* ... and only a CPU that makes a frame in under a quarter of the time between
      * flips: one nearer it (San Andreas' ~25 ms of 33), held to the flip,
      * finished its next frame past the flip after (20 fps). Once held, it

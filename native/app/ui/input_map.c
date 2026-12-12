@@ -839,6 +839,14 @@ static bool gun_title(uint32_t title_id)
     return title_id == 0x53450008u;
 }
 
+/* The games that take one light gun, player 1's, and pads in the other
+ * ports on automatic: Silent Scope Complete (Europe), whose menu says only
+ * one light gun can be used and calibrates it (#688) */
+static bool gun1_title(uint32_t title_id)
+{
+    return title_id == 0x4B4E001Au;
+}
+
 int im_kind_of(int game_set, int global_set, int player, bool device_is_wheel, uint32_t title_id)
 {
     if (game_set != IM_KIND_AUTO) {
@@ -847,7 +855,7 @@ int im_kind_of(int game_set, int global_set, int player, bool device_is_wheel, u
     if (player == 0 && sbc_title(title_id)) {
         return IM_KIND_SBC;
     }
-    if (gun_title(title_id)) {
+    if (gun_title(title_id) || (player == 0 && gun1_title(title_id))) {
         return IM_KIND_GUN;
     }
     if (global_set != IM_KIND_AUTO) {

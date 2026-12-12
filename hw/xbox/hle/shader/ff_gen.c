@@ -505,7 +505,7 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
         put(&b, HLE_WBUF_IN_GLSL);
     }
     put(&b, "layout(location = 0) out vec4 oColor;\n" HLE_NVPROJ_GLSL HLE_BORDER_WHITE_GLSL "%s", k->two_d ? HLE_UNSNAP_GLSL : "");
-    if (k->sblend || k->fbfetch) {
+    if (k->sblend == 1 || k->sblend == 2 || k->fbfetch) {
         put(&b, "layout(input_attachment_index = 0, set = 2, binding = 0) "
                 "uniform subpassInput uFb;\n");
     }
@@ -601,7 +601,14 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
             k_cmp[k->alpha_func]);
     }
     put(&b, "  oColor = %s;\n", k->out_bgra ? "cur.bgra" : "cur");
-    if (k->sblend) {
+    if (k->sblend >= 3) {
+        /* one pass of a signed blend the GPU blends (draw.c sblend_two_pass):
+         * the output as a two's-complement byte, its positive part (3) or
+         * its negative part's size (4) */
+        put(&b, "  { ivec4 sv = ivec4(floor(clamp(oColor, 0.0, 1.0) * 255.0 + 0.5));\n"
+        "    sv -= 256 * (sv >> 7);\n"
+        "    oColor = vec4(max(%ssv, ivec4(0))) / 255.0; }\n", k->sblend == 3 ? "" : "-");
+    } else if (k->sblend) {
         /* the NV2A's (draw.c signed_blend): the target's byte as it is, the
          * output's two's complement, from 0 to 255 */
         put(&b, "  { ivec4 sv = ivec4(floor(clamp(oColor, 0.0, 1.0) * 255.0 + 0.5));\n"

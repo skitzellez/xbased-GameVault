@@ -471,7 +471,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "layout(location = 4) in vec4 vTex2i;\n"
             "layout(location = 5) in vec4 vTex3i;\n"
             "layout(location = 6) in float vFog;\n"
-            "%s%s"
+            "%s%s%s"
             "layout(location = 0) out vec4 oColor;\n"
             "vec4 col(uint c) { return unpackUnorm4x8(c).zyxw; }\n"
             HLE_NVPROJ_GLSL
@@ -521,12 +521,17 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "}\n"
             "%s%s%s"
             "void main() {\n"
-            "  vec4 v0 = vDiffuse, v1 = vSpecular;\n"
+            "%s"
             "%s"
             "  vec4 vTex3 = %s;\n", interp, interp, k->wbuf ? HLE_WBUF_IN_GLSL : "",
-        k->fbfetch || k->sblend ?
+        k->fbfetch || k->sblend == 1 || k->sblend == 2 ?
             "layout(input_attachment_index = 0, set = 2, binding = 0) "
             "uniform subpassInput uFb;\n" : "",
+        /* two-sided lighting: the back colours the vertex stage writes (vsh.c) */
+        !k->two_side ? "" : k->flat ? "layout(location = 7) flat in vec4 vBack0;\n"
+                                      "layout(location = 8) flat in vec4 vBack1;\n"
+                                    : "layout(location = 7) in vec4 vBack0;\n"
+                                      "layout(location = 8) in vec4 vBack1;\n",
         /* a 2D draw's coordinates where the console reads them (ff.h): its shaders alone have the code */
         k->two_d ? HLE_UNSNAP_GLSL : "",
         /* a linear texture kept to its own size (ff.h HLE_NVRECT_GLSL): the stage fog.w names */
@@ -559,6 +564,8 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "  uvec4 c = uvec4(clamp(t, 0.0, 1.0) * 255.0 + 0.5);\n"
             "  return (((c.a << 24) | (c.r << 16) | (c.g << 8) | c.b) & mask) == (key & mask);\n"
             "}\n" : "",
+        k->two_side ? "  vec4 v0 = gl_FrontFacing ? vDiffuse : vBack0, v1 = gl_FrontFacing ? vSpecular : vBack1;\n"
+                    : "  vec4 v0 = vDiffuse, v1 = vSpecular;\n",
         k->two_d ? "  vec4 vTex0 = unsnap(vTex0i), vTex1 = unsnap(vTex1i), vTex2 = unsnap(vTex2i);\n"
                  : "  vec4 vTex0 = vTex0i, vTex1 = vTex1i, vTex2 = vTex2i;\n",
         k->point_sprite ? "vec4(gl_PointCoord, 1.0, 1.0)" : k->two_d ? "unsnap(vTex3i)" : "vTex3i");
@@ -840,7 +847,14 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
                                        "any(isinf(vTex2)) ? 1.0 : 0.0, 0.0, 1.0)" :
                       k->debug == 24 ? "sampc(2u, vec3(0.3, 0.5, 0.8))" : "outc";
     put(&b, "  oColor = %s;\n%s", dbg, k->out_bgra ? "  oColor = oColor.bgra;\n" : "");
-    if (k->sblend) {
+    if (k->sblend >= 3) {
+        /* one pass of a signed blend the GPU blends (draw.c sblend_two_pass):
+         * the output as a two's-complement byte, its positive part (3) or
+         * its negative part's size (4) */
+        put(&b, "  { ivec4 sv = ivec4(floor(clamp(oColor, 0.0, 1.0) * 255.0 + 0.5));\n"
+        "    sv -= 256 * (sv >> 7);\n"
+        "    oColor = vec4(max(%ssv, ivec4(0))) / 255.0; }\n", k->sblend == 3 ? "" : "-");
+    } else if (k->sblend) {
         /* the NV2A's (draw.c signed_blend): the target's byte as it is, the
          * output's two's complement, from 0 to 255 */
         put(&b, "  { ivec4 sv = ivec4(floor(clamp(oColor, 0.0, 1.0) * 255.0 + 0.5));\n"
@@ -851,7 +865,8 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
     put(&b, "%s}\n", k->wbuf ? HLE_WBUF_STORE_GLSL :
         k->vol & HLE_PSH_ZCUT ? "  { float zo = uintBitsToFloat(pc.psc[18]) + uintBitsToFloat(pc.psc[19]) *\n"
         "        max(abs(dFdx(gl_FragCoord.z)), abs(dFdy(gl_FragCoord.z))) * 16777215.0;\n"
-        "    gl_FragDepth = clamp(floor(gl_FragCoord.z * 16777215.0 + zo) / 16777215.0, 0.0, 1.0); }\n" : "");
+        "    float zd = clamp(floor(gl_FragCoord.z * 16777215.0 + zo), 0.0, 16777215.0);\n"
+        HLE_D24_STEP_GLSL("zd", "gl_FragDepth") "  }\n" : "");
     if (unsupported) {
         *unsupported = unsup;
     }

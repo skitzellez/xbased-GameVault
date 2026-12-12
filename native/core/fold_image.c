@@ -366,13 +366,53 @@ static bool dir_readable(const char *dir)
     return d != NULL;
 }
 
+#ifdef _WIN32
+/* The path of h's file on a drive letter, where the system won't say the
+ * drive: the Xbox app's sandbox refuses it (ERROR_ACCESS_DENIED for
+ * VOLUME_NAME_DOS) but gives the path on the volume, and a game folder in
+ * its LocalState never booted. The drive whose same path opens this very
+ * file (its volume and file ID). 0: none. */
+static DWORD drive_path(HANDLE h, char *out, size_t cap)
+{
+    char rest[MAX_PATH * 4];
+    FILE_ID_INFO a, b;
+    const DWORD n = GetFinalPathNameByHandleA(h, rest, sizeof(rest), VOLUME_NAME_NONE);
+    if (!n || n >= sizeof(rest) || rest[0] != '\\' ||
+        !GetFileInformationByHandleEx(h, FileIdInfo, &a, sizeof(a))) {
+        return 0;
+    }
+    for (char d = 'A'; d <= 'Z'; d++) {
+        const int m = snprintf(out, cap, "%c:%s", d, rest);
+        if (m <= 0 || (size_t)m >= cap) {
+            return 0;
+        }
+        HANDLE t = CreateFileA(out, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (t == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+        const bool same = GetFileInformationByHandleEx(t, FileIdInfo, &b, sizeof(b)) &&
+                          a.VolumeSerialNumber == b.VolumeSerialNumber &&
+                          !memcmp(&a.FileId, &b.FileId, sizeof(a.FileId));
+        CloseHandle(t);
+        if (same) {
+            return (DWORD)m;
+        }
+    }
+    return 0;
+}
+#endif
+
 /* An open file's path, from the descriptor */
 static bool fd_path_os(int fd, char *out, size_t cap)
 {
 #ifdef _WIN32
     HANDLE h = (HANDLE)_get_osfhandle(fd);
     char p[MAX_PATH * 4];
-    const DWORD n = h != INVALID_HANDLE_VALUE ? GetFinalPathNameByHandleA(h, p, sizeof(p), 0) : 0;
+    DWORD n = h != INVALID_HANDLE_VALUE ? GetFinalPathNameByHandleA(h, p, sizeof(p), 0) : 0;
+    if ((!n || n >= sizeof(p)) && h != INVALID_HANDLE_VALUE) {
+        n = drive_path(h, p, sizeof(p));
+    }
     if (!n || n >= sizeof(p)) {
         return false;
     }

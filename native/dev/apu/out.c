@@ -260,10 +260,11 @@ int apu_out_open(int capacity_bytes, int samples, pthread_cond_t *wake)
     return samples * OUT_FRAME_BYTES;
 }
 
-/* The output's gain (0-1, the front end's volume), before or after it opens. */
+/* The output's gain (0-2, the front end's volume: over 1 boosts a quiet
+ * game, #673), before or after it opens. */
 void nc_audio_set_volume(float v)
 {
-    g_volume = v < 0 ? 0 : v > 1 ? 1 : v;
+    g_volume = v < 0 ? 0 : v > 2 ? 2 : v;
     if (g_sdl) {
         SDL_SetAudioStreamGain(g_sdl, g_volume);
     }

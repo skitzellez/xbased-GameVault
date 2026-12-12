@@ -145,7 +145,10 @@ typedef struct HleFfPsKey {
                                          pixel (uFb, set 2) as its byte is and the
                                          output as a two's-complement one, 1 dst + src
                                          (ADDSIGNED), 2 dst - src (REVSUBTRACTSIGNED),
-                                         from 0 to 255 (draw.c signed_blend) */
+                                         from 0 to 255 (draw.c signed_blend); or one of
+                                         the two passes the GPU blends, no uFb: the
+                                         output's positive part 3, its negative part's
+                                         size 4 (draw.c sblend_two_pass) */
     uint8_t fbfetch;                  /* stages (bits) whose texture is the colour target:
                                          its pixel as the earlier draws left it (uFb),
                                          as the NV2A's texture unit reads the memory
@@ -299,6 +302,20 @@ static inline const char *hle_push_glsl(void)
 #define HLE_ZNORM_GLSL(z, out) \
     "  precise float " out " = " z " * pc.zscale + " z " * (pc.zscale == uintBitsToFloat(0x33800000u) ||\n" \
     "      pc.zscale == uintBitsToFloat(0x37800000u) ? pc.zscale * pc.zscale : 0.0);\n"
+/* A 24-bit depth step `d` (a float holding an integer 0..2^24 - 1) as the
+ * float the buffer holds for it, d / (2^24 - 1) rounded once, as the CPU
+ * converts a clear (pb/pbdraw.c clear). A shader's division may be 2.5 ulp
+ * off, and the drivers multiply by the rounded reciprocal: below 1 an ulp
+ * is a whole step, and 2^24 - 2 came out 1.0, level with a far clear
+ * (Super Monkey Ball Deluxe's movies, LESS over a buffer cleared to the far
+ * plane, black wherever the depth cut ran: AMD, #458). d 2^-24 is exact,
+ * and so is its 2^-24th (the exponent moved: no product to fold); their sum
+ * is the quotient to within 2^-48 of it, under it, rounded once, and ties
+ * only at a power of two, where the quotient is past the tie: an ulp up. */
+#define HLE_D24_STEP_GLSL(d, out) \
+    "    { precise float zq = " d " * uintBitsToFloat(0x33800000u);\n" \
+    "      precise float zr = zq + uintBitsToFloat(max(floatBitsToUint(zq), 0x0C000000u) - 0x0C000000u);\n" \
+    "      " out " = bitCount(uint(" d ")) == 1u ? uintBitsToFloat(floatBitsToUint(zr) + 1u) : zr; }\n"
 /* The clip z `out` whose division by w gives zn back: zn * w alone rounds,
  * and so does the rasterizer's division, and near the far plane a float
  * step is the 24-bit buffer's own step, so a depth could land a step or

@@ -20,9 +20,12 @@
 #include <cstdio>
 
 #include "native/compat/uwp/uwp.h"
+#endif
 
-/* Media Foundation looked up, not imported (an app that loads where a DLL of
- * it is missing, the songs then left as they are) */
+/* Media Foundation looked up, not imported: Windows N and KN editions and
+ * installs without the Media Feature Pack have no mf.dll, mfplat.dll or
+ * mfreadwrite.dll, and an import of them stops xbased before it starts. There
+ * the songs are left as they are. */
 namespace mfdyn {
 typedef HRESULT(STDAPICALLTYPE *StartupFn)(ULONG, DWORD);
 typedef HRESULT(STDAPICALLTYPE *ShutdownFn)(void);
@@ -62,7 +65,6 @@ bool load()
 #define MFCreateSourceReaderFromURL mfdyn::reader
 #define MFCreateSinkWriterFromURL mfdyn::writer
 #define MFTranscodeGetAudioOutputAvailableTypes mfdyn::types
-#endif
 
 namespace {
 
@@ -117,9 +119,7 @@ IMFMediaType *wma_type()
     return best;
 }
 
-#ifdef XBASED_UWP
 bool encode(const char *src, const char *dst, uint32_t *ms);
-#endif
 
 }  // namespace
 
@@ -153,11 +153,16 @@ extern "C" bool st_encode_wma(const char *src, const char *dst, uint32_t *ms)
     return ok;
 }
 
-namespace {
-bool encode(const char *src, const char *dst, uint32_t *ms)
 #else
 extern "C" bool st_encode_wma(const char *src, const char *dst, uint32_t *ms)
+{
+    *ms = 0;
+    return mfdyn::load() && encode(src, dst, ms);
+}
 #endif
+
+namespace {
+bool encode(const char *src, const char *dst, uint32_t *ms)
 {
     wchar_t wsrc[1100], wdst[1100];
     if (!wide(src, wsrc, 1100) || !wide(dst, wdst, 1100)) {
@@ -254,7 +259,5 @@ done:
     }
     return ok;
 }
-#ifdef XBASED_UWP
 }  // namespace
-#endif
 #endif

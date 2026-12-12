@@ -25,7 +25,7 @@
  *   mu=0|1           a memory unit in player 1's controller, its files the
  *                    data folder's mu (#533)
  *   video=FLAGS      the console's video settings (XC_VIDEO_FLAGS, hex)
- *   avpack=hdtv|standard|svideo|scart|vga   its AV cable
+ *   avpack=hdtv|standard|svideo|scart   its AV cable
  *   hrtf=0|1         the 3D voices' HRTF filters (1, the default)
  *   pal60=0|1        PAL titles at 60 Hz (1, the default: PAL-60 on) or 50
  *   lang=N           its language (XC_LANGUAGE: 1 English ... 9 Portuguese)

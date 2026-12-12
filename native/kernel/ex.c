@@ -238,25 +238,38 @@ static const uint32_t k_eeprom_keys[][2][5] = {
     {{0x85F9E51A, 0xE04613D2, 0x6D86A50C, 0x77C32E3C, 0x4BD717A4},     /* debug */
      {0x5D7A9C6B, 0xE1922BEB, 0xB82CCDBC, 0x3137AB34, 0x486B52B3}},
 };
+/* The certificate key of the retail BIOS, by its HMAC midstates as well: the
+ * same on every retail console (saves on a memory unit and system link go
+ * between all revisions, and both are keyed from it). */
+static const uint32_t k_cert_key[2][5] = {
+    {0x432B4992, 0x3BAB3F8D, 0x45A301C7, 0x256B055B, 0xAB7BAF97},
+    {0xF380693E, 0x98ED4F6E, 0x739B79F9, 0x4A5FFC10, 0xC443D3B3},
+};
 static void eeprom_store(void);
 static uint8_t g_sec[0x30];             /* the section decrypted */
 static bool g_sec_plain;                /* kept in the clear (an image from before) */
 static unsigned g_sec_key;              /* the k_eeprom_keys entry it's under */
 
-static void sec_hmac(unsigned key, const uint8_t *data, size_t len, uint8_t out[20])
+/* HMAC-SHA1 under a key known by its midstates (inner, outer). */
+static void mid_hmac(const uint32_t mid[2][5], const uint8_t *data, size_t len, uint8_t out[20])
 {
     NcSha1 s;
     nc_sha1_init(&s);
-    memcpy(s.h, k_eeprom_keys[key][0], sizeof(s.h));
+    memcpy(s.h, mid[0], sizeof(s.h));
     s.len = 64;                         /* the key's inner block, done */
     nc_sha1_update(&s, data, len);
     uint8_t inner[20];
     nc_sha1_final(&s, inner);
     nc_sha1_init(&s);
-    memcpy(s.h, k_eeprom_keys[key][1], sizeof(s.h));
+    memcpy(s.h, mid[1], sizeof(s.h));
     s.len = 64;
     nc_sha1_update(&s, inner, sizeof(inner));
     nc_sha1_final(&s, out);
+}
+
+static void sec_hmac(unsigned key, const uint8_t *data, size_t len, uint8_t out[20])
+{
+    mid_hmac(k_eeprom_keys[key], data, len, out);
 }
 
 /* g_sec into the image, encrypted (its hash made anew). */
@@ -457,7 +470,17 @@ static void eeprom_sync_record(void)
  * by KeTickCount, sleeping 40 ms less 0.83 of the frame's ms, ~41 ms a frame
  * against 40 ms of two vblanks: one frame in 12 to 15 was a vblank late (60
  * ms, 24.2 fps; turning the camera, a judder). Without it, it waits for the
- * vblanks: every frame 40.0 ms apart. */
+ * vblanks: every frame 40.0 ms apart.
+ *
+ * With PAL-60 on, their 50 Hz mode's vblank comes at 60 Hz
+ * (nc_dev_nv2a_pal60_vblank), as PAL-60 runs the PAL titles that take it.
+ * 25 fps can't be shown evenly on a 60 Hz display, a frame two refreshes
+ * and the next three: on the Xbox Series X Halo juddered at Original, its
+ * input late, while Up to 30 was smooth. Halo's PAL release steps its game
+ * once a frame by NTSC's 1/30 s: at 25 fps it runs at five sixths of its
+ * speed (the assault rifle 12.5 rounds a second, 15 at 30 fps; every
+ * counter of the game's 25.7 a second against 30.7), at 30 fps at the
+ * speed of its NTSC release. PAL-60 off keeps the PAL console's 25 fps. */
 static bool title_pal50(uint32_t title_id)
 {
     return title_id == 0x4D530004u;     /* Halo: Combat Evolved */
@@ -532,8 +555,9 @@ static uint8_t *eeprom(NcKernel *k)
             const uint32_t v = nc_rd32(g_eeprom + 0x94);
             nc_wr32(g_eeprom + 0x94, pal60 ? v | NC_VIDEO_PAL60 : v & ~NC_VIDEO_PAL60);
             if (g_pal60 && !pal60) {
-                nc_log("xbased-native", "ex: PAL-60 off for %08x: it stays at 50 Hz and paces itself by the flag",
-                       k->title_id);
+                nc_log("xbased-native", "ex: PAL-60's flag off for %08x (it paces itself by it), its 50 Hz "
+                       "mode's vblank at 60 Hz", k->title_id);
+                nc_dev_nv2a_pal60_vblank(true);
             }
         }
         if (title_no_widescreen(k->title_id) && (nc_rd32(g_eeprom + 0x94) & NC_VIDEO_WIDESCREEN)) {
@@ -1505,6 +1529,23 @@ void nc_kernel_title_loaded(NcKernel *k, const NcDisc *disc, const NcDiscFile *x
     k->game_regions = region;
     k->game_region = region & 1 ? 1 : region & 2 ? 2 : region & 4 ? 4 : 1;
     k->title_id = cert_ok && nc_vm_phys(k->vm, cert + 0x0B) != UINT32_MAX ? nc_vm_rd32(k->vm, cert + 0x08) : 0;
+
+    /* XboxLANKey: HMAC-SHA1(the certificate key, the certificate's LAN key at
+     * 0xB0), its first 16 bytes, as the console's kernel sets it for each
+     * title it starts. System link's key exchange starts from it: left zero,
+     * only other xbased consoles answered a game's search, never xemu or a
+     * console over XLink Kai (#642). XboxSignatureKey stays as it was (the
+     * saves made so far are signed under it). */
+    const uint32_t lan_va = data_va(k, "XboxLANKey");
+    if (lan_va && cert_ok && nc_vm_phys(k->vm, cert + 0xBF) != UINT32_MAX) {
+        uint8_t lan[16], d[20];
+        for (unsigned i = 0; i < sizeof(lan); i += 4) {
+            const uint32_t w = nc_vm_rd32(k->vm, cert + 0xB0 + i);
+            memcpy(lan + i, &w, 4);
+        }
+        mid_hmac(k_cert_key, lan, sizeof(lan), d);
+        memcpy(nc_vm_host(k->vm, lan_va), d, 16);
+    }
 
     /* XeImageFileName: ANSI_STRING { Length, MaximumLength, Buffer }. */
     const char *path = k->image_path[0] ? k->image_path : "\\Device\\CdRom0\\default.xbe";

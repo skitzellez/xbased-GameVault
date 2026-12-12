@@ -111,8 +111,12 @@ bool hle_overlay_key_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *frame, u
  * words (HleCmdZRead), outside a pass; slot: the frame's command buffer.
  * NULL = done, else why not. */
 /* HLE_OP_ZWRITE: colour surface src's words as depth surface dst's depth
- * (outside a render pass); NULL, or why it was skipped. */
-const char *hle_zwrite_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, HleVkSurf *dst);
+ * (outside a render pass), or (stencil_only) their low bytes as its stencil
+ * alone; NULL, or why it was skipped. */
+/* a visibility test (occlusion query) is open (vk/draw.c sblend_two_pass) */
+bool hle_back_vis_open(void);
+const char *hle_zwrite_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, HleVkSurf *dst,
+                            bool stencil_only);
 const char *hle_zread_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, HleVkSurf *dst,
                            const uint8_t map[4]);
 /* zread.c: colour surface src (SHADER_READ_ONLY after) at guest resolution

@@ -38,6 +38,10 @@ void hle_pb_frame_flipped(void);
  * frame (the frames swapped counting it) shown, swapped (its
  * FLIP_INCREMENT_WRITE decoded) at swap_ns: what a hold cost (pbmode.c) */
 void hle_pb_frame_shown(uint32_t frame, int64_t swap_ns);
+/* The title that boots (native/dev/nv2a.c nc_dev_nv2a_title_pace): its id
+ * and its certificate's title, for what the frame latency hold does
+ * differently for it (pbmode.c). */
+void hle_pb_title(uint32_t title_id, const char *name);
 /* The guest is writing DMA_PUT = put (its vCPU thread), before the register
  * holds it: the report scout reads what it pushed (mem/barrier.h
  * hle_barrier_report_pushed) before the decoder can. */

@@ -555,6 +555,9 @@ static uint8_t *irql(NcKernel *k);
  * DPC) and the flip hasn't come meanwhile. */
 void nc_ke_frame_take(NcKernel *k)
 {
+    if (!__atomic_load_n(&g_frame_req, __ATOMIC_RELAXED)) {
+        return;
+    }
     const uint32_t req = __atomic_exchange_n(&g_frame_req, 0u, __ATOMIC_ACQ_REL);
     if (!req) {
         return;

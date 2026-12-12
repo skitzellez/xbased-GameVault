@@ -16,6 +16,7 @@
 #include "native/app/ui/input_map.h"
 #include "native/app/ui/sbc.h"
 #include "native/app/ui/sound.h"
+#include "native/arcade/profiles.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1039,6 +1040,14 @@ static void set_columns(void)
 
 static const char *item_label(const Item *it)
 {
+    /* a Chihiro game's Back: its coin (jvs.c, #665) */
+    const bool coin = NC_ARC_IS_ID(dash_seen_title()) &&
+                      (g_set == SET_GUN     ? it->ways != 4 && it->input == IG_BACK
+                       : g_set == SET_WHEEL ? it->input == IW_BACK
+                                            : it->ways != 4 && it->input == IM_BACK);
+    if (coin) {
+        return T(S_IN_BACK_COIN);
+    }
     if (g_set == SET_GUN) {
         return it->ways != 4         ? im_gun_label(it->input)
                : it->input == IG_UP  ? T(S_IN_DPAD)

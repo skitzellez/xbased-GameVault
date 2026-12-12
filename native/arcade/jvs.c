@@ -151,18 +151,25 @@ typedef struct {
      * (the Duke's white) and RB's (black, the mouse's middle button): the
      * weapon change and the pedal, or Ghost Squad's action and change */
     uint16_t sw_off, sw_lb, sw_rb;
+    /* the switch a shot off the screen presses too: House of the Dead 3's
+     * pump (its GRIP), its own reload. The game takes a shot off the screen
+     * only once the gun has been off it a while (about a tenth of a second
+     * or more), longer than the reload's quick tap or a quick pull gives it,
+     * which then went unseen (#686); the pump reloads at once */
+    uint16_t sw_pump;
 } GunCal;
 
 static const GunCal k_gun_cal[] = {
     /* Virtua Cop 3: Gun Adjustment's factory readings */
     {3, GUN_FIVE, {0x8478, 0x8490}, {5, 233, -318, 17, -10, 15, 242, 34, -10, -204}, 640, 480, 16, {0}, {128, 128},
-     0xFFFF, 0x0100, 0x0080, 0x0040},
+     0xFFFF, 0x0100, 0x0080, 0x0040, 0},
     /* Ghost Squad: player 1's factory readings; a reading is a pixel */
     {12, GUN_FIVE, {0x8480, 0x8498}, {-55, 235, -318, 32, -63, 30, 207, 19, -60, -185}, 640, 480, 16, {0},
-     {65536.0f / 640, 65536.0f / 480}, 0xFFFF, 0x0100, 0x0080, 0x0040},
-    /* House of the Dead 3: its guns' readings (x then y, three ints each) */
+     {65536.0f / 640, 65536.0f / 480}, 0xFFFF, 0x0100, 0x0080, 0x0040, 0},
+    /* House of the Dead 3: its guns' readings (x then y, three ints each);
+     * push 3 its pump (Input Test's GRIP), LB's and a shot off the screen's */
     {1, GUN_THREE, {0x2CB5FC, 0x2CB630}, {2, 118, 220, 27, 136, 227, 18, 136, 243, 18, 128, 229}, 640, 480, 0,
-     {-244, 0, 244}, {256, 256}, 0xFFFF, 0x0100, 0x0080, 0x0040},
+     {-244, 0, 244}, {256, 256}, 0xFFFF, 0x0100, 0x0080, 0x0040, 0x0080},
 };
 
 static const GunCal *gun_cal(void)
@@ -263,8 +270,10 @@ static uint16_t switches_of(unsigned player, const NcPadState *p)
         /* the gun: its trigger (the front end's: RT, the mouse's buttons,
          * LT's shot off the screen), off the screen, its other buttons (LB,
          * the Duke's white; RB, black) */
+        const bool out = !(p->buttons & NC_PAD_GUN_ONSCREEN);
         v |= p->analog[0] >= 0x80 ? 0x0200 : 0;
-        v |= !(p->buttons & NC_PAD_GUN_ONSCREEN) ? c->sw_off : 0;
+        v |= out ? c->sw_off : 0;
+        v |= out && p->analog[0] >= 0x80 ? c->sw_pump : 0;
         v |= p->analog[5] >= 0x80 ? c->sw_lb : 0;
         v |= p->analog[4] >= 0x80 ? c->sw_rb : 0;
         return v;
@@ -330,6 +339,19 @@ static void analogs_of(const NcPadState p[2], uint16_t ch[8])
             }
         }
         break;
+    case NC_ARC_BOARD: {
+        /* Ollie King's board: its swing, the lean that steers, on channel 1
+         * (its input test's BOARD SWING), from the left stick across and the
+         * d-pad's left and right, over the factory calibration (its BOARD
+         * CALIBRATION: left 90H, centre 80H, right 70H). The generic layout
+         * put the stick's up and down there: across, it never turned (#662). */
+        int lean = p[0].lx;
+        if (p[0].buttons & (NC_PAD_DPAD_LEFT | NC_PAD_DPAD_RIGHT)) {
+            lean = p[0].buttons & NC_PAD_DPAD_LEFT ? -32767 : 32767;
+        }
+        ch[1] = (uint16_t)(0x8000 - lean * 0x1000 / 32767);
+        break;
+    }
     default:
         ch[0] = axis(p[0].lx), ch[1] = axis((int16_t)(-1 - p[0].ly));
         ch[2] = axis(p[0].rx), ch[3] = axis((int16_t)(-1 - p[0].ry));

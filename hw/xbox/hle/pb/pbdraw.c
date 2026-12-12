@@ -101,7 +101,17 @@
 #define MAX_SENT 4096
 #define SENT_SLOTS (2 * MAX_SENT)
 
+/* The objects: MAX_OBJS targets of their own, and on top of them up to
+ * MAX_TREE_OBJS more for the cubes' and mipmaps' own objects and their
+ * views, which never go to make room (evict_slot). Counted with the targets,
+ * a scene of many cubes left the targets a few slots, and they took each
+ * other's every frame: Virtual Pool gives the balls reflection cubes of
+ * their own, six faces drawn in two formats, and an 8-ball rack's eleven
+ * cubes and their views were 139 objects. Its depth buffer found no slot,
+ * the frame's draws had no pass, and the match began on a black screen and
+ * then without its table (#691). */
 #define MAX_OBJS 128
+#define MAX_TREE_OBJS 256
 #define MAX_ZREADS 16
 #define SCAN_IDLE_NS 100000000              /* nothing presented this long: the title isn't flipping */
 #define SCAN_NOFLIP_NS 8000000              /* ... one that hasn't flipped for NOFLIP_NS: each vblank */
@@ -217,13 +227,15 @@ static struct {
     bool rt_named;                      /* SET_SURFACE_COLOR_OFFSET since the last look: the
                                            title named its colour target (obj_owns) */
     uint32_t rt, ds;                    /* the bound targets' object ids */
+    uint32_t za_rt, za_ds;              /* a colour target holding depth buffer za_ds's words
+                                           for draws into its stencil (zalias), 0 none */
     uint32_t rt_w, rt_h;                /* the targets' physical size */
     uint32_t aa_x, aa_y;                /* their antialiasing scale (1, 2) */
     uint32_t frame_rt, frame_aa_x, frame_aa_y;  /* the last colour target bound that
                                                    covers the display, its antialiasing
                                                    (swap) */
     uint32_t shown_ax, shown_ay;        /* the antialiasing of the frame shown (shown_id) */
-    PbObj objs[MAX_OBJS];
+    PbObj objs[MAX_OBJS + MAX_TREE_OBJS];
     unsigned nobjs;
     uint32_t made;                      /* the object last made (evict_slot) */
     uint64_t binds;                     /* targets bound (PbObj.bound's clock) */
@@ -780,6 +792,24 @@ static PbObj *evict_slot(uint32_t keep_lo, uint32_t keep_hi)
     return best;
 }
 
+/* Whether a new object takes a free slot: the targets of their own (not a
+ * cube's or mipmaps' own objects, nor their views) under MAX_OBJS, and the
+ * table not full. Else one goes (evict_slot). */
+static bool obj_room(void)
+{
+    if (g_pd.nobjs < MAX_OBJS) {
+        return true;
+    }
+    if (g_pd.nobjs >= MAX_OBJS + MAX_TREE_OBJS) {
+        return false;
+    }
+    unsigned tree = 0;
+    for (unsigned i = 0; i < g_pd.nobjs; i++) {
+        tree += g_pd.objs[i].owner || g_pd.objs[i].d.parent;
+    }
+    return g_pd.nobjs - tree < MAX_OBJS;
+}
+
 /* The colour targets a filter's taps read (obj_native): at guest resolution
  * when made again (evicted, a savestate's load), not scaled for a frame
  * first. */
@@ -941,14 +971,14 @@ static uint32_t object(uint32_t pa, uint32_t xfmt, uint32_t pitch, uint32_t w, u
         return best;
     }
     PbObj *o;
-    if (g_pd.nobjs < MAX_OBJS) {
+    if (obj_room()) {
         o = &g_pd.objs[g_pd.nobjs++];
     } else {
         o = evict_slot(0, 0);
         if (!o) {
             static unsigned s_full;
             if (s_full++ < 8) {
-                hle_log("xbased-hle-pb", "surface %08x: all %u objects in use (first 8 logged)", pa, MAX_OBJS);
+                hle_log("xbased-hle-pb", "surface %08x: all %u objects in use (first 8 logged)", pa, g_pd.nobjs);
             }
             return 0;
         }
@@ -1473,7 +1503,7 @@ static void writeback_reads(uint32_t id, bool reads)
     rb->arena_off = HLE_RB_DIRECT;
     rb->rows = len / d->pitch;
     const uint64_t lv = hle_fe_last_value() + 1;                /* the next submission */
-    hle_res_rb_land(rb, fb, len, lv, false);
+    hle_res_rb_land(rb, fb, len, lv, false, 0, 0);
     hle_barrier_arm(d->pa, len, lv);
     if (reads) {
         hle_barrier_guard(d->pa, len);
@@ -1509,9 +1539,63 @@ static void zwrite_from_colour(uint32_t ds)
             HleCmdZWrite *z = begin(HLE_OP_ZWRITE, sizeof(*z));
             z->dst = ds;
             z->src = o->id;
+            z->stencil = 0;
             hle_fe_commit();
             return;
         }
+    }
+}
+
+/* The stencil drawn through a colour target over the depth buffer's own
+ * memory: a 32-bit colour target at the bound D24S8 buffer's address, blue
+ * alone written, is the words' low byte, the stencil, to the NV2A. Scaler
+ * counts its shadow volumes so, +1 on the faces toward the camera and -1 on
+ * those turned away (two-sided lighting) through ADDSIGNED, then darkens
+ * where the stencil went above its clear; the colour image apart from the
+ * depth one, the counts never reached the stencil and the hero cast no
+ * shadow (#682). The colour image takes the depth buffer's words before the
+ * first such draw (HLE_OP_ZREAD), and its blue goes back as the stencil
+ * before the next draw or clear that isn't one (HLE_OP_ZWRITE, the stencil
+ * alone: the depth stays as it is). */
+static void zalias_store(void)
+{
+    if (!g_pd.za_rt) {
+        return;
+    }
+    HleCmdZWrite *z = begin(HLE_OP_ZWRITE, sizeof(*z));
+    z->dst = g_pd.za_ds;
+    z->src = g_pd.za_rt;
+    z->stencil = 1;
+    hle_fe_commit();
+    g_pd.za_rt = g_pd.za_ds = 0;
+}
+
+static void zalias(void)
+{
+    const PbObj *ro = g_pd.rt_obj, *zo = g_pd.ds_obj;
+    const HleFmtInfo *ri = ro && zo && ro->d.pa == zo->d.pa && R(0x0358) == 0x00000001u &&
+                           (zo->d.xfmt == HLE_XFMT_D24S8 || zo->d.xfmt == HLE_XFMT_LIN_D24S8) &&
+                           ro->d.w == zo->d.w && ro->d.h == zo->d.h ? hle_fmt_info(ro->d.xfmt) : NULL;
+    uint8_t map[4];
+    if (!ri || (ri->flags & HLE_FI_DEPTH) || ri->bpp != 32 || !hle_res_zread_map(ro->d.xfmt, map)) {
+        zalias_store();
+        return;
+    }
+    if (g_pd.za_rt == ro->id && g_pd.za_ds == zo->id) {
+        return;
+    }
+    zalias_store();
+    HleCmdZRead *z = begin(HLE_OP_ZREAD, sizeof(*z));
+    z->dst = ro->id;
+    z->src = zo->id;
+    memcpy(z->map, map, 4);
+    hle_fe_commit();
+    g_pd.za_rt = ro->id;
+    g_pd.za_ds = zo->id;
+    static unsigned s_logged;
+    if (s_logged++ < 4) {
+        hle_log("xbased-hle-pb", "colour target %u over depth buffer %u (%08x %ux%u): its blue is the "
+                "stencil", ro->id, zo->id, zo->d.pa, zo->d.w, zo->d.h);
     }
 }
 
@@ -1910,6 +1994,7 @@ static float zfloat_clear(uint32_t v, bool z24)
 static void clear(uint32_t flags)
 {
     sync_rt();
+    zalias_store();
     uint32_t hr = R(NV097_SET_CLEAR_RECT_HORIZONTAL), vr = R(NV097_SET_CLEAR_RECT_VERTICAL);
     /* the rect in logical pixels, the surface's scaled by its antialiasing */
     const int32_t ax = (int32_t)MAX(g_pd.aa_x, 1u), ay = (int32_t)MAX(g_pd.aa_y, 1u);
@@ -3031,7 +3116,7 @@ static bool face_target(const PbObj *o, uint32_t pa, uint32_t w, uint32_t bytes)
  * targets' (over [lo, hi)). NULL if none can go. */
 static PbObj *owner_slot(uint32_t lo, uint32_t hi)
 {
-    if (g_pd.nobjs < MAX_OBJS) {
+    if (obj_room()) {
         return &g_pd.objs[g_pd.nobjs++];
     }
     PbObj *o = evict_slot(lo, hi);
@@ -4052,9 +4137,19 @@ static uint32_t texture(unsigned s, bool *unset, bool *lin, bool *zcol)
      * (coh_mem_newer: a copy into it, its twin's image landed there, the
      * title's writes): the memory is what the NV2A samples */
     coh_adopt();
+    /* nor a cube's face or a texture level's view (its owner's image, which
+     * the coherence doesn't keep: the title's writes there go unseen)
+     * smaller than a swizzled texture: that memory holds the title's data
+     * since, read as a texture of its own. The Matrix: Path of Neo decodes
+     * its movies into two 512 x 256 textures, one of them over a face of a
+     * 64 x 64 cube drawn before; each frame from that one sampled the face,
+     * and the movie flashed white (#573) */
+    const uint32_t sw = fi && !(fi->flags & HLE_FI_LIN) ? 1u << ((fmt >> 20) & 0xF) : 0;
+    const uint32_t sh = sw ? 1u << ((fmt >> 24) & 0xF) : 0;
     for (unsigned i = 0; !dxt && i < g_pd.nobjs; i++) {
         PbObj *o = &g_pd.objs[i];
-        const HleFmtInfo *oi = o->d.pa == pa && !o->owner ? hle_fmt_info(o->d.xfmt) : NULL;
+        const HleFmtInfo *oi = o->d.pa == pa && !o->owner &&
+                               !(o->d.parent && (sw > o->d.w || sh > o->d.h)) ? hle_fmt_info(o->d.xfmt) : NULL;
         if (oi && !!(oi->flags & HLE_FI_DEPTH) == want_depth && (!best || o->bound > best->bound) &&
             (want_depth || !coh_mem_newer(o))) {
             best = o;
@@ -4204,14 +4299,31 @@ static uint32_t texture(unsigned s, bool *unset, bool *lin, bool *zcol)
     if (redefine) {
         const uint32_t h5[5] = { HLE_COMMON_TYPE_TEXTURE | 1, off, sx, fmt, size };
         uint32_t bytes = 0;
-        coh_pend_wait(pa, hle_draw_tex_bytes(h5));  /* a copy queued into its texels lands first */
-        t->ok = hle_draw_tex_define(t->id, h5, pal, npal, &bytes) != 0;
+        const uint32_t want = hle_draw_tex_bytes(h5);
+        coh_pend_wait(pa, want);                    /* a copy queued into its texels lands first */
+        /* its writes' count and edges taken, then its pages cleaned, then
+         * its texels copied: a store of the guest's CPU, which runs beside
+         * the decoder, lands either before the clean (the copy has it) or
+         * faults after it and counts, and the next use defines the texture
+         * again. Copied first, cleaned and counted after, a store between the
+         * copy and the count went in neither and stayed out for good: Halo 2
+         * draws its menus' letters into one texture as they load from its
+         * cache drive, and with the console's drive timing a letter now and
+         * then never showed ("CAMPAI N OPTIONS", #663) */
         t->pa = pa;
+        t->bytes = want;
+        if (want) {
+            tex_edges_set(t);
+            hle_mem_written(pa, want);
+        }
+        t->ok = hle_draw_tex_define(t->id, h5, pal, npal, &bytes) != 0;
         t->bytes = bytes;
         t->pal_hash = pal_hash;
         if (t->ok) {
-            hle_mem_written(pa, bytes);             /* clean from this definition on */
-            tex_edges_set(t);
+            if (bytes != want) {                    /* (a size of its own: counted and cleaned after) */
+                tex_edges_set(t);
+                hle_mem_written(pa, bytes);
+            }
             mem_supersedes(pa, bytes);
             g_pd.tex_defs++;
         }
@@ -4521,7 +4633,7 @@ static unsigned writeback_range(uint32_t pa, uint32_t end, bool gpu_newer, const
         rb->pitch = next->d.pitch;
         rb->arena_off = HLE_RB_DIRECT;
         rb->rows = len / next->d.pitch;
-        hle_res_rb_land(rb, fb, len, v, false);
+        hle_res_rb_land(rb, fb, len, v, false, 0, 0);
         hle_barrier_arm(next->d.pa, len, v);
         hle_fe_commit();
         wb_note(next->d.pa, len, v);
@@ -5203,18 +5315,26 @@ static void comb_taps(HleCmdDraw *d, uint64_t prog)
 
 /* A program's draw done (draw_prim): its vertices (the joins' separators
  * not), the places its last 6 take; vsize: an inline array's vertex bytes */
-static void fogc_after(uint32_t n, uint32_t vsize)
+static uint32_t fogc_last(uint32_t n, uint32_t pos[6], uint32_t *np)
 {
-    uint32_t pos[6], np = 0, nv = 0;
+    uint32_t nv = 0;
+    *np = 0;
     for (uint32_t i = n; i-- > 0;) {
         if (!g_pd.nimm && !g_pd.ninl && g_pd.idx[i] == JOIN_SEP) {
             continue;
         }
-        if (np < 6) {
-            pos[np++] = i;                      /* the last first */
+        if (*np < 6) {
+            pos[(*np)++] = i;                   /* the last first */
         }
         nv++;
     }
+    return nv;
+}
+
+static void fogc_after(uint32_t n, uint32_t vsize)
+{
+    uint32_t pos[6], np;
+    const uint32_t nv = fogc_last(n, pos, &np);
     if (g_fogc.on) {
         const unsigned i = fogc_prog(g_fogc.cur);
         if (g_fogc.p[i].ok && g_fogc.p[i].writes && np == 6) {
@@ -5234,6 +5354,72 @@ static void fogc_after(uint32_t n, uint32_t vsize)
                           &g_fogc.ring[(g_fogc.next + nv - np + v) % 6]);
             }
         }
+    }
+    g_fogc.next = (g_fogc.next + nv) % 6;
+}
+
+/* A fixed-function vertex's fog coordinate, as shader/ffhw.c's: by
+ * SET_FOG_GEN_MODE (mode) from the eye-space point, the model views weighted
+ * by SET_SKIN_MODE (skin) */
+static float fogc_ff(const float in[ATTRS][4], unsigned mode, unsigned skin)
+{
+    if (mode == 0) {
+        return in[4][3] < 0.0f ? 0.0f : in[4][3] > 1.0f ? 1.0f : in[4][3];
+    }
+    if (mode > 3) {
+        return in[5][0];
+    }
+    static const uint8_t k_n[7] = { 0, 2, 2, 3, 3, 4, 4 }, k_mix[7] = { 0, 1, 0, 1, 0, 1, 0 };
+    const unsigned n = skin < 7 ? k_n[skin] : 0, mix = skin < 7 ? k_mix[skin] : 0;
+    float t[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, wn = 1.0f;
+    for (unsigned i = 0; i < (n ? n : 1); i++) {
+        float wi = 1.0f, m[16];
+        if (n && mix && i == n - 1) {
+            wi = wn;
+        } else if (n) {
+            wi = in[1][i];
+            wn -= mix ? wi : 0.0f;
+        }
+        regs_f(m, 0x0480 + 64 * i, 16);         /* SET_MODEL_VIEW_MATRIX i */
+        for (unsigned r = 0; r < 4; r++) {
+            t[r] += (in[0][0] * m[4 * r] + in[0][1] * m[4 * r + 1] + in[0][2] * m[4 * r + 2] +
+                     in[0][3] * m[4 * r + 3]) * wi;
+        }
+    }
+    const float d = t[3] != 0.0f && t[3] != 1.0f ? t[3] : 1.0f;
+    const float e[3] = { t[0] / d, t[1] / d, t[2] / d };
+    if (mode == 1) {
+        return sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+    }
+    float pl[4];
+    regs_f(pl, 0x09D0, 4);                      /* SET_FOG_PLANE */
+    const float f = pl[0] * e[0] + pl[1] * e[1] + pl[2] * e[2] + pl[3];
+    return mode == 3 ? fabsf(f) : f;
+}
+
+/* A fixed-function draw done with fog on: its vertices take places as a
+ * program's do, each leaving its fog coordinate. The transform engine runs
+ * the fixed function's microcode through the same 6 output buffers
+ * (envytools xf/intro: a copy for each vertex in flight), so a program
+ * writing no oFog after it finds that fog. V-Rally 3 draws its cars' shadow
+ * mask through such a program right after the shadow map's fixed-function
+ * depth pass: given the fog an earlier program had left 700 away instead,
+ * the mask came out the fog's colour and a pale blue patch followed the car
+ * (#687). With fog off nothing changes (what the engine leaves then is
+ * unknown). */
+static void fogc_after_ff(uint32_t n, uint32_t vsize)
+{
+    if (__atomic_exchange_n(&g_fogc_idle, false, __ATOMIC_ACQ_REL)) {
+        g_fogc.next = 0;
+    }
+    uint32_t pos[6], np;
+    const uint32_t nv = fogc_last(n, pos, &np);
+    fogc_run();
+    const unsigned mode = R(0x02A0) & 7, skin = R(0x0328) & 7;
+    for (unsigned v = 0; v < np; v++) {
+        float in[ATTRS][4];
+        fogc_inputs(pos[np - 1 - v], vsize, in);
+        g_fogc.ring[(g_fogc.next + nv - np + v) % 6] = fogc_ff((const float (*)[4])in, mode, skin);
     }
     g_fogc.next = (g_fogc.next + nv) % 6;
 }
@@ -5317,6 +5503,7 @@ static void emit(HleCmdDraw *d)
         g_pd.blk_curgen = g_pd.curgen;
         g_pd.blk_value = hle_fe_last_value();   /* after arena(): it may have kicked */
     }
+    zalias();
     rt_first_write(false);
     if (g_pd.rt_obj) {
         PbObj *ro = g_pd.rt_obj;
@@ -6023,6 +6210,8 @@ static void draw_prim(void)
     }
     if ((R(NV097_SET_TRANSFORM_EXECUTION_MODE) & 3) == 2) {
         fogc_after(n, vsize);
+    } else if (g_fogc.on && R(0x02A4)) {        /* SET_FOG_ENABLE */
+        fogc_after_ff(n, vsize);
     }
     hle_draw_arena_hold(false);
 }
@@ -6560,6 +6749,8 @@ static struct {
     bool store_ask;                     /* coh_land for the guest's store into the target's
                                            memory (coh_serve): its bytes on hot edge pages
                                            stay (vk/timeline.c land_edges) */
+    uint32_t over_pa, over_len;         /* coh_land for a new target over it (coh_land_over):
+                                           those but the new one's stay too */
 } g_coh;
 
 /* A colour target the coherence keeps: its bytes in memory */
@@ -6873,7 +7064,7 @@ static uint64_t coh_land(PbObj *o)
         hle_barrier_arm_keep(o->d.pa, len, v);
         hle_fe_commit();
         queued = hle_tl_land_swz(v, fb - 1, o->d.pa, o->d.w, o->d.h, fi->bpp / 8, coh_landed, token,
-                                 g_coh.store_ask);
+                                 g_coh.store_ask || g_coh.over_len, g_coh.over_pa, g_coh.over_len);
     } else {
         rb->pa = o->d.pa;
         rb->pitch = lpitch;
@@ -6889,7 +7080,7 @@ static uint64_t coh_land(PbObj *o)
                     o->d.pa, o->d.w, o->d.h, clen / lpitch);
         }
         rb->rows = clen / lpitch;
-        hle_res_rb_land(rb, fb, clen, v, g_coh.store_ask);
+        hle_res_rb_land(rb, fb, clen, v, g_coh.store_ask || g_coh.over_len, g_coh.over_pa, g_coh.over_len);
         hle_barrier_arm_keep(o->d.pa, len, v);
         hle_fe_commit();
         queued = hle_tl_land_note(v, coh_landed, token);
@@ -7295,7 +7486,14 @@ static void coh_upload_swz(PbObj *o, uint32_t len)
  * keying left the edges it had bled into that red opaque around it. As
  * coh_serve: the image of the newest writer among the targets the coherence
  * keeps; the old paths' writebacks in flight there (a small view's, one the
- * CPU used) land before it. */
+ * CPU used) land before it. Of the older image, the bytes past o's memory on
+ * hot edge pages (unguarded, the guest's stores there unseen) stay as they
+ * are: o needs none of them, and that memory may be the guest's own again.
+ * Conker: Live and Reloaded gives its 32 x 32 targets back to a heap of its
+ * own and takes new ones from it; a new one's first draw landed an old
+ * target's image whole, over the heap header the game had just written
+ * between two new targets, and the next allocation there crashed into the
+ * title's handlers, which reboot it in the middle of a match (#653). */
 static void coh_land_over(const PbObj *o, uint32_t len)
 {
     PbObj *best = NULL;
@@ -7307,7 +7505,10 @@ static void coh_land_over(const PbObj *o, uint32_t len)
             best = x;
         }
     }
+    g_coh.over_pa = o->d.pa;
+    g_coh.over_len = len;
     uint64_t v = best ? coh_land(best) : 0;
+    g_coh.over_len = 0;
     const uint64_t done = hle_tl_completed();
     for (unsigned i = 0; i < WB_NOTES; i++) {
         if (g_wbn[i].v > done && g_wbn[i].pa < o->d.pa + len && o->d.pa < g_wbn[i].pa + g_wbn[i].len) {
@@ -7389,7 +7590,7 @@ static uint64_t vb_land_depth(PbObj *x)
     rb->pitch = pitch;
     rb->arena_off = HLE_RB_DIRECT;
     rb->rows = x->d.h;
-    hle_res_rb_land(rb, fb, len, v, false);
+    hle_res_rb_land(rb, fb, len, v, false, 0, 0);
     hle_barrier_arm(x->d.pa, len, v);
     hle_fe_commit();
     wb_note(x->d.pa, len, v);
@@ -7708,6 +7909,7 @@ void hle_pbd_restored(void)
      * draw) */
     hle_barrier_set_stale(0, 0, NULL);
     coh_reset();
+    g_pd.za_rt = g_pd.za_ds = 0;            /* (zalias: the loaded state's stencil is the depth image's) */
 }
 
 _Static_assert(sizeof(((HlePbdState *)0)->pmem) == sizeof(g_pd.pmem), "pmem");

@@ -64,8 +64,9 @@ void dash_find_next_view(void)
     set_view(dash_find_view() + 1);
 }
 
-/* 0 the last played (first), 1 a favorite, 2 the rest (all of them in the
- * user's own order: it puts each where it goes) */
+/* 0 the last played (first), 1 a favorite, 2 the rest, 3 a Chihiro game
+ * when they go last (#679); all of them in the user's own order: it puts
+ * each where it goes */
 static int rank(const LibGame *g)
 {
     if (sort_mode() == 3) {
@@ -74,7 +75,22 @@ static int rank(const LibGame *g)
     if (g == F.last) {
         return 0;
     }
-    return g->fav && cfg_bool(&D.global, "ui.favfirst", true) ? 1 : 2;
+    if (g->fav && cfg_bool(&D.global, "ui.favfirst", true)) {
+        return 1;
+    }
+    return xd_is_arcade(&g->g) && cfg_bool(&D.global, "ui.arcadelast", true) ? 3 : 2;
+}
+
+bool dash_find_has_arcade(void)
+{
+    static LibGame *all[MAX_LIST];
+    const int n = lib_list(all, MAX_LIST);
+    for (int i = 0; i < n; i++) {
+        if (xd_is_arcade(&all[i]->g)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static const char *pub_of(const LibGame *g)
@@ -147,7 +163,7 @@ static int cmp_item(const void *a, const void *b)
     if (x->rank != y->rank) {
         return x->rank - y->rank;
     }
-    if (x->rank == 2) {
+    if (x->rank >= 2) {
         if (sort_mode() == 3) {
             /* the user's own order, games not in it yet after it (by title) */
             const unsigned ox = (unsigned)x->g->order - 1, oy = (unsigned)y->g->order - 1;
@@ -208,6 +224,9 @@ int dash_find_group(const LibGame *g)
     if (r < 2) {
         return -2 + r;      /* -2 the last played, -1 the favorites */
     }
+    if (r == 3) {
+        return -3;          /* the Chihiro's games, one group */
+    }
     switch (sort_mode()) {
     case 1: {
         unsigned h = 2166136261u;
@@ -231,6 +250,9 @@ const char *dash_find_group_name(const LibGame *g)
     const int r = rank(g);
     if (r < 2) {
         return T(r ? S_FAVORITES : S_LAST_PLAYED);
+    }
+    if (r == 3) {
+        return T(S_SYSTEM_ARCADE);
     }
     switch (sort_mode()) {
     case 1:
@@ -745,6 +767,12 @@ void scr_find(void)
         list_next_off(LIST_OFF, S_H_ORDER_OWN);
     }
     opt_bool(&l, S_LAST_FIRST, "ui.lastfirst", true, false);
+    if (dash_find_has_arcade()) {
+        if (custom) {
+            list_next_off(LIST_OFF, S_H_ORDER_OWN);
+        }
+        opt_bool(&l, S_ARCADE_LAST, "ui.arcadelast", true, false);
+    }
     opt_bool(&l, S_SHOW_HIDDEN, "ui.showhidden", false, false);    /* here too: next to the games */
     if (list_row(&l, T(S_CLEAR_FILTERS), NULL, NULL)) {
         clear_all();

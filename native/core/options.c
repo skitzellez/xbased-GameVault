@@ -122,8 +122,7 @@ bool nc_option(NcOptions *o, const char *arg)
         o->av_pack = !strcmp(v, "standard") ? NC_AV_PACK_STANDARD
                      : !strcmp(v, "svideo") ? NC_AV_PACK_SVIDEO
                      : !strcmp(v, "scart")  ? NC_AV_PACK_SCART
-                     : !strcmp(v, "vga")    ? NC_AV_PACK_VGA
-                                            : NC_AV_PACK_HDTV;
+                                            : NC_AV_PACK_HDTV;  /* vga too: a Chihiro's own only (kernel/ex.c av_pack) */
     } else if ((v = value(arg, "audio="))) {
         /* stereo, or 5.1: the console set to Dolby Digital and the games'
          * six channels out (dev/apu/out.c) */

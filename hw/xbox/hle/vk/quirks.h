@@ -61,6 +61,13 @@ enum {
      * validation check passes; drvcrash.c only turned them off from the run
      * after such a crash. */
     HLE_QUIRK_NO_GPL = 1u << 6,
+#ifdef XBASED_DOZEN
+    /* DXT cube maps decoded to A8R8G8B8 (pb/pbres.c), as on a GPU without
+     * BC: the Xbox's driver samples parts of a BC cube black although its
+     * faces hold the right blocks (read back after the copy, byte for
+     * byte). */
+    HLE_QUIRK_CUBE_DXT = 1u << 7,
+#endif
 };
 
 extern uint32_t g_hle_quirks;

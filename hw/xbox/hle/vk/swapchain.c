@@ -50,6 +50,7 @@
 
 #include "hw/xbox/hle/vk/window.h"
 #include <errno.h>
+#include <math.h>
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -149,9 +150,11 @@ static struct {
      * smoothing's console pixels (bk, bn, bp: its passes') and frames (sh
      * across, sm both ways) */
     PsImg fx, up, dn, bk, bn, bp, sh, sm;
-    /* the display's gamma ramp */
-    uint8_t ramp[3][256];
+    /* the display's gamma ramp: the game's (base) through the brightness
+     * curve (bright, the one it was made with) */
+    uint8_t ramp[3][256], base[3][256];
     uint32_t ramp_gen;
+    int bright;
     /* the last present went through, of f (have), the ramp and the caller's
      * key (hle_present_unchanged) */
     bool shown;
@@ -853,7 +856,9 @@ static bool init(void)
     }
     for (unsigned i = 0; i < 256; i++) {
         g_ps.ramp[0][i] = g_ps.ramp[1][i] = g_ps.ramp[2][i] = (uint8_t)i;
+        g_ps.base[0][i] = g_ps.base[1][i] = g_ps.base[2][i] = (uint8_t)i;
     }
+    g_ps.bright = 0;
     for (unsigned i = 0; i < PS_FRAMES; i++) {
         PsFrame *f = &g_ps.fr[i];
         VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -1300,6 +1305,23 @@ void hle_present_set_clip(float cx, float cy)
 void hle_present_set_osd(float fps)
 {
     g_osd = fps;
+}
+
+static int g_bright;    /* hle_present_set_brightness's */
+
+void hle_present_set_brightness(int b)
+{
+    __atomic_store_n(&g_bright, b < -50 ? -50 : b > 50 ? 50 : b, __ATOMIC_RELAXED);
+}
+
+/* The brightness curve: each level to level^e, e from 2 (-50) to 1/2 (+50),
+ * so black and white stay where they are; 0 none. */
+static void bright_curve(int b, uint8_t out[256])
+{
+    const double e = pow(2.0, -(double)b / 50.0);
+    for (unsigned i = 0; i < 256; i++) {
+        out[i] = b ? (uint8_t)(255.0 * pow((double)i / 255.0, e) + 0.5) : (uint8_t)i;
+    }
 }
 
 void hle_present_set_ff(bool on)
@@ -1813,7 +1835,7 @@ bool hle_present_unchanged(HleWindow *win, uint64_t key)
     }
     if (ov_new() || g_ps.shot_want || !g_ps.shown || !win || win != g_ps.win || g_ps.stale || !have_sc ||
         key != g_ps.shown_key || ww != g_ps.wsize.width || wh != g_ps.wsize.height ||
-        hle_disp_gamma_seq() != g_ps.ramp_gen) {
+        hle_disp_gamma_seq() != g_ps.ramp_gen || __atomic_load_n(&g_bright, __ATOMIC_RELAXED) != g_ps.bright) {
         return false;
     }
     return !hle_present_front_new();
@@ -3192,6 +3214,7 @@ static void ov_scene(VkCommandBuffer cb, PsFrame *f, unsigned p, const float pc_
     k = mix64(k, key);
     k = mix64(k, (uint64_t)ww << 32 | wh);
     k = mix64(k, g_ps.ramp_gen);
+    k = mix64(k, (uint64_t)(uint32_t)g_ps.bright);
     k = mix64(k, (uint64_t)g_crt << 32 | (uint64_t)g_ps.fmt);
     uint32_t sxy[2];
     memcpy(&sxy[0], &pc_in[2], 4);
@@ -3443,10 +3466,24 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
     const uint32_t ww = g_ps.wsize.width, wh = g_ps.wsize.height, iw = g_ps.ext.width, ih = g_ps.ext.height;
     uint8_t rgb[3][256];
     bool identity;
+    const int bright = __atomic_load_n(&g_bright, __ATOMIC_RELAXED);
+    bool remake = bright != g_ps.bright;
     if (hle_disp_gamma(rgb, &identity, &g_ps.ramp_gen)) {
         for (unsigned i = 0; i < 256; i++) {
             for (unsigned c = 0; c < 3; c++) {
-                g_ps.ramp[c][i] = identity ? (uint8_t)i : rgb[c][i];
+                g_ps.base[c][i] = identity ? (uint8_t)i : rgb[c][i];
+            }
+        }
+        remake = true;
+    }
+    if (remake) {
+        /* the game's ramp, then the brightness (#692) */
+        uint8_t curve[256];
+        bright_curve(bright, curve);
+        g_ps.bright = bright;
+        for (unsigned i = 0; i < 256; i++) {
+            for (unsigned c = 0; c < 3; c++) {
+                g_ps.ramp[c][i] = curve[g_ps.base[c][i]];
             }
         }
         for (unsigned i = 0; i < PS_FRAMES; i++) {

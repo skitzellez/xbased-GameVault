@@ -1774,7 +1774,7 @@ static const struct {
     {S_FXAA, S_H_FXAA, HELP_NOW}, {S_ANISO, S_H_ANISO, HELP_ON_RESUME}, {S_UPSCALE, S_H_UPSCALE, HELP_NOW},
     {S_DOWNSAMPLE, S_H_DOWNSAMPLE, HELP_NOW},
     {S_CRT, S_H_CRT, HELP_NOW}, {S_SIGNAL, S_H_SIGNAL, HELP_NOW}, {S_FULLSCREEN, S_H_FULLSCREEN, HELP_NOW},
-    {S_SHOW_FPS, S_H_SHOW_FPS, HELP_NOW},
+    {S_SHOW_FPS, S_H_SHOW_FPS, HELP_NOW}, {S_BRIGHTNESS, S_H_BRIGHTNESS, HELP_NOW},
 #ifndef XBASED_UWP
     {S_VSYNC, S_H_VSYNC_MODES, HELP_NOW},   /* (adaptive's too; the Xbox has no row) */
 #endif
@@ -1792,6 +1792,7 @@ static const struct {
     {S_UI_43, S_H_UI43, HELP_NOW}, {S_CHECK_UPDATES, S_H_CHECK_UPDATES, HELP_NOW},
     {S_SHOW_HIDDEN, S_H_SHOW_HIDDEN, HELP_NOW}, {S_CLOCK_12H, S_H_CLOCK12, HELP_NOW},
     {S_FAV_FIRST, S_H_FAV_FIRST, HELP_NOW}, {S_LAST_FIRST, S_H_LAST_FIRST, HELP_NOW},
+    {S_ARCADE_LAST, S_H_ARCADE_LAST, HELP_NOW},
     {S_QUIT_MODE, S_H_QUIT_MODE, HELP_NOW}, {S_QUIT_CONFIRM, S_H_QUIT_CONFIRM, HELP_NOW},
     {S_DEADZONE, S_H_DEADZONE, HELP_ON_RESUME}, {S_INVERT_RSTICK, S_H_INVERT, HELP_ON_RESUME},
     {S_INVERT_LSTICK, S_H_INVERT, HELP_ON_RESUME}, {S_RUMBLE, S_H_RUMBLE, HELP_ON_RESUME},
@@ -1814,6 +1815,16 @@ static void opt_help(const List *l, enum UiStr label)
             enum UiStr h = label == S_VOLUME && D.editing_game ? S_H_GAME_VOLUME : k_opt_help[i].help;
             if (g_last_off_help) {
                 h = g_last_off_help;    /* why the row can't change, its value can't be had, or the value's own */
+            } else if (label == S_VOLUME) {
+                /* over 100%: boosted past the game's own mix, so loud parts can clip (#673) */
+                const char *v = cfg_get(D.editing_game ? &D.game : &D.global, "volume");
+                const char *gv = cfg_get(&D.global, "volume");
+                if ((v ? atoi(v) : gv ? atoi(gv) : 100) > 100) {
+                    static char loud[1024];
+                    snprintf(loud, sizeof(loud), "%s %s", T(h), T(S_H_VOLUME_LOUD));
+                    dash_help(loud, k_opt_help[i].when);
+                    return;
+                }
             }
             dash_help(T(h), k_opt_help[i].when);
             return;
@@ -2032,6 +2043,32 @@ void opt_int(List *l, enum UiStr label, const char *key, int lo, int hi, int ste
             cfg_unset(c, key);      /* a game's back at the global value: the global setting again */
         } else {
             cfg_set_int(c, key, x);
+        }
+    }
+}
+
+void opt_brightness(List *l)
+{
+    Config *c = &D.game;
+    const char *v = cfg_get(c, "brightness");
+    int x = v ? atoi(v) : 0;
+    x = x < -50 ? -50 : x > 50 ? 50 : x;
+    char text[32];
+    if (x) {
+        snprintf(text, sizeof(text), "%+d", x);
+    } else {
+        snprintf(text, sizeof(text), "%s", T(S_BRIGHT_ORIGINAL));
+    }
+    int delta = 0;
+    list_row(l, T(S_BRIGHTNESS), text, &delta);
+    opt_help(l, S_BRIGHTNESS);
+    if (delta) {
+        x += delta * 5;
+        x = x < -50 ? -50 : x > 50 ? 50 : x;
+        if (x) {
+            cfg_set_int(c, "brightness", x);
+        } else {
+            cfg_unset(c, "brightness");
         }
     }
 }

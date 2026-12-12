@@ -443,12 +443,19 @@ bool nc_kernel_init(NcKernel *k, NcVm *vm)
         return false;
     }
     /* The top of RAM the console's kernel keeps from its boot on: the GPU's
-     * instance memory (D3D claims 20 KiB of it, MmClaimGpuInstanceMemory)
-     * under a 64 KiB pad. Left free until D3D started, a title's contiguous
-     * block asked for before took the last pages: Conflict: Desert Storm (and
-     * II) asks for 128 KiB first, got 0x83FE0000, and writes its heap's guard
-     * just past the end, at 0x84000000, where no RAM is (on the console the
-     * block ends 84 KiB lower and the guard lands in those kept pages). */
+     * instance memory, all 64 KiB of it until D3D claims its part (20 KiB,
+     * MmClaimGpuInstanceMemory), under a 64 KiB pad. Left free until D3D
+     * started, a title's contiguous block asked for before took the last
+     * pages: Conflict: Desert Storm (and II) asks for 128 KiB first, got
+     * 0x83FE0000, and writes its heap's guard just past the end, at
+     * 0x84000000, where no RAM is (on the console the block ends lower and
+     * the guard lands in those kept pages). Kept only as far as D3D's part,
+     * the blocks asked for before D3D started sat 44 KiB above the console's:
+     * 50 Cent: Bulletproof's 38 MiB heap began at 0x819E7000 instead of
+     * 0x819DC000, its scratch buffer's second half (the buffer's address
+     * ORed with 0x2000, its first half 16 KiB aligned on the console) fell on
+     * the first, where the shadows' silhouette links are, and the shadow
+     * volumes came out open (#434). */
     nc_vm_claim_phys(vm, vm->ram_size - NC_GPU_TOP, NC_GPU_TOP);
     /* A development kit's top 20 KiB stay out of every allocation: D3D's DMA
      * objects end below them (limit 0x07FFAFFF, its every build's, the GPU's
@@ -2000,6 +2007,14 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
 
     if (k->hle_after_sysop) {
         k->hle_after_sysop(k);
+    }
+    /* A frame latency hold asked for in this exit (DMA_PUT written: pbmode.c
+     * fl_hold) begins here, before the lines are delivered: the decoder,
+     * kicked first, raises the swap's trap meanwhile, and its ISR, entered
+     * first, had the hold's turn at the next block start (an ISR's code is
+     * never held), and the frame went on unheld. */
+    if (!k->stop) {
+        nc_ke_frame_take(k);
     }
     /* Disc reads done meanwhile complete, and asserted lines are delivered,
      * on the way back to the guest. Not while the thread has just begun a

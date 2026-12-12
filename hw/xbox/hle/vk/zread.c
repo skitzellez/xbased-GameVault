@@ -12,6 +12,7 @@
  */
 #include "hw/xbox/hle/base.h"
 #include "hw/xbox/hle/hle.h"
+#include "hw/xbox/hle/shader/ff.h"
 #include "hw/xbox/hle/shader/glsl_compile.h"
 #include "hw/xbox/hle/vk/back_int.h"
 
@@ -71,8 +72,8 @@ static const char k_fs_zw[] =
     "layout(set = 0, binding = 0) uniform sampler2D ct;\n"
     "void main() {\n"
     "  uvec4 b = uvec4(clamp(texelFetch(ct, ivec2(gl_FragCoord.xy), 0), 0.0, 1.0) * 255.0 + 0.5);\n"
-    "  uint d = b.a << 16 | b.r << 8 | b.g;\n"
-    "  gl_FragDepth = float(d) / 16777215.0;\n"
+    "  float d = float(b.a << 16 | b.r << 8 | b.g);\n"
+    HLE_D24_STEP_GLSL("d", "gl_FragDepth")   /* the word's step exactly (ff.h) */
     "}\n";
 
 /* hle_box_pass: map.x the source's scale */
@@ -357,12 +358,16 @@ static VkDescriptorSet slot_set(unsigned slot)
     return g_zr.used < ZR_PER_SLOT ? g_zr.set[slot][g_zr.used++] : VK_NULL_HANDLE;
 }
 
-const char *hle_zwrite_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, HleVkSurf *dst)
+const char *hle_zwrite_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, HleVkSurf *dst,
+                            bool stencil_only)
 {
     if (!init()) {
         return "setup failed";
     }
     bool stencil = (dst->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    if (stencil_only && !stencil) {
+        return "no stencil";
+    }
     VkPipeline p = zw_pipe_for(dst->fmt, stencil, false);
     VkPipeline pb = stencil ? zw_pipe_for(dst->fmt, true, true) : VK_NULL_HANDLE;
     if (!p || (stencil && !pb)) {
@@ -408,7 +413,9 @@ const char *hle_zwrite_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, H
     T.vkCmdSetViewport(cb, 0, 1, &vp);
     T.vkCmdSetScissor(cb, 0, 1, &sc);
     T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_zr.pl, 0, 1, &set, 0, NULL);
-    T.vkCmdDraw(cb, 3, 1, 0, 0);
+    if (!stencil_only) {                /* (the depth attachment loaded and stored as it is) */
+        T.vkCmdDraw(cb, 3, 1, 0, 0);
+    }
     if (stencil) {
         T.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pb);
         for (uint32_t bit = 0; bit < 8; bit++) {
