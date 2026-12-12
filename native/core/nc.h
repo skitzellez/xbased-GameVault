@@ -24,6 +24,7 @@ extern "C" {
 /* Log line under the given tag (log.c). */
 void nc_log(const char *tag, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void nc_log_set_file(FILE *f);   /* nc_log to f, not stderr (the Xbox) */
+void nc_log_set_mirror(FILE *f); /* every nc_log line also to f, its first 2 MB */
 /* A report line ("tag: text\n") to fd, or with fd < 0 to the log (the app's
  * on-demand dumps). */
 void nc_dump_line(int fd, const char *line, size_t len);

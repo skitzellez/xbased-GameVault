@@ -3188,6 +3188,24 @@ static void log_setup(bool console, bool again)
         setvbuf(f, NULL, _IONBF, 0);
         nc_log_set_file(f);
     }
+    {
+        /* a copy in Game Vault's shared logs folder (<Local>\Publishers\<publisher>\games\logs, the
+         * "games" publisher cache folder beside this app's LocalState): Game Vault's problem reports
+         * carry it, as they carry the other emulators' logs; xbased's own stayed in its LocalState */
+        char mp[MAX_PATH + 64];
+        snprintf(mp, sizeof(mp), "%s", g_data_dir);
+        char *pk = strstr(mp, "\\Packages\\");
+        if (pk) {
+            snprintf(pk, sizeof(mp) - (size_t)(pk - mp), "\\Publishers\\w8c8c10g47ykp\\games\\logs");
+            CreateDirectoryA(mp, NULL);
+            strncat(mp, "\\Xbox (xbased).log", sizeof(mp) - strlen(mp) - 1);
+            FILE *m = fopen(mp, again ? "a" : "w");
+            if (m) {
+                setvbuf(m, NULL, _IONBF, 0);
+                nc_log_set_mirror(m);
+            }
+        }
+    }
 #else
     (void)console;
     log_empty(path, again);
