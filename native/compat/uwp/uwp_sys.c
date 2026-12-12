@@ -159,6 +159,85 @@ void uwp_pointer_hide(void *sdl_window)
     }
 }
 
+/* ------------------------------------------------------ the TV's mode */
+
+/* Windows.Graphics.Display.Core.IHdmiDisplayInformationStatics */
+static const GUID k_iid_hdmistat = {0x6ce6b260, 0xf42a, 0x4a15, {0x91, 0x4c, 0x7b, 0x8e, 0x2a, 0x5a, 0x65, 0xdf}};
+
+static int g_tv_w, g_tv_h;
+
+/* the TV mode's size in pixels (its current HdmiDisplayMode), false if unknown */
+static bool tv_mode_size(Insp *hdi, int *w, int *h)
+{
+    Insp *mode = NULL;
+    typedef HRESULT(STDMETHODCALLTYPE * ModeFn)(Insp *, Insp **);
+    typedef HRESULT(STDMETHODCALLTYPE * U32Fn)(Insp *, UINT32 *);
+    if (FAILED(((ModeFn)hdi->v->m[1])(hdi, &mode)) || !mode) {    /* GetCurrentDisplayMode */
+        return false;
+    }
+    UINT32 mw = 0, mh = 0;
+    ((U32Fn)mode->v->m[0])(mode, &mw);     /* get_ResolutionWidthInRawPixels */
+    ((U32Fn)mode->v->m[1])(mode, &mh);     /* get_ResolutionHeightInRawPixels */
+    mode->v->Release(mode);
+    *w = (int)mw;
+    *h = (int)mh;
+    return mw && mh;
+}
+
+void uwp_tv_mode_restore(void)
+{
+    static const wchar_t name[] = L"Windows.Graphics.Display.Core.HdmiDisplayInformation";
+    HSTRING_HEADER hh;
+    HSTRING hs;
+    Insp *f = NULL, *hdi = NULL;
+    if (FAILED(WindowsCreateStringReference(name, (UINT32)(sizeof(name) / sizeof(name[0]) - 1), &hh, &hs)) ||
+        FAILED(RoGetActivationFactory(hs, &k_iid_hdmistat, (void **)&f)) || !f) {
+        return;
+    }
+    typedef HRESULT(STDMETHODCALLTYPE * ViewFn)(Insp *, Insp **);
+    ((ViewFn)f->v->m[0])(f, &hdi);         /* GetForCurrentView */
+    f->v->Release(f);
+    if (!hdi) {
+        return;
+    }
+    int w0 = 0, h0 = 0;
+    tv_mode_size(hdi, &w0, &h0);
+    Insp *op = NULL, *info = NULL;
+    typedef HRESULT(STDMETHODCALLTYPE * DefFn)(Insp *, Insp **);
+    if (SUCCEEDED(((DefFn)hdi->v->m[2])(hdi, &op)) && op) {     /* SetDefaultDisplayModeAsync */
+        op->v->QueryInterface(op, &k_iid_async, (void **)&info);
+        const uint64_t t0 = SDL_GetTicks();
+        int status = 0;
+        while (info && SDL_GetTicks() - t0 < 4000) {
+            typedef HRESULT(STDMETHODCALLTYPE * StatusFn)(Insp *, int *);
+            if (FAILED(((StatusFn)info->v->m[1])(info, &status)) || status != 0) {    /* get_Status */
+                break;
+            }
+            SDL_PumpEvents();
+            SDL_Delay(10);
+        }
+        if (info) {
+            info->v->Release(info);
+        }
+        op->v->Release(op);
+    }
+    int w = 0, h = 0;
+    if (tv_mode_size(hdi, &w, &h)) {
+        g_tv_w = w;
+        g_tv_h = h;
+    }
+    hdi->v->Release(hdi);
+    nc_log("xbased-app", "the TV's mode: %dx%d, the console's own %dx%d", w0, h0, w, h);
+}
+
+void uwp_tv_size(int *w, int *h)
+{
+    if (g_tv_w > 0 && g_tv_h > 0 && (*w > g_tv_w || *h > g_tv_h)) {
+        *w = g_tv_w;
+        *h = g_tv_h;
+    }
+}
+
 /* ---------------------------------------------------------- folders */
 
 /* SDL3-uwp's (SDL_system.h, SDL_PLATFORM_WINRT): ApplicationData's folders */

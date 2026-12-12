@@ -46,6 +46,13 @@ unsigned long long uwp_mem_limit(void);
 /* the console user's languages, first the preferred, as tags ("es-ES"):
  * how many went in tags (up to max) */
 int uwp_user_languages(char tags[][16], int max);
+/* The TV back in the console's own mode (HdmiDisplayInformation's
+ * SetDefaultDisplayModeAsync), after SDL-uwp moved it to the sharpest mode
+ * the TV lists: a TV that takes a 4K signal on a 1080p panel showed its
+ * middle, the menu twice too big. The window's thread, after SDL_Init. */
+void uwp_tv_mode_restore(void);
+/* *w, *h no bigger than that mode (unchanged if unknown) */
+void uwp_tv_size(int *w, int *h);
 /* the game's window: SDL's CoreWindow (IInspectable) */
 void *uwp_core_window(void *sdl_window);
 /* no pointer over the window (its PointerCursor none): SDL3-uwp's hidden

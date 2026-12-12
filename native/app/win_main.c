@@ -3725,6 +3725,9 @@ int main(int argc, char *argv[])
         fatal_box("xbased", SDL_GetError());
         return 1;
     }
+#ifdef XBASED_UWP
+    uwp_tv_mode_restore();      /* the console's own TV mode, not SDL-uwp's sharpest (uwp.h) */
+#endif
 #ifndef _WIN32
     {
         /* a hangup (the terminal xbased was started from, closed) taken as
@@ -4136,6 +4139,9 @@ int main(int argc, char *argv[])
     g_nw.sdl_window = win;
     int pw = 0, ph = 0;
     SDL_GetWindowSizeInPixels(win, &pw, &ph);
+#ifdef XBASED_UWP
+    uwp_tv_size(&pw, &ph);
+#endif
     g_nw.width = pw;
     g_nw.height = ph;
 
@@ -4328,6 +4334,9 @@ int main(int argc, char *argv[])
                 wheels_changed();
                 break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+#ifdef XBASED_UWP
+                uwp_tv_size(&ev.window.data1, &ev.window.data2);
+#endif
                 g_nw.width = ev.window.data1;
                 g_nw.height = ev.window.data2;
                 break;
