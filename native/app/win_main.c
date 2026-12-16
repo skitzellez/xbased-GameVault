@@ -4541,6 +4541,8 @@ int main(int argc, char *argv[])
             if (g_core.kernel.quit) {
                 if (g_core.kernel.quit_no_dash) {
                     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "xbased", T(S_NO_DASHBOARD), win);
+                } else if (g_core.kernel.quit_dash_update) {
+                    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "xbased", T(S_NO_DASH_UPDATE), win);
                 } else {
                     fx_out();
                 }

@@ -1300,6 +1300,19 @@ static bool relaunch_page(NcKernel *k, NcFrame *f, uint32_t page)
     if (page) {
         uint8_t *pg = nc_vm_host(k->vm, page);
         const bool named = nc_kernel_launch_xbe(pg, xbe, sizeof(xbe));
+        /* The disc's dashboard update (Halo 2 runs it for Xbox Live when the
+         * dashboard on C: is older than it needs) with no dashboard on C: at
+         * all: it has nothing to update and stops with an unhandled
+         * exception ("DashUnhandledExceptionFilter called -- Rebooting"),
+         * which closed the game with no word (Game Vault reports 12-12, 3 in
+         * a row). It isn't run: the game closes and the app says why. */
+        if (named && !strcasecmp(name_of(xbe), "dashupdate.xbe") &&
+            !nc_io_host_file(NC_DASHBOARD_PATH, host, sizeof(host))) {
+            k->quit = true;
+            k->quit_dash_update = true;
+            nc_kernel_request_stop(k, f, "the disc's dashboard update (%s) not run: no dashboard on C: to update", xbe);
+            return true;
+        }
         go = dashboard_page(pg, xbe, sizeof(xbe)) ||
              (named && strcasecmp(xbe, NC_DASHBOARD_PATH) &&
               (!strncasecmp(xbe, "\\Device\\CdRom0", 14) || nc_io_host_file(xbe, host, sizeof(host))));
