@@ -37,6 +37,9 @@
 #include "hw/xbox/hle/vk/share.h"
 #include "native/app/ui/xbox_data.h"
 #include "native/app/ui/xemu_import.h"
+#ifdef XBASED_UWP
+#include "native/app/gvrp/gv_remote.h"   /* Game Vault's remote play */
+#endif
 #include "native/app/win_aslr.h"
 #include "native/core/nbd_image.h"
 #include "native/core/gdox_image.h"
@@ -528,6 +531,10 @@ void gv_link_poll(void)
     char xnet[32], xdns[64];
     gv_query(u, "xnet", xnet, sizeof(xnet));
     gv_query(u, "xnetdns", xdns, sizeof(xdns));
+    /* remote play (remote=<port>.<token>): a linked phone plays this game (native/app/gvrp/gv_remote.c) */
+    char rem[64];
+    gv_query(u, "remote", rem, sizeof(rem));
+    SetEnvironmentVariableA("XBASED_GVREMOTE", rem[0] ? rem : NULL);
     SetEnvironmentVariableA("XBASED_GVXNET", xnet[0] ? xnet : NULL);
     SetEnvironmentVariableA("XBASED_GVXNETDNS_LINK", xdns[0] ? xdns : NULL);
     SetEnvironmentVariableA("XBASED_GVXNETDNS", NULL);
@@ -1894,6 +1901,9 @@ static void update_pads(bool focused)
             s.ry = m.ry;
             if (i == 0) {
                 nc_auto_pad(&s);
+#ifdef XBASED_UWP
+                gv_remote_pad(&s);   /* Game Vault's remote play: the phone's controller as player 1's too */
+#endif
             }
             /* toggled and held buttons (#543), on what the game would get */
             m.buttons = s.buttons;
@@ -4219,6 +4229,15 @@ int main(int argc, char *argv[])
 #ifdef _WIN32
     gv_import_saves(hdd, disc);     /* Game Vault: xemu's saves of this game, the first time */
     gv_xnet(hdd);                   /* Game Vault: the game's Xbox Live network (Insignia or XB Online) */
+#ifdef XBASED_UWP
+    {
+        char rem[64];
+        if (GetEnvironmentVariableA("XBASED_GVREMOTE", rem, sizeof(rem)) && rem[0]) {
+            SetEnvironmentVariableA("XBASED_GVREMOTE", NULL);   /* this run's only (a relaunch is not the phone's) */
+            gv_remote_start(rem);
+        }
+    }
+#endif
     if (xi_gv_keys_on(hdd)) {
         /* a console Game Vault made xemu's: a retail kernel's title keys, in every run (its saves are xemu's kind) */
         uint8_t ck[16];
@@ -4819,6 +4838,11 @@ int main(int argc, char *argv[])
                 nc_log("xbased-app", "Menu + LB + RB held 2 s: back to Game Vault");
                 close_xbased(win);
             }
+        }
+        if (gv_remote_quit_requested()) {   /* the phone pressed back twice (remote play) */
+            nc_log("xbased-app", "remote play: the phone closed the game: back to Game Vault");
+            gv_remote_stop();
+            close_xbased(win);
         }
 #endif
         state_request_poll();

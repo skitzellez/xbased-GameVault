@@ -53,10 +53,14 @@ if(WIN32)
     # import libraries' (no shortcuts nor network drives there)
     target_sources(xbased PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/compat/uwp/uwp_fs.c"
       "${CMAKE_CURRENT_SOURCE_DIR}/compat/uwp/uwp_sys.c" "${CMAKE_CURRENT_SOURCE_DIR}/compat/uwp/uwp_http.cpp"
-      "${CMAKE_CURRENT_SOURCE_DIR}/compat/uwp/uwp_audio.c")
+      "${CMAKE_CURRENT_SOURCE_DIR}/compat/uwp/uwp_audio.c"
+      # Game Vault's remote play: the stream to a linked phone (app/gvrp)
+      "${CMAKE_CURRENT_SOURCE_DIR}/app/gvrp/gv_remote.c" "${CMAKE_CURRENT_SOURCE_DIR}/app/gvrp/gvrp_host.cpp")
     # Media Foundation looked up (app/wma_win.cpp); msxml6: the downloads' GUIDs (compat/uwp/uwp_http.cpp);
     # xaudio2_9: the sound out (compat/uwp/uwp_audio.c)
     target_link_libraries(xbased PRIVATE windowsapp uuid mfuuid msxml6 xaudio2_9)
+    # remote play (app/gvrp/gvrp_host.cpp): the console's hardware H.264 encoder (Media Foundation) on D3D11
+    target_link_libraries(xbased PRIVATE mfplat d3d11 dxgi)
   else()
     target_link_libraries(xbased PRIVATE ole32 uuid shell32 mpr)   # the desktop shortcuts (app/ui/shortcut.c); mpr: a network drive's share (dash_browse.c)
     target_link_libraries(xbased PRIVATE mfuuid)   # the custom soundtracks' songs into WMA (app/wma_win.cpp looks Media Foundation up)

@@ -140,6 +140,8 @@ static void fill(uint8_t *stream, int bytes)
  * silence. */
 static SDL_AudioStream *g_sdl;
 static float g_volume = 1.0f;
+/* Game Vault's remote play (native/app/gvrp/gv_remote.c): the sound as it goes out, to the phone too */
+void (*apu_out_tap)(const void *pcm, int bytes, int channels);
 
 static void SDLCALL on_sdl(void *user, SDL_AudioStream *s, int additional, int total)
 {
@@ -152,6 +154,10 @@ static void SDLCALL on_sdl(void *user, SDL_AudioStream *s, int additional, int t
         }
         fill(buf, n);
         SDL_PutAudioStreamData(s, buf, n);
+        void (*tap)(const void *, int, int) = apu_out_tap;
+        if (tap) {
+            tap(buf, n, g_apu_out_channels);
+        }
         additional -= n;
     }
 }

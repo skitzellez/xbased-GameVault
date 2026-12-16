@@ -1810,6 +1810,11 @@ static void sl_sync(void)
     pthread_mutex_unlock(&g_sl.lock);
 }
 
+/* Game Vault's remote play (native/app/gvrp/gv_remote.c): while a phone wants pictures, each refresh's game picture
+ * is copied out as a screenshot is (the same buffer and thread, no file: shot_path empty) and handed over */
+bool (*hle_stream_wants)(void);
+void (*hle_stream_frame)(const void *px, uint32_t w, uint32_t h, bool rgba);
+
 void hle_present_shot(const char *path)
 {
     snprintf(g_ps.shot_path, sizeof(g_ps.shot_path), "%s", path);
@@ -1962,13 +1967,23 @@ static void shot_write(void)
     const char *path = g_sj.path;
     void *map = NULL;
     if (T.vkMapMemory(g_hvk.dev, g_ps.shot_mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) {
-        shot_ended_at(path, false, "its copy couldn't be read (vkMapMemory)");
+        if (path[0]) {
+            shot_ended_at(path, false, "its copy couldn't be read (vkMapMemory)");
+        }
         return;
     }
     if (g_ps.shot_flush) {
         const VkMappedMemoryRange mr = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = g_ps.shot_mem,
                                          .size = VK_WHOLE_SIZE };
         T.vkInvalidateMappedMemoryRanges(g_hvk.dev, 1, &mr);
+    }
+    if (!path[0]) {   /* remote play's picture (hle_stream_frame) */
+        void (*give)(const void *, uint32_t, uint32_t, bool) = hle_stream_frame;
+        if (give) {
+            give(map, w, h, rgba);
+        }
+        T.vkUnmapMemory(g_hvk.dev, g_ps.shot_mem);
+        return;
     }
     const int64_t t0 = hle_now_ns();
     const size_t pl = strlen(path);
@@ -2033,7 +2048,7 @@ static void *shot_thread(void *arg)
     const VkResult r = hle_tl_sem_wait(g_ps.tl, g_sj.value, 5000000000ull);
     if (r == VK_SUCCESS) {
         shot_write();
-    } else {
+    } else if (g_sj.path[0]) {
         shot_ended_at(g_sj.path, false, "its pass didn't finish (vkWaitSemaphores)");
     }
     __atomic_store_n(&g_sj.busy, 0, __ATOMIC_RELEASE);
@@ -4116,6 +4131,12 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
     }
     T.vkCmdEndRendering(cb);
     bool shot = false;
+    if (!g_ps.shot_want && hle_stream_wants && !__atomic_load_n(&g_sj.busy, __ATOMIC_ACQUIRE) && hle_stream_wants()) {
+        /* remote play: this refresh's game picture, copied as a screenshot (no file) */
+        g_ps.shot_path[0] = 0;
+        g_ps.shot_game = true;
+        g_ps.shot_want = true;
+    }
     if (g_ps.shot_want && !__atomic_load_n(&g_sj.busy, __ATOMIC_ACQUIRE)) {
         if (!g_ps.shot_can) {
             shot_ended(false, "the window's pictures can't be copied (its swapchain has no transfer source)");
