@@ -44,6 +44,9 @@
   dropped, the CRT beam simulator with V-Sync off put most of a frame's
   subframes in one refresh, and displays above 200 Hz had their refresh
   measured wrong (#731).
+- Controllers take as long to show up after the console starts as on a
+  real one, which Call of Duty Finest Hour needs (#725). The Xbox version
+  had this since 1.3.6.1.
 
 ## 1.3.6 (2026-12)
 
