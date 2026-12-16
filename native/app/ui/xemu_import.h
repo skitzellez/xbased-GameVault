@@ -85,6 +85,9 @@ int xi_resign_downloads(const char *hdd, uint32_t title_id);
  * this disc's games' saves made here before moved to those keys, as Game Vault starts a game (xemu_import.c).
  * toml: Game Vault's xbased-xemu.toml (NULL / "": the retail title keys alone). */
 void xi_gv_prepare(const char *toml, const char *hdd, const uint32_t *ids, int n, const char *disc);
+/* the Xbox Live network for this run (Game Vault's xnet=): 1 Insignia, 2 XB Online; its accounts put on the disk.
+ * False (why says it): left as it is */
+bool xi_gv_xnet(const char *toml, const char *hdd, int want, const char **why);
 /* the hard disk folder's console signs as a retail one (xi_gv_prepare ran on it) */
 bool xi_gv_keys_on(const char *hdd);
 /* the retail certificate key, from the OXOS BIOS in the package */

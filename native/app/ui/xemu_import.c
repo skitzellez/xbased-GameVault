@@ -3345,6 +3345,24 @@ void xi_gv_prepare(const char *tomlp, const char *hdd, const uint32_t *ids, int 
                 SDL_free(cur);
                 if (SDL_SaveFile(raw, area, GV_CONFIG_AREA)) {
                     SDL_SaveFile(last, area, GV_CONFIG_AREA);
+                    /* its accounts are of the network xemu last set up (xemu's xnet_now.txt): this disk's note too
+                     * (xi_gv_xnet) */
+                    char xn[1200], ours[1200];
+                    snprintf(xn, sizeof(xn), "%s", eep);
+                    char *cut = strrchr(xn, '\\'), *cut2 = strrchr(xn, '/');
+                    if (cut2 > cut) {
+                        cut = cut2;
+                    }
+                    if (cut) {
+                        snprintf(cut + 1, sizeof(xn) - (size_t)(cut + 1 - xn), "%s",
+                                 strstr(hddp, "_free") ? "xnet_now_free.txt" : "xnet_now.txt");
+                        size_t nn = 0;
+                        char *now = SDL_LoadFile(xn, &nn);
+                        snprintf(ours, sizeof(ours), "%s/xnet_now.txt", hdd);
+                        const bool xbl = now && strstr(now, "xbl");
+                        SDL_SaveFile(ours, xbl ? "xbl" : "insignia", xbl ? 3 : 8);
+                        SDL_free(now);
+                    }
                     if (log) {
                         fprintf(log, "xemu's Xbox Live accounts (its hard disk's config area) brought in\n");
                     }
@@ -3397,4 +3415,398 @@ void xi_gv_prepare(const char *tomlp, const char *hdd, const uint32_t *ids, int 
     if (log) {
         fclose(log);
     }
+}
+
+/* ---- Game Vault: the Xbox Live network a game plays on (Insignia or XB Online) ----
+ * Game Vault's link says xnet=insignia or xnet=xbl (XB Online, xb.live). Each network has its own accounts in the
+ * hard disk's config area (sectors 8..15: 8 the network settings, kept; 9 the console's machine account, 10..15 the
+ * gamertags), here raw-partition0.bin. Before the Xbox starts, the sectors of the network last used are kept in
+ * that network's file in the hard disk folder (xnet_insignia.bin / xnet_xbl.bin) and the wanted network's put in:
+ * Insignia's back byte for byte (its records are signed by Insignia and cannot be made again), XB Online's made from
+ * the account Game Vault signed in with (xbo_account.txt next to xemu's EEPROM: gamertag, xuid, user_key,
+ * machine_key, serial). native/net/nat.c then sends the Xbox's Live lookups to XB Online's resolver. As Game Vault's
+ * xemu does (its ui/xemu.c, the same records); they follow xbl-online (https://github.com/x11x00x00x/xbl-online,
+ * MIT License, Copyright (c) 2026 x11x00x00x), the library xb.live publishes for this. */
+#define XN_LBA 8
+#define XN_COUNT 8
+#define XN_SEC 512
+#define XN_DATA 492
+
+static void xn_st32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8), p[2] = (uint8_t)(v >> 16), p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t xn_ld32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void xn_hmac(const uint8_t *key, size_t klen, const void *data, size_t dlen, uint8_t out[20])
+{
+    nc_hmac_sha1(key, klen, data, dlen, NULL, 0, out);
+}
+
+/* the account key is kept 3DES-CBC wrapped under a key made from the hard disk key */
+static void xn_wrap(const uint8_t hd[16], uint8_t key[16], const uint8_t iv[8])
+{
+    static const uint8_t m1[16] = {0x2B, 0xB8, 0xD9, 0xEF, 0xD2, 0x04, 0x6D, 0x9D,
+                                   0x1F, 0x39, 0xB1, 0x5B, 0x46, 0x58, 0x01, 0xD7};
+    static const uint8_t m2[16] = {0x1E, 0x05, 0xD7, 0x3A, 0xA4, 0x20, 0x6A, 0x7B,
+                                   0xA0, 0x5B, 0xCD, 0xDF, 0xAD, 0x26, 0xD3, 0xDE};
+    uint8_t d1[20], d2[20], des[24];
+    xn_hmac(m1, 16, hd, 16, d1);
+    xn_hmac(m2, 16, hd, 16, d2);
+    memcpy(des, d1, 4);
+    memcpy(des + 4, d2, 20);
+    nc_des_parity(des, sizeof(des));
+    NcDes k[3];
+    for (int i = 0; i < 3; i++) {
+        nc_des_key(&k[i], des + 8 * i);
+    }
+    uint8_t prev[8];
+    memcpy(prev, iv, 8);
+    for (int b = 0; b < 2; b++) {   /* CBC */
+        uint8_t blk[8];
+        for (int i = 0; i < 8; i++) {
+            blk[i] = key[8 * b + i] ^ prev[i];
+        }
+        nc_des3_block(k, key + 8 * b, blk, true);
+        memcpy(prev, key + 8 * b, 8);
+    }
+}
+
+static uint32_t xn_checksum(const uint8_t *b, uint32_t count)
+{
+    uint32_t eax = 0, ebx = 0;
+    for (uint32_t i = 0; i < count / 4; i++) {
+        uint64_t t = (uint64_t)eax + xn_ld32(b + i * 4);
+        eax = (uint32_t)t;
+        if (t >> 32) {
+            ebx++;
+        }
+    }
+    uint64_t t = (uint64_t)eax + ebx;
+    eax = (uint32_t)t;
+    if (t >> 32) {
+        eax++;
+    }
+    return eax;
+}
+
+static void xn_sector(uint8_t *sec, const uint8_t *data, size_t len)
+{
+    memset(sec, 0, XN_SEC);
+    xn_st32(sec, 0x79132568);
+    xn_st32(sec + 4, 1);
+    xn_st32(sec + 8, 1);
+    if (data) {
+        memcpy(sec + 12, data, len < XN_DATA ? len : XN_DATA);
+    }
+    xn_st32(sec + 0x1FC, 0xAA550000);
+    xn_st32(sec + 0x1F8, ~xn_checksum(sec, XN_SEC));
+}
+
+static uint32_t xn_time(void)
+{
+    const uint64_t base = 0x01BF5C72FEFB6A60ULL;
+    uint64_t ft = ((uint64_t)time(NULL) + 11644473600ULL) * 10000000ULL;
+    if (ft < base) {
+        return 1;
+    }
+    uint64_t ticks = (ft - base) / 20000000ULL;
+    return ticks > 0xFFFFFFFFu ? 0xFFFFFFFFu : (ticks ? (uint32_t)ticks : 1);
+}
+
+/* the 108-byte stored account: HMAC (hard disk key) over the key in the clear, then the key wrapped */
+static void xn_rec108(uint8_t rec[120], uint64_t xuid, const char *name, const uint8_t hd[16], const uint8_t key[16],
+                      const uint8_t iv[8], bool stamp)
+{
+    uint8_t digest[20];
+    memset(rec, 0, 120);
+    for (int i = 0; i < 8; i++) {
+        rec[i] = (uint8_t)(xuid >> (8 * i));
+    }
+    size_t nl = strlen(name);
+    memcpy(rec + 0x0C, name, nl < 16 ? nl : 16);
+    memcpy(rec + 0x24, "xb.live", 7);
+    memcpy(rec + 0x38, "passport.net", 12);
+    memcpy(rec + 0x50, key, 16);
+    xn_st32(rec + 0x60, stamp ? xn_time() : 0);   /* the machine account's stays zero */
+    xn_hmac(hd, 16, rec, 0x64, digest);
+    memcpy(rec + 0x64, digest, 8);
+    xn_wrap(hd, rec + 0x50, iv);
+}
+
+static bool xn_hex(const char *s, uint8_t *out, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        int v[2];
+        for (int j = 0; j < 2; j++) {
+            char c = s[2 * i + j];
+            v[j] = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            if (v[j] < 0) {
+                return false;
+            }
+        }
+        out[i] = (uint8_t)(v[0] << 4 | v[1]);
+    }
+    s += 2 * n;
+    return !*s || *s == '\r' || *s == '\n' || *s == ' ';
+}
+
+/* a "key=value" line's value (to the line's end, no spaces kept), "" when missing */
+static void xn_field(const char *text, const char *key, char *out, size_t cap)
+{
+    out[0] = 0;
+    size_t kl = strlen(key);
+    for (const char *p = text; p && *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL) {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (!strncmp(p, key, kl) && p[kl] == '=') {
+            p += kl + 1;
+            size_t n = 0;
+            while (p[n] && p[n] != '\r' && p[n] != '\n' && n + 1 < cap) {
+                out[n] = p[n];
+                n++;
+            }
+            while (n && out[n - 1] == ' ') {
+                n--;
+            }
+            out[n] = 0;
+            return;
+        }
+    }
+}
+
+/* XB Online's sectors 9..15 for the account Game Vault signed in with; false (and why) when it can't be done */
+static bool xn_build_xbl(uint8_t *secs, const char *acct, const char *eep_ours, const char **why)
+{
+    size_t an = 0, en = 0;
+    char *text = SDL_LoadFile(acct, &an);
+    if (!text) {
+        *why = "no XB Online account yet (sign in in Game Vault)";
+        return false;
+    }
+    char gamertag[40], xs[40], mxs[40], uk[80], mk[80], serial[40];
+    xn_field(text, "gamertag", gamertag, sizeof(gamertag));
+    xn_field(text, "xuid", xs, sizeof(xs));
+    xn_field(text, "machine_xuid", mxs, sizeof(mxs));
+    xn_field(text, "user_key", uk, sizeof(uk));
+    xn_field(text, "machine_key", mk, sizeof(mk));
+    xn_field(text, "serial", serial, sizeof(serial));
+    SDL_free(text);
+    gamertag[16] = 0;
+    uint8_t user_key[16], machine_key[16], hd[16];
+    const uint64_t xuid = strtoull(xs, NULL, 16), machine_xuid = strtoull(mxs, NULL, 16);
+    const bool has_user = strlen(uk) == 32 && xn_hex(uk, user_key, 16);
+    const bool has_machine = strlen(mk) == 32 && xn_hex(mk, machine_key, 16);
+    if (!gamertag[0] || !xuid || !has_user) {
+        *why = "the XB Online account file is incomplete";
+        return false;
+    }
+    /* the account belongs to the console it was registered for: this EEPROM's serial and hard disk key (xemu's,
+     * which xi_gv_prepare made this console's) */
+    uint8_t *ee = SDL_LoadFile(eep_ours, &en);
+    if (!ee || en != 256 || !eeprom_hd_key(ee, hd)) {
+        SDL_free(ee);
+        *why = "the EEPROM could not be read";
+        return false;
+    }
+    if (serial[0] && (strlen(serial) != 12 || memcmp(serial, ee + 0x34, 12))) {
+        SDL_free(ee);
+        *why = "the XB Online account was made for another console (sign in again in Game Vault)";
+        return false;
+    }
+    memcpy(serial, ee + 0x34, 12);
+    serial[12] = 0;
+    SDL_free(ee);
+
+    uint8_t data[XN_DATA], rec[120], handle[8], digest[20], seed[32];
+    size_t n = 0;
+    for (int i = 0; i < 8; i++) {
+        seed[n++] = (uint8_t)(xuid >> (8 * i));
+    }
+    for (int i = 0; gamertag[i] && n < sizeof(seed); i++) {
+        seed[n++] = (uint8_t)gamertag[i];
+    }
+    xn_hmac(hd, 16, seed, n, digest);
+    memcpy(handle, digest, 8);
+    if (!handle[0] && !handle[1] && !handle[2] && !handle[3]) {
+        handle[0] = 1;
+    }
+    /* 9: the console's machine account SN.<serial> */
+    if (has_machine && machine_xuid) {
+        static const uint8_t iv[8] = {0x7B, 0x35, 0xA8, 0xB7, 0x27, 0xED, 0x43, 0x7A};
+        char sn[16];
+        snprintf(sn, sizeof(sn), "SN.%s", serial);
+        xn_rec108(rec, machine_xuid, sn, hd, machine_key, iv, false);
+        xn_sector(secs + 1 * XN_SEC, rec, 108);
+    } else {
+        memset(secs + 1 * XN_SEC, 0, XN_SEC);
+    }
+    /* 10: empty (no header), as on a console whose dashboard set up the account: games find the account through
+     * the index (11) and its slot (12) */
+    memset(secs + 2 * XN_SEC, 0, XN_SEC);
+    /* 11: the index (one slot and its handle) */
+    memset(data, 0, sizeof(data));
+    xn_st32(data, 1);
+    memcpy(data + 4, handle, 8);
+    xn_sector(secs + 3 * XN_SEC, data, sizeof(data));
+    /* 12: the stored account games list; 13..15 empty */
+    xn_rec108(rec, xuid, gamertag, hd, user_key, handle, true);
+    xn_sector(secs + 4 * XN_SEC, rec, 108);
+    memset(secs + 5 * XN_SEC, 0, (XN_COUNT - 5) * XN_SEC);
+    return true;
+}
+
+/* sectors 9..15 hold any account (a begin signature and some data) */
+static bool xn_has_accounts(const uint8_t *secs)
+{
+    for (int i = 1; i < XN_COUNT; i++) {
+        const uint8_t *s = secs + i * XN_SEC;
+        if (xn_ld32(s) != 0x79132568) {
+            continue;
+        }
+        for (int j = 12; j < 12 + XN_DATA; j++) {
+            if (s[j]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* 1 Insignia / 2 XB Online, from a network note ("insignia" / "xbl"); a disk from before: Insignia's */
+static int xn_now(const char *path)
+{
+    size_t n = 0;
+    char *t = SDL_LoadFile(path, &n);
+    const int now = t && strstr(t, "xbl") ? 2 : 1;
+    SDL_free(t);
+    return now;
+}
+
+static void xn_path(char *out, size_t cap, const char *dir, const char *name)
+{
+    snprintf(out, cap, "%s/%s", dir, name);
+}
+
+/* xemu's folder (its EEPROM's) and whether its disk is the free BIOS's (its network notes are then _free) */
+static bool xn_xemu_dir(const char *tomlp, char *dir, size_t cap, bool *free_bios)
+{
+    size_t tn = 0;
+    char *toml = tomlp && tomlp[0] ? SDL_LoadFile(tomlp, &tn) : NULL;
+    char eep[1100] = "", hddp[1100] = "";
+    if (toml) {
+        toml_value(toml, "eeprom_path", eep, sizeof(eep));
+        toml_value(toml, "hdd_path", hddp, sizeof(hddp));
+    }
+    SDL_free(toml);
+    char *cut = strrchr(eep, '\\');
+    char *cut2 = strrchr(eep, '/');
+    if (cut2 > cut) {
+        cut = cut2;
+    }
+    if (!cut) {
+        return false;
+    }
+    *cut = 0;
+    snprintf(dir, cap, "%s", eep);
+    *free_bios = strstr(hddp, "_free") != NULL;
+    return true;
+}
+
+/* want: 1 Insignia, 2 XB Online. The Xbox not started yet. False: the network left as it is (nat.c then sends
+ * nothing to XB Online) */
+bool xi_gv_xnet(const char *tomlp, const char *hdd, int want, const char **why)
+{
+    *why = "";
+    char xdir[1100], raw[1200], ours_now[1200], snap_now[1200], acct[1200], eep_ours[1200], first[1200];
+    bool free_bios = false;
+    if (!xn_xemu_dir(tomlp, xdir, sizeof(xdir), &free_bios)) {
+        *why = "no xemu folder from Game Vault";
+        return false;
+    }
+    xn_path(raw, sizeof(raw), hdd, "raw-partition0.bin");
+    xn_path(ours_now, sizeof(ours_now), hdd, "xnet_now.txt");
+    xn_path(acct, sizeof(acct), xdir, "xbo_account.txt");
+    xn_path(eep_ours, sizeof(eep_ours), hdd, "eeprom.bin");
+    size_t rn = 0;
+    uint8_t *area = SDL_LoadFile(raw, &rn);
+    if (!area || rn < (XN_LBA + XN_COUNT) * XN_SEC) {
+        /* no config area yet (a new disk): its sectors start empty */
+        uint8_t *grown = realloc(area, (XN_LBA + XN_COUNT) * XN_SEC);
+        if (!grown) {
+            SDL_free(area);
+            *why = "no memory";
+            return false;
+        }
+        memset(grown + (area ? rn : 0), 0, (XN_LBA + XN_COUNT) * XN_SEC - (area ? rn : 0));
+        area = grown;
+        rn = (XN_LBA + XN_COUNT) * XN_SEC;
+    }
+    uint8_t *cur = area + XN_LBA * XN_SEC;
+    const int now = xn_now(ours_now);
+    xn_path(snap_now, sizeof(snap_now), hdd, now == 2 ? "xnet_xbl.bin" : "xnet_insignia.bin");
+    xn_path(first, sizeof(first), hdd, "xnet_before.bin");
+    if (!SDL_GetPathInfo(first, NULL)) {   /* the way back if anything goes wrong: never written again */
+        SDL_SaveFile(first, cur, XN_COUNT * XN_SEC);
+    }
+    SDL_PathInfo pa, pm;
+    const bool account_newer = SDL_GetPathInfo(acct, &pa) && (!SDL_GetPathInfo(ours_now, &pm) || pa.modify_time >= pm.modify_time);
+    if (want != now) {
+        /* keep the network being left; an empty disk never replaces a copy that has accounts */
+        size_t on = 0;
+        uint8_t *old = SDL_LoadFile(snap_now, &on);
+        const bool keep_old = old && on == XN_COUNT * XN_SEC && xn_has_accounts(old) && !xn_has_accounts(cur);
+        SDL_free(old);
+        if (!keep_old) {
+            SDL_SaveFile(snap_now, cur, XN_COUNT * XN_SEC);
+        }
+    }
+    uint8_t next[XN_COUNT * XN_SEC];
+    memcpy(next, cur, sizeof(next));
+    bool write = false, ok = true;
+    if (want == 1 && want != now) {
+        /* Insignia's own copy here, else xemu's (made by Game Vault's xemu when it switched) */
+        char snap[1200];
+        size_t sn = 0;
+        xn_path(snap, sizeof(snap), hdd, "xnet_insignia.bin");
+        uint8_t *saved = SDL_LoadFile(snap, &sn);
+        if (!saved || sn != XN_COUNT * XN_SEC) {
+            SDL_free(saved);
+            xn_path(snap, sizeof(snap), xdir, free_bios ? "xnet_insignia_free.bin" : "xnet_insignia.bin");
+            saved = SDL_LoadFile(snap, &sn);
+        }
+        if (saved && sn == XN_COUNT * XN_SEC) {
+            memcpy(next + XN_SEC, saved + XN_SEC, (XN_COUNT - 1) * XN_SEC);   /* byte for byte */
+            write = true;
+        }
+        SDL_free(saved);
+    } else if (want == 2 && (want != now || account_newer)) {
+        if (xn_build_xbl(next, acct, eep_ours, why)) {
+            write = true;
+        } else {
+            ok = false;
+        }
+    }
+    if (ok && write) {
+        memcpy(cur, next, sizeof(next));
+        if (!SDL_SaveFile(raw, area, rn)) {
+            *why = "the account sectors could not be written";
+            ok = false;
+        }
+    }
+    if (ok) {
+        SDL_SaveFile(ours_now, want == 2 ? "xbl" : "insignia", want == 2 ? 3 : 8);
+        if (!write) {
+            *why = "accounts already in place";
+        } else {
+            *why = "accounts switched";
+        }
+    }
+    SDL_free(area);
+    return ok;
 }

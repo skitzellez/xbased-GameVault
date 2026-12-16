@@ -524,6 +524,13 @@ void gv_link_poll(void)
     char toml[1100];
     gv_query(u, "xemutoml", toml, sizeof(toml));
     SetEnvironmentVariableA("XBASED_GVTOML", toml[0] ? toml : NULL);
+    /* the Xbox Live network for this game (xnet=insignia / xnet=xbl, xnetdns= XB Online's resolver): gv_xnet */
+    char xnet[32], xdns[64];
+    gv_query(u, "xnet", xnet, sizeof(xnet));
+    gv_query(u, "xnetdns", xdns, sizeof(xdns));
+    SetEnvironmentVariableA("XBASED_GVXNET", xnet[0] ? xnet : NULL);
+    SetEnvironmentVariableA("XBASED_GVXNETDNS_LINK", xdns[0] ? xdns : NULL);
+    SetEnvironmentVariableA("XBASED_GVXNETDNS", NULL);
     /* (tests on a console: autocmd=1 reads scripted inputs from auto_cmd.txt in the data folder as it grows, win_auto.c;
      * pictures in its shots folder. Game Vault never sends it) */
     char ac[8], acp[MAX_PATH + 32];
@@ -575,6 +582,36 @@ static bool gv_has_saves(const char *hdd, uint32_t id)
         SDL_free(e);
     }
     return false;
+}
+
+/* Game Vault's xnet= for this run: that network's accounts on the disk (xemu_import.c, xi_gv_xnet); on XB Online
+ * its resolver for the Live lookups (XBASED_GVXNETDNS, native/net/nat.c) */
+extern char nc_net_xnet_dns[64];   /* native/net/nat.c */
+static void gv_xnet(const char *hdd)
+{
+    char want[32] = "", toml[1100] = "", dns[64] = "";
+    SetEnvironmentVariableA("XBASED_GVXNETDNS", NULL);
+    if (!GetEnvironmentVariableA("XBASED_GVXNET", want, sizeof(want)) ||
+        !GetEnvironmentVariableA("XBASED_GVTOML", toml, sizeof(toml))) {
+        return;
+    }
+    const int w = !strcmp(want, "xbl") ? 2 : !strcmp(want, "insignia") ? 1 : 0;
+    if (!w) {
+        return;
+    }
+    const char *why = "";
+    if (!xi_gv_xnet(toml, hdd, w, &why)) {
+        nc_log("xbased-app", "online: %s not set up: %s; network left as it is", w == 2 ? "XB Online" : "Insignia", why);
+        return;
+    }
+    if (w == 2) {
+        if (!GetEnvironmentVariableA("XBASED_GVXNETDNS_LINK", dns, sizeof(dns)) || !dns[0]) {
+            snprintf(dns, sizeof(dns), "%s", "152.42.145.249");   /* xb.live's, 2026-11-17 */
+        }
+        SetEnvironmentVariableA("XBASED_GVXNETDNS", dns);
+        snprintf(nc_net_xnet_dns, sizeof(nc_net_xnet_dns), "%s", dns);
+    }
+    nc_log("xbased-app", "online: %s for this game (%s)", w == 2 ? "XB Online (xb.live)" : "Insignia", why);
 }
 
 static void gv_import_saves(const char *hdd, const char *disc)
@@ -4181,6 +4218,7 @@ int main(int argc, char *argv[])
     make_hdd(hdd);
 #ifdef _WIN32
     gv_import_saves(hdd, disc);     /* Game Vault: xemu's saves of this game, the first time */
+    gv_xnet(hdd);                   /* Game Vault: the game's Xbox Live network (Insignia or XB Online) */
     if (xi_gv_keys_on(hdd)) {
         /* a console Game Vault made xemu's: a retail kernel's title keys, in every run (its saves are xemu's kind) */
         uint8_t ck[16];
