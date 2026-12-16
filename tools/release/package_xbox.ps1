@@ -3,7 +3,8 @@ param(
     [string]$Out = (Join-Path $PSScriptRoot "..\..\..\dist"),
     [string]$Deps = $(if ($env:XBASED_UWP_DEPS) { Join-Path $env:XBASED_UWP_DEPS "out" } else { Join-Path $PSScriptRoot "..\..\..\deps\uwp\out" }),
     [string]$Cert = "",
-    [string]$Version = ""
+    [string]$Version = "",
+    [int]$Revision = 0
 )
 # xbased's Xbox Series X|S release (Developer Mode): the UWP build (cmake
 # -DXBASED_UWP=ON) as dist\xbased-<version>-xbox-x64.appx, installed from a
@@ -13,6 +14,9 @@ param(
 # Deps (their licenses in its licenses folder), and the fonts, mods and cheats
 # the Windows release has. No shader presets: no librashader there. Signed
 # with Cert (a .pfx whose subject is the manifest's Publisher, CN=xbased).
+# Revision: the package's fourth version number, for an appx replaced inside
+# a published release (1.3.6.1 installs over 1.3.6.0 and keeps LocalState;
+# the same version again would have to be uninstalled first).
 $ErrorActionPreference = "Stop"
 $repo = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 if (-not $Version) {
@@ -26,7 +30,7 @@ $makeappx = $kit.FullName
 $signtool = Join-Path $kit.DirectoryName "signtool.exe"
 $manifest = Join-Path $Build "AppxManifest.xml"
 if (-not (Test-Path $manifest)) { throw "no AppxManifest.xml in $Build (a build with -DXBASED_UWP=ON)" }
-if ((Select-String -Path $manifest -Pattern "Version=`"$([regex]::Escape($Version)).2`"" -Quiet) -ne $true) {
+if ((Select-String -Path $manifest -Pattern "Version=`"$([regex]::Escape($Version)).1`"" -Quiet) -ne $true) {
     throw "the build's manifest isn't version $Version (build it again)"
 }
 foreach ($f in "SDL3.dll", "vulkan_dzn.dll", "dxil.dll") {
@@ -39,6 +43,12 @@ if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
 New-Item -ItemType Directory -Force $dst | Out-Null
 Copy-Item (Join-Path $Build "xbased.exe") $dst
 Copy-Item $manifest $dst
+if ($Revision) {
+    $man = Join-Path $dst "AppxManifest.xml"
+    $t = [IO.File]::ReadAllText($man)
+    if (-not $t.Contains("Version=`"$Version.0`"")) { throw "unexpected manifest" }
+    [IO.File]::WriteAllText($man, $t.Replace("Version=`"$Version.0`"", "Version=`"$Version.$Revision`""))
+}
 Copy-Item -Recurse (Join-Path $repo "native\app\uwp\Assets") (Join-Path $dst "Assets")
 # without debug sections (the build's own copies keep them, for a crash log's offsets)
 $strip = (Get-Command llvm-strip -ErrorAction SilentlyContinue).Source

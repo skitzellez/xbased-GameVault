@@ -225,6 +225,18 @@ void nc_vm_free_phys(NcVm *vm, uint32_t pa, uint32_t len);
  * (lock > 0) or one less (lock < 0). A pinned page is never relocated. */
 void nc_vm_pin(NcVm *vm, uint32_t pa, bool known, int lock);
 
+/* A page about to be locked (MmLockUnlockBufferPages) that compaction could
+ * still move (vm.c movable: its address never went out, no lock on it) goes
+ * to the lowest free page below it first, where the console has the title's
+ * image (its kernel loads it at the bottom of RAM) and where it stands in no
+ * window of the free memory above. Left where it was, among the virtual pages
+ * packed high, it splits every window over them for as long as it is locked:
+ * ESPN NFL 2K5 sizes its memory by asking for less and less while its USB
+ * driver locks a transfer buffer in its image, got 1.2 MiB less than the
+ * console gives, and its last match heap came out empty (#708). Its physical
+ * address (the same one when it can't move). */
+uint32_t nc_vm_settle_low(NcVm *vm, uint32_t pa);
+
 /* Contiguous physical pages when no free run holds them, as the Xbox
  * kernel's MmAllocateContiguousMemory relocates busy pages: the highest
  * window in [lo, hi) whose used pages can all move (virtual pages mapped

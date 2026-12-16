@@ -436,6 +436,7 @@ uint32_t nc_kernel_xbdm_stub(NcKernel *k, unsigned ordinal, const char **name)
 bool nc_kernel_init(NcKernel *k, NcVm *vm)
 {
     memset(k, 0, sizeof(*k));
+    nc_ob_more_reset(0);                /* the handle table: NcKernel's slots, all free */
     k->vm = vm;
     if (!nc_vm_claim_phys(vm, NC_KERNEL_PA, K_CLAIMED)) {
         nc_log("xbased-native", "kernel: physical 0x%x-0x%x taken", NC_KERNEL_PA,
@@ -1261,6 +1262,10 @@ static void kcall(NcKernel *k, NcFrame *f, unsigned ordinal)
     }
     if (ordinal == NC_KORDINAL_APU_SPIN) {
         nc_kernel_apu_spin(k, f);
+        return;
+    }
+    if (ordinal == NC_KORDINAL_FRAME_START) {
+        nc_kernel_frame_start(k, f);
         return;
     }
     if (ordinal == NC_KORDINAL_TRAP) {

@@ -481,6 +481,10 @@ static void boost(NcThread *t, int inc)
 /* Frame latency: flips so far (any thread), and a hold asked for (the
  * flips then, plus one; 0: none) */
 static volatile uint32_t g_frame_flips, g_frame_req;
+static volatile uint64_t g_frame_flip_ns;   /* the last flip's time (raw_ns) */
+/* a flip hold's thread (nc_ke_flip_hold): its timeout isn't a frame latency
+ * hold's */
+static NcThread *g_flip_hold_thread;
 /* ... and the holds that ended at their deadline, no flip come
  * (nc_ke_frame_holds_timed_out) */
 static volatile uint32_t g_frame_timeouts;
@@ -508,9 +512,14 @@ static uint64_t check_waits(NcKernel *k, int inc)
                 t->state = NC_T_READY;
             } else if (now >= t->wait.deadline_ns) {
                 t->state = NC_T_READY;
-                __atomic_add_fetch(&g_frame_timeouts, 1, __ATOMIC_RELEASE);
+                if (t != g_flip_hold_thread) {
+                    __atomic_add_fetch(&g_frame_timeouts, 1, __ATOMIC_RELEASE);
+                }
             } else if (!earliest || t->wait.deadline_ns < earliest) {
                 earliest = t->wait.deadline_ns;
+            }
+            if (t->state == NC_T_READY && t == g_flip_hold_thread) {
+                g_flip_hold_thread = NULL;
             }
         } else if (t->wait.deadline_ns && now >= t->wait.deadline_ns) {
             /* A delay ends successfully; a wait times out. */
@@ -536,7 +545,16 @@ uint32_t nc_ke_frame_holds_timed_out(void)
 
 void nc_ke_frame_flipped(void)
 {
+    __atomic_store_n(&g_frame_flip_ns, raw_ns(), __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_frame_flips, 1, __ATOMIC_ACQ_REL);
+}
+
+uint32_t nc_ke_frame_flips(uint64_t *last_ns, uint64_t *now_ns)
+{
+    const uint32_t n = __atomic_load_n(&g_frame_flips, __ATOMIC_ACQUIRE);
+    *last_ns = __atomic_load_n(&g_frame_flip_ns, __ATOMIC_RELAXED);
+    *now_ns = raw_ns();
+    return n;
 }
 
 void nc_ke_frame_wait_request(NcKernel *k)
@@ -579,6 +597,27 @@ void nc_ke_frame_take(NcKernel *k)
     }
     t->state = NC_T_WAITING;
     k->resched = true;
+}
+
+bool nc_ke_flip_hold(NcKernel *k, uint32_t seq, uint64_t max_ns)
+{
+    NcThread *t = k->current;
+    if (!t || t->state != NC_T_RUNNING || t->suspend || k->in_isr || k->in_dpc || t == k->isr_thread ||
+        t == k->dpc_thread || k->redirected || *irql(k) >= 2) {
+        return false;
+    }
+    memset(&t->wait, 0, sizeof(t->wait));
+    t->wait.hold = true;
+    t->wait.flip_seq = seq;
+    t->wait.deadline_ns = nc_ke_now_ns() + max_ns;
+    if (!k->wait_due_ns || t->wait.deadline_ns < k->wait_due_ns) {
+        k->wait_due_ns = t->wait.deadline_ns;
+        nc_kernel_clock_arm(k);
+    }
+    g_flip_hold_thread = t;
+    t->state = NC_T_WAITING;
+    k->resched = true;
+    return true;
 }
 
 /* After something was signaled (inc: its priority increment): wake waiters,
@@ -828,7 +867,11 @@ static uint64_t NtCreateEvent(NcKernel *k, NcFrame *f, const uint32_t *a)
     if (name[0]) {
         nc_ob_name(k, ev, NC_OB_EVENT, name);
     }
-    nc_vm_wr32(k->vm, a[0], nc_ob_handle(k, ev, NC_OB_EVENT));
+    const uint32_t h = nc_ob_handle(k, ev, NC_OB_EVENT);
+    if (!h) {
+        return NC_STATUS_INSUFFICIENT_RESOURCES;  /* the handle table full */
+    }
+    nc_vm_wr32(k->vm, a[0], h);
     return NC_STATUS_SUCCESS;
 }
 
@@ -929,7 +972,11 @@ static uint64_t NtCreateSemaphore(NcKernel *k, NcFrame *f, const uint32_t *a)
     if (name[0]) {
         nc_ob_name(k, sem, NC_OB_SEMAPHORE, name);
     }
-    nc_vm_wr32(k->vm, a[0], nc_ob_handle(k, sem, NC_OB_SEMAPHORE));
+    const uint32_t h = nc_ob_handle(k, sem, NC_OB_SEMAPHORE);
+    if (!h) {
+        return NC_STATUS_INSUFFICIENT_RESOURCES;  /* the handle table full */
+    }
+    nc_vm_wr32(k->vm, a[0], h);
     return NC_STATUS_SUCCESS;
 }
 
@@ -1002,7 +1049,11 @@ static uint64_t NtCreateMutant(NcKernel *k, NcFrame *f, const uint32_t *a)
     if (name[0]) {
         nc_ob_name(k, m, NC_OB_MUTANT, name);
     }
-    nc_vm_wr32(k->vm, a[0], nc_ob_handle(k, m, NC_OB_MUTANT));
+    const uint32_t h = nc_ob_handle(k, m, NC_OB_MUTANT);
+    if (!h) {
+        return NC_STATUS_INSUFFICIENT_RESOURCES;  /* the handle table full */
+    }
+    nc_vm_wr32(k->vm, a[0], h);
     return NC_STATUS_SUCCESS;
 }
 
@@ -1118,7 +1169,11 @@ static uint64_t NtCreateIoCompletion(NcKernel *k, NcFrame *f, const uint32_t *a)
     init_header(k, obj, OBJ_QUEUE, 10, 0);
     p->obj = obj;
     g_ports[g_nports++] = p;
-    nc_vm_wr32(k->vm, a[0], nc_ob_handle(k, obj, NC_OB_IOCOMPLETION));
+    const uint32_t h = nc_ob_handle(k, obj, NC_OB_IOCOMPLETION);
+    if (!h) {
+        return NC_STATUS_INSUFFICIENT_RESOURCES;  /* the handle table full */
+    }
+    nc_vm_wr32(k->vm, a[0], h);
     return NC_STATUS_SUCCESS;
 }
 

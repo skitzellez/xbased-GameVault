@@ -25,6 +25,9 @@ bool xb_spawn(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *
 /* ... the new process given this one's handle inherit (inheritable), no
  * other; NULL, none */
 bool xb_spawn_inherit(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *pi, void *inherit);
+/* ... with CreateProcess's creation flags (CREATE_SUSPENDED) */
+bool xb_spawn_flags(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *pi, void *inherit,
+                    DWORD flags);
 
 /* At main's start: the low 4 GiB taken by the host and this process without
  * bottom-up ASLR, it runs itself again (xb_spawn), waits and ends with that

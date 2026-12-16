@@ -30,6 +30,12 @@ bool nc_chd_gdrom(int fd);
 bool nc_chd_read(int fd, void *buf, size_t len, uint64_t off);
 /* the image's bytes (0: not a CHD) */
 uint64_t nc_chd_size(int fd);
+/* A reader of fd's CHD of its own, its hunks decompressed beside the other
+ * readers' (the image into memory on several threads, ram_image.c): NULL
+ * none (not a CHD, or it couldn't be opened again). One thread's at a time. */
+void *nc_chd_reader_open(int fd);
+bool nc_chd_reader_read(void *r, void *buf, size_t len, uint64_t off);
+void nc_chd_reader_close(void *r);
 
 #ifdef __cplusplus
 }

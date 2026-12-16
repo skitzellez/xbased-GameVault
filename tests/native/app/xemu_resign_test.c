@@ -10,6 +10,9 @@
  *   Conker: [0, 12) at 12, then [0, end - 20) at the end.
  *   Neversoft (#646): the whole file signed at 0, that place zeros while
  *   it's signed.
+ *   Dead or Alive 2 Ultimate (#23): its profile encrypted under the MAC
+ *   address of the console it was made on, signed at 0 over the rest and
+ *   locked to that console; it comes out encrypted for this one's.
  */
 #include "native/app/ui/xemu_import.c"
 
@@ -60,10 +63,50 @@ static uint8_t *read_all(const char *path, size_t *n)
 static Run g_run;
 static Keys g_keys;
 
-static void run_resign(const char *root, const char *rel, uint32_t title)
+/* DOA2U's profile encryption as the game does it (native/kernel/save_mac.c):
+ * Blowfish under the twister's first 14 words, then XOR with the next ones. */
+static void doa2u_crypt(uint8_t *body, size_t len, uint32_t seed, const uint8_t mac[6], bool enc)
+{
+    static NcMt mt;
+    static NcBlowfish bf;
+    const uint32_t key[3] = {seed, mac[0] | (uint32_t)mac[1] << 8 | (uint32_t)mac[2] << 16 | (uint32_t)mac[3] << 24,
+                             mac[4] | (uint32_t)mac[5] << 8};
+    nc_mt_seed(&mt, key, 3);
+    uint8_t bk[56];
+    for (int i = 0; i < 14; i++) {
+        wr32(bk + 4 * i, nc_mt_next(&mt));
+    }
+    nc_bf_key(&bf, bk, sizeof(bk));
+    for (int pass = 0; pass < 2; pass++) {
+        if ((pass == 0) != enc) {
+            for (size_t i = 0; i < len; i += 4) {
+                const uint32_t v = (body[i] | (uint32_t)body[i + 1] << 8 | (uint32_t)body[i + 2] << 16 |
+                                    (uint32_t)body[i + 3] << 24) ^ nc_mt_next(&mt);
+                wr32(body + i, v);
+            }
+            continue;
+        }
+        for (size_t i = 0; i < len; i += 8) {
+            uint32_t l = body[i] | (uint32_t)body[i + 1] << 8 | (uint32_t)body[i + 2] << 16 | (uint32_t)body[i + 3] << 24;
+            uint32_t r = body[i + 4] | (uint32_t)body[i + 5] << 8 | (uint32_t)body[i + 6] << 16 |
+                         (uint32_t)body[i + 7] << 24;
+            if (enc) {
+                nc_bf_encrypt(&bf, &l, &r);
+            } else {
+                nc_bf_decrypt(&bf, &l, &r);
+            }
+            wr32(body + i, l);
+            wr32(body + i + 4, r);
+        }
+    }
+}
+
+static void run_resign_keys(const char *root, const char *rel, uint32_t title, bool keep_keys)
 {
     memset(&g_run, 0, sizeof(g_run));
-    memset(&g_keys, 0, sizeof(g_keys));
+    if (!keep_keys) {
+        memset(&g_keys, 0, sizeof(g_keys));
+    }
     snprintf(g_run.files[0], sizeof(g_run.files[0]), "%s", rel);
     g_run.nfiles = 1;
     g_run.titles[0] = title;
@@ -76,6 +119,11 @@ static void run_resign(const char *root, const char *rel, uint32_t title)
     resign(&g_run, root, &g_keys, &rep, false);
 }
 
+static void run_resign(const char *root, const char *rel, uint32_t title)
+{
+    run_resign_keys(root, rel, title, false);
+}
+
 int main(void)
 {
     char dir[256];
@@ -85,6 +133,7 @@ int main(void)
     SDL_CreateDirectory("resign_test/UDATA/45410049/11C90F515484");
     SDL_CreateDirectory("resign_test/UDATA/4d530004/000000000001");
     SDL_CreateDirectory("resign_test/UDATA/41560049/300FAEFDBE90");
+    SDL_CreateDirectory("resign_test/UDATA/54430006/00005149200B");
     snprintf(dir, sizeof(dir), "resign_test");
 
     /* EA: 20764 bytes, a 192-byte block at 76 and 20496 bytes of data at 268 */
@@ -159,6 +208,144 @@ int main(void)
         }
         SDL_free(o);
         free(d);
+    }
+    /* Dead or Alive 2 Ultimate: made on xemu's console (MAC xemu), its
+     * profile comes out encrypted for this one's (MAC ours); one encrypted
+     * for neither stays as it was, signed anew */
+    {
+        static const uint8_t xemu_mac[6] = {0x00, 0x50, 0xF2, 0xC5, 0x81, 0x30},
+                             our_mac[6] = {0x00, 0x50, 0xF2, 0x12, 0xC2, 0xEB},
+                             other_mac[6] = {0x00, 0x50, 0xF2, 0x01, 0x02, 0x03};
+        static const uint8_t xemu_hd[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+                             our_hd[16] = {'0', '0', '0', '0', '0', '0', '0', '0', '0', '1', 0x00, 0x50, 0xF2, 0, 0, 1};
+        const uint32_t n = 24 + 4096, seed = 0x1D2C3B4A;
+        uint8_t *plain = calloc(1, n - 24), *d = calloc(1, n);
+        for (uint32_t i = 1; i < n - 24 - 23; i++) {
+            plain[i] = i % 97 < 40 ? 0 : (uint8_t)(i * 11 + 5);
+        }
+        memcpy(plain + n - 24 - 23, "Lightning Offering Guy", 23);
+        const char *f = "resign_test/UDATA/54430006/00005149200B/ups.dat";
+        for (int c = 0; c < 2; c++) {
+            const uint8_t *made_on = c == 0 ? xemu_mac : other_mac;
+            wr32(d + 20, seed);
+            memcpy(d + 24, plain, n - 24);
+            doa2u_crypt(d + 24, n - 24, seed, made_on, true);
+            uint8_t roam[20];
+            hmac(k_xemu, 16, d + 20, n - 20, roam);
+            hmac(xemu_hd, 16, roam, 20, d);
+            save(f, d, n);
+            memset(&g_keys, 0, sizeof(g_keys));
+            memcpy(g_keys.src_hd, xemu_hd, 16);
+            memcpy(g_keys.dst_hd, our_hd, 16);
+            memcpy(g_keys.src_mac, xemu_mac, 6);
+            memcpy(g_keys.dst_mac, our_mac, 6);
+            g_keys.have_mac = true;
+            run_resign_keys(dir, "UDATA/54430006/00005149200B/ups.dat", 0x54430006, true);
+            size_t m = 0;
+            uint8_t *o = read_all(f, &m);
+            CHECK(o && m == n, "DOA2U %d: read back", c);
+            if (o && m == n) {
+                uint8_t want[20];
+                hmac(k_zero, 16, o + 20, n - 20, roam);
+                hmac(our_hd, 16, roam, 20, want);
+                CHECK(!memcmp(o, want, 20), "DOA2U %d: signed for this console, locked to it", c);
+                if (c == 0) {
+                    doa2u_crypt(o + 24, n - 24, seed, our_mac, false);
+                    CHECK(!memcmp(o + 24, plain, n - 24), "DOA2U: the profile encrypted under this console's MAC");
+                } else {
+                    CHECK(!memcmp(o + 20, d + 20, n - 20), "DOA2U: not xemu's console's: left as it was");
+                }
+            }
+            SDL_free(o);
+        }
+        free(plain);
+        free(d);
+    }
+    /* The BIOS key's files: each way it can't be taken says why (a real boot
+     * ROM and BIOS aren't here: they aren't ours to ship). */
+    {
+        uint8_t key[16];
+        char why[400];
+        uint8_t *junk = calloc(1, 0x40000);
+        for (uint32_t i = 0; i < 0x40000; i++) {
+            junk[i] = (uint8_t)(i * 31 + 7);
+        }
+        save("resign_test/rom_512.bin", junk, 512);
+        save("resign_test/rom_256.bin", junk, 256);
+        save("resign_test/bios_small.bin", junk, 0x10000);
+        save("resign_test/bios.bin", junk, 0x40000);
+        CHECK(!cert_from_files("", "resign_test/bios.bin", key, why, sizeof(why)) && strstr(why, "bootrom_path"),
+              "no boot ROM named: %s", why);
+        CHECK(!cert_from_files("resign_test/rom_512.bin", "", key, why, sizeof(why)) && strstr(why, "flashrom_path"),
+              "no BIOS named: %s", why);
+        CHECK(!cert_from_files("resign_test/none.bin", "resign_test/bios.bin", key, why, sizeof(why)) &&
+                  strstr(why, "boot ROM none.bin can't be read"), "boot ROM missing: %s", why);
+        CHECK(!cert_from_files("resign_test/rom_512.bin", "resign_test/none.bin", key, why, sizeof(why)) &&
+                  strstr(why, "BIOS none.bin can't be read"), "BIOS missing: %s", why);
+        CHECK(!cert_from_files("resign_test/rom_256.bin", "resign_test/bios.bin", key, why, sizeof(why)) &&
+                  strstr(why, "256 bytes"), "boot ROM size: %s", why);
+        CHECK(!cert_from_files("resign_test/rom_512.bin", "resign_test/bios.bin", key, why, sizeof(why)) &&
+                  strstr(why, "isn't the MCPX 1.0"), "another boot ROM: %s", why);
+        free(junk);
+    }
+    /* More title folders than the 512 the list once held (#721): every one
+     * counted, so every one is re-signed */
+    {
+        SDL_CreateDirectory("resign_test/many/UDATA");
+        for (unsigned t = 0; t < 600; t++) {
+            char d[160], f[200];
+            snprintf(d, sizeof(d), "resign_test/many/UDATA/%08x/000000000001", 0x4d530100u + t);
+            SDL_CreateDirectory(d);
+            snprintf(f, sizeof(f), "%s/save", d);
+            save(f, (const uint8_t *)"data", 4);
+        }
+        memset(&g_run, 0, sizeof(g_run));
+        SDL_CreateDirectory("resign_test/p1");
+        copy_titles(&g_run, "resign_test/many/UDATA", "resign_test/p1", "UDATA");
+        CHECK(g_run.ntitles == 600 && !g_run.titles_full, "600 titles: %d listed", g_run.ntitles);
+        CHECK(g_run.nfiles == 600 && !g_run.files_full, "600 files: %d listed", g_run.nfiles);
+    }
+    /* A whole import from a folder whose boot ROM isn't the MCPX 1.0 (#721):
+     * the saves copied, and the report and the log say why none was re-signed */
+    {
+        SDL_CreateDirectory("resign_test/saves/UDATA/4d530004/000000000001");
+        save("resign_test/saves/UDATA/4d530004/000000000001/save", (const uint8_t *)"data", 4);
+        /* an EEPROM whose encrypted section opens (as a console's: its hash
+         * over the section, the section under RC4 of the hash's HMAC) */
+        uint8_t ee[256] = {0}, plain[0x1C], seed[20];
+        for (int i = 0; i < (int)sizeof(plain); i++) {
+            plain[i] = (uint8_t)(i * 9 + 1);
+        }
+        hmac_mid(0, plain, sizeof(plain), ee);
+        hmac_mid(0, ee, 20, seed);
+        memcpy(ee + 20, plain, sizeof(plain));
+        NcRc4 rc;
+        nc_rc4_key(&rc, seed, sizeof(seed));
+        nc_rc4_crypt(&rc, ee + 20, sizeof(plain));
+        uint8_t hd[16];
+        CHECK(eeprom_hd_key(ee, hd) && !memcmp(hd, plain + 8, 16), "the test's EEPROM opens");
+        save("resign_test/saves/UDATA/eeprom.bin", ee, sizeof(ee));
+        const char *toml = "[sys.files]\nbootrom_path = 'resign_test/rom_512.bin'\n"
+                           "flashrom_path = 'resign_test/bios.bin'\n";
+        save("resign_test/xemu.toml", (const uint8_t *)toml, strlen(toml));
+        SDL_CreateDirectory("resign_test/hdd");
+        xi_start_folder("resign_test/saves/UDATA", "resign_test/xemu.toml", "resign_test/hdd");
+        XiReport rep = {0};
+        for (int i = 0; i < 1000 && !xi_take_report(&rep); i++) {
+            SDL_Delay(10);
+        }
+        CHECK(rep.ok && rep.titles == 1 && rep.files >= 1, "folder import: %s (%d titles, %d files)", rep.error,
+              rep.titles, rep.files);
+        CHECK(rep.no_cert && strstr(rep.key_why, "isn't the MCPX 1.0"), "folder import's reason: %s", rep.key_why);
+        size_t m = 0;
+        char *log = SDL_LoadFile("save_import.log", &m);
+        CHECK(log && strstr(log, "BIOS key not found: the boot ROM rom_512.bin isn't the MCPX 1.0"),
+              "the reason in save_import.log");
+        SDL_free(log);
+        size_t n2 = 0;
+        void *copied = SDL_LoadFile("resign_test/hdd/Partition1/UDATA/4d530004/000000000001/save", &n2);
+        CHECK(copied && n2 == 4, "the save copied");
+        SDL_free(copied);
     }
     printf("%s\n", g_fail ? "xemu_resign_test: FAILED" : "xemu_resign_test: ok");
     return g_fail != 0;

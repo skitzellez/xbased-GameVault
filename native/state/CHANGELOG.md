@@ -106,3 +106,7 @@ One entry per section version (tools/native/statelock.py).
 ## ARC v1 (2026-12-08, after 79104c1ed8)
 
 - first version: a Chihiro's media board, JVS I/O board, card reader and the base board's two controllers (an Xbox run's: one byte, none of them)
+
+## HNDL v1 (2026-12-13, after ac8d6a6856)
+
+- first version: the handle table past KERN's 16384 slots, which grows as it fills (Battlestar Galactica leaks an event per rumble, #717); written only when a slot of it is taken, so other states are as before and load in older cores (states from before it: none past KERN's slots)

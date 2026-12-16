@@ -70,6 +70,9 @@ static struct {
     float stutter_ms_env, hang_ms;
     clockid_t clk[HLE_HT_N];
     bool clk_ok[HLE_HT_N];
+#ifdef _WIN32
+    uintptr_t wclk[HLE_HT_N];           /* (nc_thread_cpu_clock: winpthreads' clocks gave none) */
+#endif
     /* the open window */
     bool have_win, paused;
     Snap win;
@@ -114,7 +117,12 @@ void hle_hitch_thread(int slot)
     memset(h, 0, sizeof(*h));
     h->since = hle_prof_now();
     h->act = HLE_ACT_RUN;
+#ifdef _WIN32
+    /* (a slot's again, a restart's: its old handle left open, a reader may hold it) */
+    __atomic_store_n(&g_h.wclk[slot], nc_thread_cpu_clock(pthread_self()), __ATOMIC_RELEASE);
+#else
     g_h.clk_ok[slot] = pthread_getcpuclockid(pthread_self(), &g_h.clk[slot]) == 0;
+#endif
 }
 
 void hle_hitch_gpu_done(void)
@@ -124,11 +132,22 @@ void hle_hitch_gpu_done(void)
 
 static int64_t cpu_ns(int slot)
 {
+#ifdef _WIN32
+    return (int64_t)nc_thread_cpu_ns(__atomic_load_n(&g_h.wclk[slot], __ATOMIC_ACQUIRE));
+#else
     struct timespec ts;
     if (!g_h.clk_ok[slot] || clock_gettime(g_h.clk[slot], &ts)) {
         return 0;
     }
     return ts.tv_sec * 1000000000ll + ts.tv_nsec;
+#endif
+}
+
+bool hle_hitch_cpu(int slot, uint64_t *ns)
+{
+    const int64_t v = slot >= 0 && slot < HLE_HT_N ? cpu_ns(slot) : 0;
+    *ns = (uint64_t)v;
+    return v > 0;
 }
 
 /* Racy reads of the other threads' counters: diagnostics only. */

@@ -116,7 +116,8 @@ void hle_uber_keys(const HleVshKey *vk, const HlePshKey *pk, uint32_t nsteps, ui
         }
         cfg[51] = (uint32_t)pk->alpha_test | (uint32_t)pk->alpha_func << 1 | (uint32_t)pk->fog << 4 |
                   (uint32_t)pk->fog_abs << 8 | (uint32_t)pk->out_bgra << 9 | (uint32_t)pk->specular << 10 |
-                  (uint32_t)pk->flat << 11 | (uint32_t)pk->alpha_kill << 12 | (uint32_t)pk->vol << 20;
+                  (uint32_t)pk->flat << 11 | (uint32_t)pk->alpha_kill << 12 | (uint32_t)pk->two_side << 16 |
+                  (uint32_t)pk->vol << 20;
         cfg[52] = (uint32_t)pk->shadow | (uint32_t)pk->shadow_fmt << 8;
         cfg[53] = pk->dither;           /* (psh.h HlePshKey.dither) */
     }
@@ -514,6 +515,10 @@ static const char k_fs_head[] =
     "layout(location = 6) in float vFog;\n"
     "layout(location = 18) flat in vec4 vDiffuseF;\n"
     "layout(location = 19) flat in vec4 vSpecularF;\n"
+    "layout(location = 7) in vec4 vBack0;\n"
+    "layout(location = 8) in vec4 vBack1;\n"
+    "layout(location = 20) flat in vec4 vBack0F;\n"
+    "layout(location = 21) flat in vec4 vBack1F;\n"
     "%s"
     "layout(location = 0) out vec4 oColor;\n"
     HLE_DITHER_GLSL
@@ -633,7 +638,7 @@ static const char k_fs_head[] =
     "  if (fn == 0u || fn == 7u) return vec4(fn != 0u ? 1.0 : 0.0);\n"
     "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x3FFFu;\n"
     "  vec3 pq = nvproj(tc);\n"
-    "  vec2 uv = pq.xy;\n"
+    "  vec2 uv = rect(s, pq.xy);\n"
     "  vec2 sz = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0));\n"
     "  if ((pc.flags & (1u << s)) != 0u)\n"
     "    uv /= sz / ((pc.flags & (256u << s)) != 0u ? float(pc.flags >> 24) : 1.0);\n"
@@ -738,13 +743,19 @@ static const char k_fs_head[] =
 static const char k_fs_main[] =
     "void main() {\n"
     "  vec4 vTex0 = unsnap(vTex0i), vTex1 = unsnap(vTex1i), vTex2 = unsnap(vTex2i), vTex3 = unsnap(vTex3i);\n"
+    /* a point sprite's stage 3 reads the point's own coordinates (psh.c; this
+     * form only for point lists: Dozen makes every stage before a pixel stage
+     * reading them write them) */
+    "#if UB_PSPRITE\n"
+    "  vTex3 = vec4(gl_PointCoord, 1.0, 1.0);\n"
+    "#endif\n"
     "  uint pf = cw(51u), cnt = cw(42u), tm = cw(43u), cmp = cw(46u), vb = pf >> 20, shw = cw(52u);\n"
     "  uint dm = cw(44u), itx = cw(45u), tsg = dm >> 16, sgm = 0u;\n"
     /* the plain 2D stages over a 2D quad, read at the console pixel's centre
      * (ff.h snap2d; uniform: the draw's words) */
     "  for (uint s = 0u; s < 4u; s++) {\n"
     "    if (((tm >> (5u * s)) & 31u) == 1u && ((vb >> s) & 1u) == 0u && ((cmp >> (16u + s)) & 1u) == 0u &&\n"
-    "        ((shw >> s) & 1u) == 0u) {\n"
+    "        ((shw >> s) & 1u) == 0u && (UB_PSPRITE == 0 || s != 3u)) {\n"
     "      if (s == 0u) vTex0 = snap2d(0u, vTex0); else if (s == 1u) vTex1 = snap2d(1u, vTex1);\n"
     "      else if (s == 2u) vTex2 = snap2d(2u, vTex2); else vTex3 = snap2d(3u, vTex3);\n"
     "    }\n"
@@ -752,6 +763,10 @@ static const char k_fs_main[] =
     "  gVb = vb;\n"
     "  bool fl = (pf & 0x800u) != 0u;\n"
     "  vec4 v0 = fl ? vDiffuseF : vDiffuse, v1 = fl ? vSpecularF : vSpecular;\n"
+    "  if ((pf & 0x10000u) != 0u && !gl_FrontFacing) {\n"
+    "    v0 = fl ? vBack0F : vBack0;\n"
+    "    v1 = fl ? vBack1F : vBack1;\n"
+    "  }\n"
     "%s"
     /* the fog factor (psh.c: 0 none, 1 the vertex's, 2 EXP, 3 EXP2, 4 LINEAR, of the
      * signed distance or |distance| (fog_abs)) */
@@ -919,13 +934,13 @@ static const char k_fs_main[] =
     "%s"
     "}\n";
 
-size_t hle_uber_fs_glsl(char *buf, size_t cap, unsigned set, unsigned depth, bool full)
+size_t hle_uber_fs_glsl(char *buf, size_t cap, unsigned set, unsigned depth, unsigned form)
 {
     /* the depth as psh.c stores it: the rasterizer's, cut to a D24 buffer's steps
      * (1: HLE_PSH_ZCUT), or W-buffering's w (3); the others the rasterizer's here */
     const bool wb = depth == 3;
     Buf b = { buf, cap, 0, false };
-    put(&b, "#version 450\n#define UB_FULL %d\n", full ? 1 : 0);
+    put(&b, "#version 450\n#define UB_FULL %u\n#define UB_PSPRITE %u\n", form & 1u, form >> 1 & 1u);
     put(&b, k_fs_head, hle_push_glsl(), set, (unsigned)(HLE_UBER_WORDS / 4), wb ? HLE_WBUF_IN_GLSL : "");
     put(&b, k_fs_main, wb ? HLE_WBUF_CALC_GLSL : "",
         wb ? HLE_WBUF_STORE_GLSL :
@@ -934,6 +949,11 @@ size_t hle_uber_fs_glsl(char *buf, size_t cap, unsigned set, unsigned depth, boo
         "    float zd = clamp(floor(gl_FragCoord.z * 16777215.0 + zo), 0.0, 16777215.0);\n"
         HLE_D24_STEP_GLSL("zd", "gl_FragDepth") "  }\n" : "");
     return b.overflow ? 0 : b.len;
+}
+
+unsigned hle_uber_fs_form(const HlePshKey *k)
+{
+    return (hle_uber_fs_full(k) ? 1u : 0u) | (k->point_sprite ? 2u : 0u);
 }
 
 bool hle_uber_fs_full(const HlePshKey *k)
@@ -972,13 +992,14 @@ bool hle_uber_vs_ok(const HleVshKey *k, const uint32_t *tokens, unsigned nslots)
 
 bool hle_uber_ps_ok(const HlePshKey *k)
 {
-    /* psh.c's text past this subset: the target's pixel, signed blending, back
-     * colours, point sprites, debug views */
+    /* psh.c's text past this subset: the target's pixel, signed blending, debug
+     * views */
     if (k->compare & ~0xFFFFFu) {
         return false;
     }
-    if (k->fbfetch || k->sblend || k->two_side || k->wbuf > 1 || k->point_sprite || k->debug || k->fog > 4 ||
-        (k->alpha_test && k->alpha_func >= 8)) {
+    /* (nor a cylinder wrap's coordinates: psh.c nvcyl, vk/draw.c cylwrap_text) */
+    if (k->fbfetch || k->sblend || k->wbuf > 1 || k->debug || k->fog > 4 ||
+        (k->alpha_test && k->alpha_func >= 8) || (k->input_tex & HLE_PSH_CYLWRAP)) {
         return false;
     }
     for (unsigned s = 0; s < 4; s++) {

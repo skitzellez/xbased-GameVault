@@ -165,11 +165,13 @@ static uint8_t share_granted(uint32_t access)
     return g;
 }
 
-/* Open files at once: the handle table's size. Fatal Frame opens most of its
- * disc's 1821 files as it boots and keeps them open; at 1024 the rest failed
- * (insufficient resources), and the load waited for one forever. Untouched
- * slots cost nothing: a slot is cleared as it is taken (file_new). */
-#define MAX_FILES NC_MAX_HANDLES
+/* Open files at once: as many as the handle table's fixed part (a file's
+ * slot isn't its handle: the object keeps it, FO_INDEX). Fatal Frame opens
+ * most of its disc's 1821 files as it boots and keeps them open; at 1024 the
+ * rest failed (insufficient resources), and the load waited for one
+ * forever. Untouched slots cost nothing: a slot is cleared as it is taken
+ * (file_new). */
+#define MAX_FILES NC_HANDLES_FIXED
 #define MAX_LINKS 64
 /* FILE_OBJECT as the Xbox lays it out: Type +0, FsContext +8, Lock (a
  * KEVENT) +0x28, Event (a KEVENT, NC_FO_EVENT) +0x38; past its 0x48 bytes,
@@ -759,6 +761,7 @@ static struct {
     CloseJob *q;
     unsigned cap, head, n;
     bool started;
+    bool running;        /* a job taken, being done (closer_drain) */
 } g_closer = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER};
 
 static void remove_tree(const char *path, bool self);
@@ -790,9 +793,11 @@ static void *closer_thread(void *arg)
         const CloseJob j = g_closer.q[g_closer.head];
         g_closer.head = (g_closer.head + 1) % g_closer.cap;
         g_closer.n--;
+        g_closer.running = true;
         pthread_mutex_unlock(&g_closer.mu);
         close_now(&j);
         pthread_mutex_lock(&g_closer.mu);
+        g_closer.running = false;
     }
     return NULL;
 }
@@ -832,6 +837,21 @@ static void closer_queue(const CloseJob *job)
     if (!queued) {
         close_now(&j);
     }
+}
+
+static uint64_t mono_ns(void);
+
+/* Every close queued done, within ms. */
+static void closer_drain(unsigned ms)
+{
+    const uint64_t t0 = mono_ns();
+    pthread_mutex_lock(&g_closer.mu);
+    while ((g_closer.n || g_closer.running) && mono_ns() - t0 < (uint64_t)ms * 1000000) {
+        pthread_mutex_unlock(&g_closer.mu);
+        usleep(1000);
+        pthread_mutex_lock(&g_closer.mu);
+    }
+    pthread_mutex_unlock(&g_closer.mu);
 }
 
 /* A file the title wrote, closed: synced to the disk on the closer thread
@@ -1683,6 +1703,45 @@ static void io_drain_file(NcKernel *k, unsigned i)
     }
 }
 
+/* This run goes and the next one starts in its place (a title's relaunch, a
+ * state loaded; on Windows the two side by side till the next one draws).
+ * Every file of the title's is let go of first, as the console's reboot
+ * does: the drives' reads and writes finished, then each file closed as
+ * the title's close does (written, synced on the saves' partitions, its
+ * overwritten contents gone). Kept open here, the next run couldn't empty
+ * or overwrite them. Fable reloading after a death formats its cache drive
+ * and makes its PageFile.bin again. On a drive that keeps a deleted file's
+ * name till its last handle goes (no POSIX deletes: exFAT, FAT32) the name
+ * stayed, delete pending, the new file couldn't be made (Permission denied)
+ * and the game stopped on a black screen (#740). The guest is stopped or
+ * paused for good by then: nothing of it runs after. */
+void nc_io_release(void)
+{
+    const uint64_t t0 = mono_ns();
+    for (unsigned d = 0; d < 2; d++) {
+        Reader *r = &g_readers[d];
+        pthread_mutex_lock(&r->mu);
+        while (r->started && r->busy > r->ndone && mono_ns() - t0 < 5000000000ull) {
+            pthread_mutex_unlock(&r->mu);
+            usleep(1000);
+            pthread_mutex_lock(&r->mu);
+        }
+        pthread_mutex_unlock(&r->mu);
+    }
+    unsigned n = 0;
+    for (unsigned i = 0; i < MAX_FILES; i++) {
+        NcFile *nf = &g_files[i];
+        if (nf->used && nf->kind == F_HOST && (nf->fd >= 0 || nf->old_path[0])) {
+            close_later(nf);
+            nf->fd = -1;
+            nf->old_path[0] = 0;
+            n++;
+        }
+    }
+    closer_drain(10000);
+    nc_log("xbased-native-io", "the title's files let go of: %u open, %.1f ms", n, (double)(mono_ns() - t0) / 1e6);
+}
+
 /* ---------------------------------------------------------------- open */
 
 static void remove_tree(const char *path, bool self);
@@ -2474,19 +2533,30 @@ static uint64_t read_runs(NcKernel *k, const uint32_t *a, IoRun *run, unsigned n
         }
         /* console timing: a synchronous read the cache doesn't hold waits for the drive */
         const bool drive = g_devtime && !async && can_block(k) && !fs_cache_holds(nf, off, n);
-        const bool later = async || drive || (n >= SYNC_LATER_MIN && can_block(k));
+        /* An overlapped read of a hard disk file through the cache, with
+         * neither event nor APC, completes in the call, as io_finish has
+         * it in place: the Xbox has no cached asynchronous I/O, only reads
+         * past the cache (FILE_FLAG_NO_BUFFERING) pend. On the reader it
+         * reported STATUS_PENDING, and a title that takes only TRUE from
+         * ReadFile saw it fail: SSX 3 reads its saves that way, closed the
+         * file at once and said "Unable to load PLAYER 1" with every save
+         * (#707). Its thread waits for the reader now, as a synchronous
+         * read's does, and the call returns the read's status. */
+        const bool in_call = async && nf->kind == F_HOST && !nf->no_buffering && !a[1] && !a[2];
+        const bool pends = async && !in_call;
+        const bool later = pends || ((in_call || n >= SYNC_LATER_MIN) && can_block(k)) || drive;
         const uint32_t fill = drive && !async ? fs_cache_fill(nf, off, n) : 0;
         const uint32_t dev_us = async ? device_us(nf, off, n)
                                 : drive ? device_us(nf, off & ~(uint64_t)(FS_PAGE - 1), fill) : 0;
         if ((nf->kind == F_DISC || (nf->kind == F_HOST && nf->fd >= 0)) && later &&
-            disc_read_later(k, nf, a, run, nrun, off, n, !async, dev_us, false)) {
+            disc_read_later(k, nf, a, run, nrun, off, n, !pends, dev_us, false)) {
             io_moved(k, nf, a[7], off + n);
             if (g_trace_io) {
                 nc_log("xbased-native-io", "read %s +%llx %u into %08x%s %s%s%s", nf->path, (unsigned long long)off,
-                       n, va0, nrun > 1 ? " (scattered)" : "", async ? "pending" : "waited for",
+                       n, va0, nrun > 1 ? " (scattered)" : "", pends ? "pending" : "waited for",
                        a[1] ? " event" : "", a[2] ? " apc" : "");
             }
-            if (!async) {
+            if (!pends) {
                 nc_ke_block(k);         /* the read's status replaces this when it completes */
             } else {
                 io_status(k, a[4], STATUS_PENDING, 0);  /* until it completes (pended_status) */
@@ -2819,20 +2889,39 @@ static uint64_t NtWriteFileGather(NcKernel *k, NcFrame *f, const uint32_t *a)
 
 /* ---------------------------------------------------------- information */
 
-static uint64_t host_time(time_t t)
+#ifndef _WIN32
+static uint64_t host_time(const struct timespec *t)
 {
-    return (uint64_t)(t + 11644473600ll) * 10000000ull;
+    return (uint64_t)(t->tv_sec + 11644473600ll) * 10000000ull + (uint64_t)t->tv_nsec / 100;
 }
+#endif
 
-/* Times, size and attributes common to the information classes. */
+/* Times, size and attributes common to the information classes. A hard
+ * disk file's times are the host's own, as set (FileBasicInformation): on
+ * Windows read as the file system keeps them, in UTC. The CRT's stat goes
+ * through local time, out with the zone's rules for the file's date and
+ * back with today's, and where those differ the time came back an hour
+ * off: in Brazil, which kept summer time in January 2001 (the disc's files'
+ * date) and keeps none now. Fable compares each file it copied to the Z:
+ * cache with its disc original by that time; seen stale, the copy was made
+ * again over a file in use, that failed, and Fable formatted the cache and
+ * stopped at the dirty disc screen, both regions (#741). */
 static void file_facts(const NcFile *nf, uint64_t times[4], uint64_t *size, uint32_t *attrs)
 {
     if (nf->kind == F_HOST) {
         struct stat st;
         if (stat(nf->host, &st) == 0) {
-            times[0] = host_time(st.st_ctime);
-            times[1] = host_time(st.st_atime);
-            times[2] = times[3] = host_time(st.st_mtime);
+#ifdef _WIN32
+            uint64_t ft[3] = {DISC_TIME, DISC_TIME, DISC_TIME};
+            nc_file_times(nf->host, ft);
+            times[0] = ft[0];
+            times[1] = ft[1];
+            times[2] = times[3] = ft[2];
+#else
+            times[0] = host_time(&st.st_ctim);
+            times[1] = host_time(&st.st_atim);
+            times[2] = times[3] = host_time(&st.st_mtim);
+#endif
             *size = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
             *attrs = S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
             return;
@@ -3469,8 +3558,9 @@ static bool disc_list_entry(void *ctx, const uint8_t *e)
 }
 
 /* A mod's file or folder in a disc folder's listing (nc_disc_overlay_list):
- * a replaced file with its new size, an added one at the end. */
-static void ov_entry(void *ctx, const char *name, uint32_t size, bool is_dir)
+ * a replaced file with its new size, an added one at the end, a disc file
+ * gone (one shown under another name) out of it. */
+static void ov_entry(void *ctx, const char *name, uint32_t size, bool is_dir, bool gone)
 {
     DirList *l = ctx;
     if (!wildcard(l->mask, name)) {
@@ -3478,10 +3568,18 @@ static void ov_entry(void *ctx, const char *name, uint32_t size, bool is_dir)
     }
     for (unsigned i = 0; i < l->n; i++) {
         if (!strcasecmp(l->e[i].name, name)) {
+            if (gone) {
+                memmove(&l->e[i], &l->e[i + 1], (l->n - i - 1) * sizeof(*l->e));
+                l->n--;
+                return;
+            }
             l->e[i].size = size;
             l->e[i].dir = is_dir;
             return;
         }
+    }
+    if (gone) {
+        return;
     }
     DirEntry *e = strlen(name) < sizeof(l->e->name) ? dir_add(l) : NULL;
     if (e) {

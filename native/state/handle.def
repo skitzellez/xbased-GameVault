@@ -1,0 +1,16 @@
+/* The handle table past NcKernel's NC_HANDLES_FIXED slots (native/kernel/ob.c,
+ * saved by native/kernel/kstate.c): how many slots it has, then each one
+ * taken. Written only when one is: a state of a title that never filled
+ * NcKernel's slots has none (and a core from before it reads that state). */
+NC_SECTION(HNDL)
+
+NC_REC(NcHandleMore, 8)
+NC_F(NcHandleMore, slots, U32, 1, 1, 0)
+NC_F(NcHandleMore, taken, U32, 1, 1, 0)
+NC_END(NcHandleMore)
+
+NC_REC(NcHandleAt, 12)
+NC_F(NcHandleAt, index, U32, 1, 1, 0)
+NC_F(NcHandleAt, object, U32, 1, 1, 0)
+NC_F(NcHandleAt, type, U32, 1, 1, 0)
+NC_END(NcHandleAt)

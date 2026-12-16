@@ -137,6 +137,13 @@ typedef struct HlePshKey {
  * stage (bit = stage) whose texture was defined with its signed bytes
  * flipped (hle_tex_sign_xor): read centred on 0x80, filtered as signed. */
 #define HLE_PSH_TFLIP(k) ((k)->input_tex & 15)
+/* HlePshKey.input_tex bits 22-29: stage s's cylinder wrap of u (22 + 2s) and v
+ * (23 + 2s), SET_TEXTURE_ADDRESS's: its coordinates interpolated the short way
+ * round. The vertex stage writes them again wrapped into 0..1 and half a unit
+ * on (vCyl0..3, locations 24-27, vk/draw.c cylwrap_text), and the pixel stage
+ * takes the one of the two that changes less across the pixel's quad (psh.c
+ * nvcyl). Keys without any are the same bytes as before. */
+#define HLE_PSH_CYLWRAP (0xFFu << 22)
 /* HlePshKey.tex_modes bits 20-27 (PSTextureModes has 20): per stage, 2 bits
  * (stage 0 lowest), the colour key's operation, SET_TEXTURE_CONTROL0 1:0: a
  * fetched texel equal to the stage's SET_COLOR_KEY_COLOR (ckey) has its

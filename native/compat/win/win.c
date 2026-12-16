@@ -362,6 +362,26 @@ int nc_pthread_setname_np(pthread_t t, const char *name)
     return 0;
 }
 
+uintptr_t nc_thread_cpu_clock(pthread_t t)
+{
+    HANDLE h = pthread_gethandle(t), d = NULL;
+    if (!h || !DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &d, THREAD_QUERY_LIMITED_INFORMATION,
+                               FALSE, 0)) {
+        return 0;
+    }
+    return (uintptr_t)d;
+}
+
+uint64_t nc_thread_cpu_ns(uintptr_t clk)
+{
+    FILETIME c, e, k, u;
+    if (!clk || !GetThreadTimes((HANDLE)clk, &c, &e, &k, &u)) {
+        return 0;
+    }
+    return (((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime)) *
+           100u;
+}
+
 void nc_win_thread_name(const char *name)
 {
     thread_describe(GetCurrentThread(), name);
@@ -539,6 +559,20 @@ int nc_futimens(int fd, const struct timespec ts[2])
         return -1;
     }
     return set_times(h, ts);
+}
+
+int nc_file_times(const char *path, uint64_t ft[3])
+{
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) {
+        errno = ENOENT;
+        return -1;
+    }
+    const FILETIME *t[3] = {&fa.ftCreationTime, &fa.ftLastAccessTime, &fa.ftLastWriteTime};
+    for (int i = 0; i < 3; i++) {
+        ft[i] = (uint64_t)t[i]->dwHighDateTime << 32 | t[i]->dwLowDateTime;
+    }
+    return 0;
 }
 
 int nc_stat_ns(const char *path, uint64_t *mtime_ns, uint64_t *ctime_ns)

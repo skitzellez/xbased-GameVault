@@ -305,6 +305,11 @@ int main(void)
     set_reg(0x10, INT_MIE | INT_WDH | INT_RHSC);
     set_reg(0x04, HCFS_OPERATIONAL | CTL_PLE | CTL_CLE | CTL_BLE);
     CHECK((reg(0x48) & 0xff) == ROOT_PORTS);
+    /* The devices' power-up wait (ohci.c BOOT_HOLD_NS, #725): started with
+     * the first start after the reset, then let go, so they answer the
+     * transfers below at once. */
+    CHECK(g_hold_until && !g_hold_armed);
+    g_hold_until = 0;
 
     /* Root port 1: the front panel hub is connected; reset enables it. */
     CHECK((reg(0x54) & (PORT_CCS | PORT_CSC)) == (PORT_CCS | PORT_CSC));

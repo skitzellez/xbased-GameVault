@@ -152,6 +152,8 @@ typedef struct HleCmdSetRt {
     uint32_t rt, ds;            /* object ids, 0 = none */
 } HleCmdSetRt;
 
+#define HLE_XCLIP_MAX 8
+
 typedef struct HleCmdViewport {
     uint32_t x, y, w, h;        /* render-target pixels */
     float minz, maxz;
@@ -162,6 +164,11 @@ typedef struct HleCmdViewport {
      * instead of the viewport (the NV2A surface clip); clip 0 = the viewport */
     uint32_t clip;
     int32_t cx1, cy1, cx2, cy2;
+    /* An exclusive one (drawn outside its rectangles): what the viewport
+     * keeps outside them, xn rectangles [x1, y1, x2, y2) in render-target
+     * pixels; xclip with xn 0: nothing */
+    uint32_t xclip, xn;
+    int32_t xr[HLE_XCLIP_MAX][4];
 } HleCmdViewport;
 
 typedef struct HleRect {

@@ -106,6 +106,12 @@ int nc_pthread_setname_np(pthread_t t, const char *name);
 void nc_win_thread_name(const char *name);  /* the calling thread's */
 #define pthread_setname_np nc_pthread_setname_np
 
+/* A thread's CPU time for other threads to read (winpthreads' thread clocks
+ * gave none): the thread's handle, duplicated (still good once it ends; 0
+ * none), and its time so far (ns; 0 none). */
+uintptr_t nc_thread_cpu_clock(pthread_t t);
+uint64_t nc_thread_cpu_ns(uintptr_t clk);
+
 /* POSIX's open: a file open here can be renamed or deleted meanwhile, as on
  * Linux (the CRT's leaves FILE_SHARE_DELETE out). A title's cache copy
  * renamed its .tmp file while open, and every rename failed: Panzer Dragoon
@@ -135,6 +141,11 @@ int nc_futimens(int fd, const struct timespec ts[2]);
 #define utimensat nc_utimensat
 #define futimens nc_futimens
 int nc_stat_ns(const char *path, uint64_t *mtime_ns, uint64_t *ctime_ns);
+/* A file's creation, last access and last write times as the file system
+ * keeps them (FILETIMEs, UTC): the CRT's stat converts through local time,
+ * and for dates whose summer time differs from today's rules it is an hour
+ * off. */
+int nc_file_times(const char *path, uint64_t ft[3]);
 
 /* CLOCK_MONOTONIC from the invariant TSC, scaled (a read of a register, as
  * Linux's vDSO gives it); QueryPerformanceCounter otherwise. The kernel

@@ -25,6 +25,17 @@ typedef struct NcKState {
     uint32_t irq_enabled, irq_lines;
 } NcKState;
 
+/* HNDL: the handle table's slots past NcKernel's (ob.c) */
+typedef struct NcHandleMore {
+    uint32_t slots;                 /* past NC_HANDLES_FIXED */
+    uint32_t taken;                 /* the NcHandleAt that follow */
+} NcHandleMore;
+
+typedef struct NcHandleAt {
+    uint32_t index;                 /* the slot: NC_HANDLES_FIXED and up */
+    uint32_t object, type;
+} NcHandleAt;
+
 typedef struct NcThreadRefs {
     int32_t current, slice_thread, dpc_thread, isr_thread, isr_interrupted, resume_first;
     uint8_t point;
@@ -37,6 +48,11 @@ typedef struct NcThreadRefs {
 #undef NC_DEF_FILE
 #define NC_DEF_SECTION THRD
 #define NC_DEF_FILE "native/state/thread.def"
+#include "native/state/def.h"
+#undef NC_DEF_SECTION
+#undef NC_DEF_FILE
+#define NC_DEF_SECTION HNDL
+#define NC_DEF_FILE "native/state/handle.def"
 #include "native/state/def.h"
 #include "native/state/sections.h"
 
@@ -136,6 +152,75 @@ uint32_t nc_kern_state_kprocess(const char *path)
     uint32_t kprocess = 0;
     nc_state_read_section(path, NC_TAG('K', 'E', 'R', 'N'), kprocess_of, &kprocess);
     return kprocess;
+}
+
+/* ------------------------------------------------------------------ HNDL */
+
+/* The handle table past NcKernel's slots: in a state only when one of them
+ * is taken (nc_hndl_state_wanted), so the states of every title that never
+ * filled NcKernel's slots are as before it. */
+static uint32_t more_taken(void)
+{
+    const uint32_t slots = nc_ob_more_slots();
+    uint32_t taken = 0;
+    for (uint32_t j = 0; j < slots; j++) {
+        taken += nc_ob_more_slot(j)->object != 0;
+    }
+    return taken;
+}
+
+bool nc_hndl_state_wanted(void)
+{
+    return more_taken() != 0;
+}
+
+bool nc_hndl_state_save(NcBuf *b)
+{
+    const NcHandleMore m = {nc_ob_more_slots(), more_taken()};
+    nc_rec_put(b, &nc_rec_NcHandleMore, &m);
+    for (uint32_t j = 0; j < m.slots; j++) {
+        const NcHandle *h = nc_ob_more_slot(j);
+        if (h->object) {
+            const NcHandleAt a = {NC_HANDLES_FIXED + j, h->object, (uint32_t)h->type};
+            nc_rec_put(b, &nc_rec_NcHandleAt, &a);
+        }
+    }
+    return true;
+}
+
+bool nc_hndl_state_load(NcRd *r, unsigned v)
+{
+    NcHandleMore m = {0};
+    nc_rec_get(r, &nc_rec_NcHandleMore, &m, v);
+    /* a state is a file that may come from anywhere: the slots it names have
+     * to be the table's */
+    if (r->fail || m.taken > m.slots || !nc_ob_more_reset(m.slots)) {
+        nc_ob_more_reset(0);
+        nc_log("xbased-native-state", "kernel: the handle table past its first %u slots doesn't fit (a damaged state)",
+               NC_HANDLES_FIXED);
+        return false;
+    }
+    for (uint32_t i = 0; i < m.taken; i++) {
+        NcHandleAt a = {0};
+        nc_rec_get(r, &nc_rec_NcHandleAt, &a, v);
+        NcHandle *h = a.index >= NC_HANDLES_FIXED ? nc_ob_more_slot(a.index - NC_HANDLES_FIXED) : NULL;
+        if (r->fail || !h || !a.object) {
+            nc_ob_more_reset(0);
+            nc_log("xbased-native-state", "kernel: a handle past the table's first %u slots isn't one (a damaged state)",
+                   NC_HANDLES_FIXED);
+            return false;
+        }
+        *h = (NcHandle){a.object, (enum NcObType)a.type};
+    }
+    nc_log("xbased-native-state", "kernel: %u handles past the table's first %u slots (%u slots)", m.taken,
+           NC_HANDLES_FIXED, m.slots);
+    return true;
+}
+
+/* a state without the section: none past NcKernel's slots */
+void nc_hndl_state_absent(void)
+{
+    nc_ob_more_reset(0);
 }
 
 /* ------------------------------------------------------------------ THRD */

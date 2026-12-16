@@ -38,6 +38,9 @@ bool nc_fold_read(int fd, void *buf, size_t len, uint64_t off);
  * image) false, out untouched. */
 bool nc_fold_xbe_path(const char *path, char *out, size_t cap);
 
+/* An open file's path, from its descriptor. False: unknown. */
+bool nc_fold_fd_path(int fd, char *out, size_t cap);
+
 /* A folder as a modded Xbox keeps its disc images (#367): the game's image
  * with an ISO attacher's default.xbe beside it, a small XBE with the
  * game's name and title ID that mounts the image as the DVD drive and

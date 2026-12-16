@@ -32,7 +32,7 @@ same dashboard and settings. Games load from a USB drive.
 ## Your games and data
 
 The USB drive is only for your games. Put them anywhere on it, as disc
-images (`.iso`, `.xiso`, `.cso`, `.chd`) or extracted folders. In xbased,
+images (`.iso`, `.xiso`, `.chd`, `.cci`) or extracted folders. In xbased,
 open Settings, then Interface, then Add games, and choose the drive and the
 folder.
 

@@ -1,0 +1,366 @@
+# Spam filter for the issues.
+#
+# Some bots post a "fix" that is really a command to paste into PowerShell, CMD,
+# a terminal or the Run box, which downloads and runs a program. Nothing here
+# ever needs one, so a comment is deleted a few seconds after it's posted,
+# whoever posts it and even when it's only quoted, when it has:
+#   - a command that downloads and runs something, or hides what it runs
+#   - any mention of PowerShell, CMD, a terminal, the Run box or a script host,
+#     however it's written (P0wer$hell, C.M.D, look-alike letters)
+#   - a command or a line of code, unless it's only about xbased itself
+#   - instructions to paste or run something
+#   - a link to a program or a script, or a "fix" handed out with a password
+#   - an outside link, from an account that never wrote here before or that is
+#     less than 30 days old (files attached here always pass)
+# A bad comment takes only itself with it. An issue goes only when the person
+# who opened it wrote one of those in it. Only the owner's posts are left alone.
+#
+# Deleting a whole issue needs the SPAM_FILTER_TOKEN secret (a fine-grained token
+# for this repository with Issues read and write). Without it the issue is
+# emptied, closed, locked and assigned to the owner to delete.
+#
+# The text of a comment is only read and matched, never run.
+
+name: Spam filter
+
+on:
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  filter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the comment or issue
+        shell: python3 {0}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # a test copy of the repository sets this to 1, so that its owner's
+          # own comments go through every rule
+          SPAM_FILTER_TEST: ${{ vars.SPAM_FILTER_TEST }}
+          SPAM_FILTER_TOKEN: ${{ secrets.SPAM_FILTER_TOKEN }}
+        run: |
+          import json, os, re, unicodedata, urllib.error, urllib.parse, urllib.request
+          from datetime import datetime, timezone
+
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+          REPO = os.environ.get("GITHUB_REPOSITORY", "crazyriddler/xbased")
+          OWNER = REPO.split("/")[0]
+          TEST = os.environ.get("SPAM_FILTER_TEST") == "1"
+          NEW_DAYS = 30
+
+          # commands that download something and run it, or hide what they run
+          MALWARE = re.compile(r"""(?ix)
+              \b(iex|invoke-expression)\b
+            | \[\s*scriptblock\s*\]\s*::\s*create
+            | \bfrombase64string\b
+            | \b(powershell|pwsh)(\.exe)?\b[^\n]*\s[-/](e|ec|en|enc|encodedcommand)\s+[a-z0-9+/=]{24,}
+            | \bmshta(\.exe)?\s+\S
+            | \bcertutil(\.exe)?\s+[-/]urlcache
+            | \bbitsadmin(\.exe)?\s+/transfer
+            | \bnew-object\s+(system\.)?net\.webclient\b
+            | \b(add|set)-mppreference\b
+            | \b(gcm|get-command|get-alias)\b[^\n]{0,40}\*
+            | &\s*\(\s*["'][^"'\n]*["']\s*\+
+            | \[char\]\s*\d+\s*\+\s*\[char\]
+            | \b(irm|iwr|invoke-restmethod|invoke-webrequest)\b[^\n]*\|\s*(&|\.|powershell|pwsh|cmd)
+            | \bstart-process\b[^\n]*https?://
+            | \bmsiexec(\.exe)?\s+/\S+\s+https?://
+            | \b(rundll32|regsvr32)(\.exe)?\b[^\n]*(https?://|\\\\)
+            | \b(curl|wget)\b[^\n]*\|\s*(sudo\s+)?(ba|z|da|k)?sh\b
+            | \$\(\s*(curl|wget)\b
+            | \bbase64\s+(-d|--decode)\b[^\n]*\|\s*(sudo\s+)?(ba|z|da|k)?sh\b
+            | \bosascript\s+-e\b
+          """)
+
+          # anything about running commands: PowerShell, CMD, a terminal, the Run box, script hosts.
+          # Matched on skeleton() text, so P0wer$hell, C.M.D, P o w e r S h e l l, PowerSheII and
+          # look-alike letters from other alphabets count too (every i is an l there).
+          RUNNING = r"""\bpower[\s._*-]*shell\b|\bpwsh\b|\bcmd\b|\bcommand[\s._*-]*prompt\b
+            |\bsimbolo\s+del\s+sistema\b|\bprompt\s+de\s+comando|\binvite\s+de\s+commandes?\b|\bconsola\s+de\s+comandos\b
+            |(?<!satellite\s)\bterminal\b|\bkonsole\b|\bxterm\b
+            |\b(run|execute|ejecutar|executar)[\s._*-]*(dialog|box|window|prompt|menu)\b|\b(cuadro|ventana)\s+(de\s+)?ejecutar\b
+            |\bwin(dows)?[\s._*-]*(key|logo|tecla)?[\s._*-]*\+[\s._*-]*[rxes]\b|⊞
+            |\b(bash|zsh)\b|\bsh\s+-c\b|\b(batch|shell|bash|vbs|vb)\s*(file|script|archivo)s?\b
+            |\b(mshta|certutil|bitsadmin|regsvr32|rundll32|msiexec|wscript|cscript|schtasks|regedit|osascript)\b
+            |\baddress\s+bar\b|\bbarra\s+de\s+direcciones\b"""
+          RUNNING = re.compile(re.sub(r"\s*\n\s*", "", RUNNING).replace("i", "l"))
+
+          # telling the reader to paste or run something
+          DO = r"""\bpaste\b|\bctrl\s*\+\s*v\b|\bcopy\s*(and|&|/|\+|n)\s*paste
+            |\b(type|enter|run|execute|insert)\s+(this|these|that|the\s+following|the\s+(command|line|code|script|fix)|it\s+(in|into|there))\b
+            |\b(press|hit|click|tap)\s+(enter|return|ok)\b|\bone[\s-]*liner\b
+            |\bpega(r|lo|la)?\b|\bcopia\s+y\s+pega|\bejecuta(r|lo)?\s+(esto|este|el\s+comando|lo\s+siguiente)\b|\b(pulsa|presiona)\s+(enter|intro)\b
+            |\bcol(e|ar)\b|\b(digite|execute)\s+(isso|este|o\s+comando)\b|\bcollez\b|\btapez\b"""
+          DO = re.compile(re.sub(r"\s*\n\s*", "", DO).replace("i", "l"))
+
+          # a line of code: commands, PowerShell cmdlets, shell syntax, script tricks
+          CODE_LINE = re.compile(r"""(?ix)
+              \b(iex|irm|iwr|saps|gcm|curl|wget|chmod|sudo|bash|zsh|ncat|netcat|socat|wmic|vssadmin|bcdedit|icacls|takeown
+                 |netsh|taskkill|regedit|mshta|certutil|bitsadmin|regsvr32|rundll32|msiexec|wscript|cscript|schtasks|osascript)\b
+            | \bnc\s+-e\b | \breg(\.exe)?\s+(add|delete|import|query)\b | \bdel\s+/ | \b(rd|rmdir)\s+/s\b | \brm\s+-[rf]+\b
+            | \b(python3?|node|perl|ruby|php)\s+-[ce]\b | \bbase64\s+(-d|--decode)\b
+            | \bstart(\.exe)?\s+(""\s+)?(https?:|\\\\|/b\b|/min\b) | \bexplorer(\.exe)?\s+https?:
+            | \b(invoke|start|stop|new|set|get|add|remove|import|expand|register|out|copy|move|test|write)-(process|object|expression
+                 |webrequest|restmethod|bitstransfer|mppreference|itemproperty|item|executionpolicy|childitem|content|alias|command
+                 |scheduledtask|service|archive|module|type|file|variable|wmiobject|ciminstance|host|output)\b
+            | \$\( | \|\s*(sudo\s+)?(ba|z|da|k)?sh\b | \$env: | %[a-z_]+%
+            | \[(char|convert|array|string|text\.encoding|io\.\w+|system\.\w+|scriptblock|reflection\.\w+|byte)\]
+            | \w\s*::\s*\w | \{\d+\}["'\s]*\)?\s*-f\b
+            | \s-(join|replace|split|bxor|enc|encodedcommand|nop|noprofile|windowstyle|executionpolicy|ep)\b | -w\s+h(idden)?\b
+            | (?<![\w.])[.&]\s*\(\s*["'$\[(] | &\s*\$
+            | javascript: | vbscript: | data:text | file://
+            | \b(exec|eval)\(\s*[^\s)] | os\.system | \bsubprocess\. | __import__ | \.downloadstring | \.downloadfile | net\.webclient
+          """)
+          # PowerShell cmdlets written the usual way (Verb-Noun)
+          CMDLET = re.compile(r"\b(Invoke|Start|Stop|New|Set|Get|Add|Remove|Import|Expand|Register|Out|Copy|Move|Test|Write|Enable|Disable|Install|Uninstall|Convert|Select|Where|ForEach)-[A-Z][A-Za-z]{2,}\b")
+          # a code block marked as a script language
+          SCRIPT_BLOCK = re.compile(r"(?i)```\s*(powershell|ps1?|pwsh|cmd|bat|batch|console|shell|bash|sh|zsh|vbs|vbscript|js|javascript|python|py|applescript)\b")
+          # what only concerns xbased itself: its files, folders, settings and the usual ways to start it
+          XBASED = re.compile(r"(?i)(\b(sudo\s+)?chmod\s+(a|u)?\+x\s+)?(\./|\.\\)?\S*xbased\S*|\bxbased_\w+(=\S*)?")
+          BLOB = re.compile(r"(?=[A-Za-z0-9+/]*[A-Z])(?=[A-Za-z0-9+/]*[a-z])(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{40,}={0,2}")
+          CODE = re.compile(r"```.*?(```|$)|`[^`\n]+`", re.S)
+          FILE = r"exe|xbe|iso|xiso|log|ini|txt|json|cfg|zip|7z|rar|bin|dll|sys|bat|cmd|ps1|sh|appimage|png|jpe?g|gif|mp4|xml|ya?ml|md|xbtf|etm|jmp|ips|ppf|xdelta|sav|dat|db|xbx|xmv|wma|wav|img|bak"
+          DOMAIN = re.compile(r"(?i)\b[a-z0-9][a-z0-9-]*\.(?!(%s)\b)[a-z]{2,12}\b(?![.\w]*\s*=)" % FILE)
+          # code block language tags that are only formatting for output and listings
+          PLAIN_FENCE = re.compile(r"(?i)```[ \t]*(bash|sh|zsh|shell|console|text|txt|ini|log|plaintext)\b")
+          URL = re.compile(r"""(?i)\bhttps?://[^\s<>()\[\]"'`]+|\bwww\.[a-z0-9-]+\.[a-z]{2,}[^\s<>()\[\]"'`]*""")
+          # links that never count: this repository, files attached here, issues and pull requests
+          # of other projects (not their downloads), the website, Xbox and Microsoft pages, videos and pictures
+          SAFE = re.compile(r"(?i)^(https?://)?(www\.)?(github\.com/%s([/#?]|$)|github\.com/user-attachments/|(private-)?user-images\.githubusercontent\.com/|github\.com/[\w.-]+/[\w.-]+/(issues|pull|discussions)/\d+([/#?]|$)|xbased-emu\.com([/#?:]|$)|([\w-]+\.)*(xbox|microsoft)\.com([/#?:]|$)|youtube\.com/|youtu\.be/|(i\.)?imgur\.com/)" % re.escape(REPO))
+          # links straight to a program or a script, and the usual ways to hand out a "fix"
+          PROGRAM_LINK = re.compile(r"(?i)\.(exe|msi|msix|appx|bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|hta|scr|lnk|jar|com|pif|msc|reg|cpl|dll|sh|command|app|dmg|pkg|deb|rpm)$")
+          FIX_LINK = re.compile(r"(?i)\bpassword\b|\bcontrase[nñ]a\b|\b(download|get|grab|install|run|descarga)\s+(the|this|my|el|este)?\s*(fix|patch|tool|installer|update|loader|crack|arreglo|parche)\b")
+          # letters from other alphabets that look like Latin ones
+          LOOKALIKE = str.maketrans(dict(zip(
+              "аеорсухіјѕԁһӏԛԝАВЕКМНОРСТХЅІЈαοριυνκτΑΒΕΖΗΙΚΜΝΟΡΤΥΧ",
+              "aeopcyxijsdhlqwABEKMHOPCTXSIJaopiuvktABEZHIKMNOPTYX")))
+          LEET = str.maketrans("0134578$@", "oleastbsa")
+
+
+          def clean(text):
+              text = unicodedata.normalize("NFKC", text or "")
+              return re.sub("[­​-‏⁠﻿]", "", text).translate(LOOKALIKE)
+
+
+          def quoted(line):
+              return line.lstrip().startswith(">")
+
+
+          def unescape(text):
+              """PowerShell backticks and cmd carets inside a word (i`e`x, p^owershell)."""
+              return re.sub(r"(?<=\w)[`^]+(?=\w)", "", text)
+
+
+          def skeleton(text):
+              """Plain lowercase letters: no accents, letters spaced or dotted apart joined, digits and
+              symbols read as the letters they stand for, and i read as l (PowerSheII)."""
+              t = unicodedata.normalize("NFKD", unescape(text))
+              t = "".join(ch for ch in t if not unicodedata.combining(ch)).lower()
+              t = re.sub(r"(?<![^\W_])(?:[^\W_][ .*_\-·]){2,}[^\W_](?![^\W_])",
+                         lambda m: re.sub(r"[ .*_\-·]", "", m.group(0)), t)
+              t = re.sub(r"(?<=[a-z0-9$@])\|+|\|+(?=[a-z])", lambda m: "l" * len(m.group(0)), t)
+              t = re.sub(r"!(?=[a-z])", "l", t)
+              t = re.sub(r"[a-z0-9$@]*[a-z][a-z0-9$@]*", lambda m: m.group(0).translate(LEET), t)
+              return t.replace("i", "l")
+
+
+          def links(text):
+              return [u.rstrip(".,;:!?*_~") for u in URL.findall(text)]
+
+
+          def outside_link(text):
+              return any(not SAFE.match(u) for u in links(text))
+
+
+          def code_line(text):
+              """A command or a line of code that isn't only about xbased."""
+              t = XBASED.sub(" xb ", unescape(text))
+              bare = URL.sub(" ", re.sub(r"(?is)<img\b[^>]*>|\]\([^)]*\)", " ", text))  # links carry long ids
+              return bool(CODE_LINE.search(t) or CMDLET.search(t) or SCRIPT_BLOCK.search(text) or BLOB.search(bare))
+
+
+          def program_link(url):
+              """A link straight to a program or a script (the file it points at, not the site)."""
+              path = urllib.parse.urlsplit(url if "://" in url else "http://" + url).path
+              return bool(PROGRAM_LINK.search(path))
+
+
+          def code_shown(text):
+              """Code set apart with backticks that has shell symbols or a site in it, and isn't only
+              xbased's own files and settings (settings lines, addresses and paths don't count)."""
+              for m in CODE.finditer(text):
+                  rest = XBASED.sub(" ", m.group(0).strip("`"))
+                  if re.search(r"[$|&%{}<>^~@]", rest) or URL.search(rest) or DOMAIN.search(rest):
+                      return True
+              return False
+
+
+          def danger(text):
+              """Why this text must go, or None. Applies to everyone but the owner."""
+              text = PLAIN_FENCE.sub("```", text)
+              s = skeleton(text)
+              if MALWARE.search(unescape(text)):
+                  return "a command that downloads and runs a program"
+              if RUNNING.search(s):
+                  return "it talks about running commands (PowerShell, CMD, a terminal, the Run box)"
+              if code_line(text):
+                  return "a command or a line of code"
+              if DO.search(s) and code_shown(text):
+                  return "instructions to paste or run something"
+              if any(program_link(u) for u in links(text) if not SAFE.match(u)):
+                  return "a link to a program or a script"
+              if outside_link(text) and FIX_LINK.search(text):
+                  return "an outside link handed out as a fix or with a password"
+              return None
+
+
+          def api(method, path, data=None, token=None):
+              req = urllib.request.Request(API + path, method=method,
+                                           data=None if data is None else json.dumps(data).encode())
+              req.add_header("Authorization", "Bearer " + (token or os.environ["GITHUB_TOKEN"]))
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              req.add_header("User-Agent", "xbased-spam-filter")
+              if data is not None:
+                  req.add_header("Content-Type", "application/json")
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  body = r.read()
+              return json.loads(body) if body else None
+
+
+          def say(line):
+              print(line)
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as f:
+                      f.write(line + "\n\n")
+
+
+          def thread(issue):
+              """The issue's text and every comment in it, oldest first."""
+              out = [issue]
+              for page in range(1, 31):
+                  batch = api("GET", "/repos/%s/issues/%d/comments?per_page=100&page=%d" % (REPO, issue["number"], page))
+                  out += batch
+                  if len(batch) < 100:
+                      break
+              return out
+
+
+          def without_owner_quotes(text, posts):
+              """Drops the quoted lines that come from the owner's own posts in this thread."""
+              if TEST or not any(quoted(l) for l in text.splitlines()):
+                  return text
+              norm = lambda t: re.sub(r"\s+", " ", t).strip()
+              mine = [norm(clean(p.get("body"))) for p in posts if (p.get("user") or {}).get("login") == OWNER]
+              keep = []
+              for line in text.splitlines():
+                  q = norm(line.lstrip().lstrip(">").lstrip(">"))
+                  if quoted(line) and (not q or any(q in m for m in mine)):
+                      continue
+                  keep.append(line)
+              return "\n".join(keep)
+
+
+          def known(issue, comment, posts):
+              """Whether the author wrote here before and the account isn't brand new."""
+              if TEST:
+                  return False
+              if comment.get("author_association") in ("MEMBER", "COLLABORATOR", "CONTRIBUTOR"):
+                  return True
+              who = comment["user"]["login"]
+              if (issue.get("user") or {}).get("login") == who:
+                  return True  # the person who opened the issue, in their own thread
+              try:
+                  user = api("GET", "/users/" + urllib.parse.quote(who))
+                  born = datetime.fromisoformat(user["created_at"].replace("Z", "+00:00"))
+                  if (datetime.now(timezone.utc) - born).days < NEW_DAYS:
+                      return False
+                  if any((p.get("user") or {}).get("login") == who and p.get("id") != comment["id"]
+                         and p.get("created_at", "") <= comment["created_at"] for p in posts[1:]):
+                      return True
+                  q = urllib.parse.quote
+                  n = issue["number"]
+                  if any(i["number"] != n for i in api("GET", "/repos/%s/issues?creator=%s&state=all&per_page=10" % (REPO, q(who)))):
+                      return True
+                  found = api("GET", "/search/issues?per_page=20&q=" + q("repo:%s commenter:%s" % (REPO, who)))
+                  return any(i["number"] != n for i in found["items"])
+              except Exception as e:
+                  say("could not look up %s (%s)" % (who, e))
+                  return False
+
+
+          def check_comment(issue, comment):
+              who = comment["user"]["login"]
+              where = "comment %s by %s on #%s" % (comment["id"], who, issue["number"])
+              if comment.get("author_association") == "OWNER" and not TEST:
+                  return
+              text = clean(comment.get("body"))
+              posts = None
+              if any(quoted(l) for l in text.splitlines()):
+                  posts = thread(issue)
+                  text = without_owner_quotes(text, posts)
+              why = danger(text)
+              if not why and outside_link(text):
+                  posts = posts if posts is not None else thread(issue)
+                  if not known(issue, comment, posts):
+                      why = "an outside link from an account that never wrote here or is less than %d days old" % NEW_DAYS
+              if not why:
+                  return
+              try:
+                  api("DELETE", "/repos/%s/issues/comments/%s" % (REPO, comment["id"]))
+              except urllib.error.HTTPError as e:
+                  if e.code != 404:
+                      raise
+              say("deleted " + where + ": " + why)
+
+
+          def check_issue(issue):
+              """Only what the person who opened the issue wrote in it. A bad comment takes only itself."""
+              if issue.get("author_association") == "OWNER" and not TEST:
+                  return
+              why = danger(clean((issue.get("title") or "") + "\n" + (issue.get("body") or "")))
+              if not why:
+                  return
+              n = issue["number"]
+              token = os.environ.get("SPAM_FILTER_TOKEN")
+              if token:
+                  r = api("POST", "/graphql", {"query": "mutation($id: ID!) { deleteIssue(input: {issueId: $id}) { clientMutationId } }",
+                                               "variables": {"id": issue["node_id"]}}, token=token)
+                  if not r.get("errors"):
+                      say("deleted #%d by %s: %s" % (n, issue["user"]["login"], why))
+                      return
+                  say("could not delete #%d (%s), emptying it instead" % (n, r["errors"][0].get("message")))
+              # without the token an action can't delete issues: empty it, close it, lock it and hand it
+              # to the owner, who gets a notice to delete it (the old text stays in the edit history)
+              api("PATCH", "/repos/%s/issues/%d" % (REPO, n), {
+                  "title": "Removed by the spam filter",
+                  "body": "Removed by the spam filter.",
+                  "state": "closed",
+                  "state_reason": "not_planned",
+                  "assignees": [OWNER],
+              })
+              api("PUT", "/repos/%s/issues/%d/lock" % (REPO, n), {"lock_reason": "spam"})
+              say("emptied, closed and locked #%d by %s: %s" % (n, issue["user"]["login"], why))
+
+
+          def main():
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+                  event = json.load(f)
+              name = os.environ.get("GITHUB_EVENT_NAME")
+              if name == "issue_comment":
+                  check_comment(event["issue"], event["comment"])
+              elif name == "issues":
+                  check_issue(event["issue"])
+
+
+          if __name__ == "__main__":
+              main()

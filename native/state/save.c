@@ -66,6 +66,10 @@ static const NcStateSection k_sections[] = {
     {NC_TAG('M', 'M', ' ', ' '), "MM", NC_STATE_V_MM, NC_STATE_MIN_MM, nc_mm_state_save, nc_mm_state_load},
     {NC_TAG('P', 'A', 'G', 'E'), "PAGE", NC_STATE_V_PAGE, NC_STATE_MIN_PAGE, nc_page_state_save, nc_page_state_load},
     {NC_TAG('K', 'E', 'R', 'N'), "KERN", NC_STATE_V_KERN, NC_STATE_MIN_KERN, nc_kern_state_save, nc_kern_state_load},
+    /* the handle table past KERN's slots: only in a state that has one taken
+     * there (the others as before it; one from before it has none) */
+    {NC_TAG('H', 'N', 'D', 'L'), "HNDL", NC_STATE_V_HNDL, NC_STATE_MIN_HNDL, nc_hndl_state_save, nc_hndl_state_load,
+     true, nc_hndl_state_absent, nc_hndl_state_wanted},
     {NC_TAG('T', 'H', 'R', 'D'), "THRD", NC_STATE_V_THRD, NC_STATE_MIN_THRD, nc_thrd_state_save, nc_thrd_state_load},
     {NC_TAG('T', 'I', 'M', 'R'), "TIMR", NC_STATE_V_TIMR, NC_STATE_MIN_TIMR, nc_timr_state_save, nc_timr_state_load},
     /* the cache drives as they were, before the files open on them reopen */

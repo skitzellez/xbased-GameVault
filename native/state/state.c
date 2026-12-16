@@ -263,15 +263,23 @@ NcStateImage *nc_state_build(const NcStateInfo *info, const NcStateSection *secs
     NcStateImage *img = calloc(1, sizeof(*img));
     NcBuf *body = calloc(nsecs, sizeof(NcBuf));
     SecEntry *tab = calloc(nsecs, sizeof(SecEntry));
-    if (!img || !body || !tab) {
+    bool *put = calloc(nsecs, sizeof(bool));
+    if (!img || !body || !tab || !put) {
         free(img);
         free(body);
         free(tab);
+        free(put);
         *err_out = "out of memory";
         return NULL;
     }
     const char *err = NULL;
+    unsigned nput = 0;
     for (unsigned i = 0; i < nsecs && !err; i++) {
+        put[i] = !secs[i].wanted || secs[i].wanted();
+        if (!put[i]) {
+            continue;                   /* left out: its body stays empty, no entry */
+        }
+        nput++;
         if (!secs[i].save(&body[i])) {
             snprintf(why, sizeof(why), "the %s state could not be saved", secs[i].name);
             err = why;
@@ -285,22 +293,28 @@ NcStateImage *nc_state_build(const NcStateInfo *info, const NcStateSection *secs
         nc_buf_u32(&head, NC_STATE_MAGIC);
         nc_buf_u32(&head, NC_STATE_CONTAINER);
         put_info(&head, info);
-        nc_buf_u32(&head, nsecs);
-        uint64_t off = head.len + (uint64_t)nsecs * sizeof(SecEntry);
+        nc_buf_u32(&head, nput);
+        uint64_t off = head.len + (uint64_t)nput * sizeof(SecEntry);
+        unsigned e = 0;
         for (unsigned i = 0; i < nsecs; i++) {
-            tab[i].tag = secs[i].tag;
-            tab[i].version = secs[i].version;
-            tab[i].off = off;
-            tab[i].len = body[i].len;
-            tab[i].crc = (uint32_t)crc32(0, body[i].p, (uInt)body[i].len);
+            if (!put[i]) {
+                continue;
+            }
+            tab[e].tag = secs[i].tag;
+            tab[e].version = secs[i].version;
+            tab[e].off = off;
+            tab[e].len = body[i].len;
+            tab[e].crc = (uint32_t)crc32(0, body[i].p, (uInt)body[i].len);
             off += body[i].len;
+            e++;
         }
-        nc_buf_put(&head, tab, (size_t)nsecs * sizeof(SecEntry));
+        nc_buf_put(&head, tab, (size_t)nput * sizeof(SecEntry));
         if (head.fail) {
             err = "out of memory";
         }
     }
     free(tab);
+    free(put);
     if (err) {
         nc_buf_free(&head);
         for (unsigned i = 0; i < nsecs; i++) {

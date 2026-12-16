@@ -43,6 +43,7 @@ enum {
     TSS_COLORKEYOP, TSS_COLORSIGN, TSS_ALPHAKILL,
     TSS_BUMPENVMAT00 = 22,              /* .. 11, then LSCALE, LOFFSET */
     TSS_BORDERCOLOR = 29, TSS_COLORKEYCOLOR = 30,
+    TSS_NV_CYLWRAP = 31,                /* SET_TEXTURE_ADDRESS's cylinder wrap: bit 0 u, 1 v, 2 p, 3 q */
 };
 
 static struct {
@@ -155,6 +156,8 @@ static void tss(uint32_t *t, unsigned s)
     t[TSS_ADDRESSU] = addr & 0xF;
     t[TSS_ADDRESSV] = (addr >> 8) & 0xF;
     t[TSS_ADDRESSW] = (addr >> 16) & 0xF;
+    t[TSS_NV_CYLWRAP] = ((addr >> 4) & 0xF ? 1u : 0u) | ((addr >> 12) & 0xF ? 2u : 0u) |
+                        ((addr >> 20) & 0xF ? 4u : 0u) | ((addr >> 24) & 0xF ? 8u : 0u);
     /* MIN: 1 nearest, 2 linear, 3-6 {nearest, linear} x mip {nearest, linear},
      * 7 convolution; MAG: 1 nearest, 2 linear, 4 convolution */
     static const uint8_t k_min[8][2] = { { 1, 0 }, { 1, 0 }, { 2, 0 }, { 1, 1 },

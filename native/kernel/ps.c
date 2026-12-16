@@ -645,6 +645,7 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
             }
         }
         nc_ps_stack_free(k, cur->stack_limit, cur->stack_base - cur->stack_limit);
+        nc_ob_thread_id_close(k, cur->ethread, nc_vm_rd32(k->vm, cur->ethread + ET_UNIQUE_THREAD));
         cur->state = NC_T_FREE;
         nc_ob_thread_gone(k, cur->ethread);
     }
@@ -708,12 +709,17 @@ static uint64_t PsCreateSystemThreadEx(NcKernel *k, NcFrame *f, const uint32_t *
     }
     nc_context_init(k->cpu, &t->ctx, eip, esp);
 
+    /* its id first, a handle of the thread (ob.c), then the handle asked for */
+    const uint32_t id = nc_ob_thread_id(k, t->ethread);
+    if (id) {
+        nc_vm_wr32(k->vm, t->ethread + ET_UNIQUE_THREAD, id);
+    }
     uint32_t h = nc_ob_handle(k, t->ethread, NC_OB_THREAD);
     if (a[0]) {
         nc_vm_wr32(k->vm, a[0], h);
     }
     if (a[4]) {
-        nc_vm_wr32(k->vm, a[4], t->id);
+        nc_vm_wr32(k->vm, a[4], id ? id : t->id);
     }
     t->state = NC_T_READY;
     t->suspend = (a[7] & 0xff) ? 1 : 0;

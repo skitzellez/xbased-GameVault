@@ -3,6 +3,7 @@
  */
 #include "native/app/ui/xbox_data.h"
 #include "native/core/chd_image.h"
+#include "native/core/cci_image.h"
 #include "native/core/nbd_image.h"
 #include "native/core/gdox_image.h"
 #include "native/core/fold_image.h"
@@ -79,12 +80,17 @@ void xd_clean_name(const char *path, char *out, size_t n)
     }
     char tmp[512];
     snprintf(tmp, sizeof(tmp), "%s", b);
-    /* the extensions: .iso, .xiso.iso, .xiso, .cso, .cci */
+    /* the extensions: .iso, .xiso.iso, .xiso, .cso, .cci, a split CCI's .1.cci */
     for (int pass = 0; pass < 2; pass++) {
         char *dot = strrchr(tmp, '.');
         if (dot && (!SDL_strcasecmp(dot, ".iso") || !SDL_strcasecmp(dot, ".xiso") || !SDL_strcasecmp(dot, ".cso") ||
                     !SDL_strcasecmp(dot, ".cci"))) {
+            const bool cci = !SDL_strcasecmp(dot, ".cci");
             *dot = 0;
+            char *part = strrchr(tmp, '.');
+            if (cci && part && part[1] >= '0' && part[1] <= '9' && strspn(part + 1, "0123456789") == strlen(part + 1)) {
+                *part = 0;
+            }
         }
     }
     size_t o = 0;
@@ -117,6 +123,7 @@ static bool rd_at(Disc *d, int64_t off, void *buf, size_t n)
     if (d->chd >= 0) {
         return nc_nbd_is(d->chd)    ? nc_nbd_read(d->chd, buf, n, (uint64_t)(d->base + off))
                : nc_gdox_is(d->chd) ? nc_gdox_read(d->chd, buf, n, (uint64_t)(d->base + off))
+               : nc_cci_is(d->chd)  ? nc_cci_read(d->chd, buf, n, (uint64_t)(d->base + off))
                                     : nc_chd_read(d->chd, buf, n, (uint64_t)(d->base + off));
     }
 #ifdef _WIN32
@@ -377,8 +384,9 @@ bool xd_read_game(const char *path, XdGame *g)
         xd_clean_name(dir, g->title, sizeof(g->title));
     }
     Disc d = {NULL, 0, folder ? -1 : open(path, O_RDONLY | O_BINARY)};
-    if (d.chd >= 0 && !nc_chd_attach(d.chd) && !nc_nbd_attach(d.chd) && !nc_gdox_attach(d.chd)) {
-        close(d.chd);       /* not a CHD, an NBD server's image or a drive's disc: the file as it is */
+    if (d.chd >= 0 && !nc_chd_attach(d.chd) && !nc_cci_attach(d.chd) && !nc_nbd_attach(d.chd) &&
+        !nc_gdox_attach(d.chd)) {
+        close(d.chd);       /* not a CHD, a CCI, an NBD server's image or a drive's disc: the file as it is */
         d.chd = -1;
     }
     if (d.chd < 0 && !(d.f = fopen(folder ? xbe : path, "rb"))) {
@@ -482,6 +490,7 @@ bool xd_read_game(const char *path, XdGame *g)
     }
     if (d.chd >= 0) {
         nc_chd_detach(d.chd);
+        nc_cci_detach(d.chd);
         nc_nbd_detach(d.chd);
         nc_gdox_detach(d.chd);
         close(d.chd);

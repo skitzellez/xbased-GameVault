@@ -33,9 +33,11 @@ enum { IM_MODE_NORMAL, IM_MODE_TOGGLE, IM_MODE_HOLD, IM_MODE_COUNT };
 #define IM_MODES (IM_DRIGHT + 1)
 
 /* (IM_HK_TURBO_TOGGLE: fast forward on until pressed again, #404; IM_HK_FPS:
- * the frame rate's counter on or off, #468) */
+ * the frame rate's counter on or off, #468; IM_HK_TEST, IM_HK_SERVICE: an
+ * arcade cabinet's Test and Service buttons, held while held, for the test
+ * menus' long runs of presses) */
 enum { IM_HK_MENU, IM_HK_SAVE, IM_HK_LOAD, IM_HK_TURBO, IM_HK_TURBO_TOGGLE, IM_HK_PAUSE, IM_HK_SHOT, IM_HK_FULL,
-       IM_HK_FPS, IM_HOTKEYS };
+       IM_HK_FPS, IM_HK_TEST, IM_HK_SERVICE, IM_HOTKEYS };
 
 /* The Duke's state, as the core's NcPadState (usb.h) holds it. */
 typedef struct ImPad {

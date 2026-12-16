@@ -45,6 +45,7 @@ static struct {
     int wake_fd;                        /* eventfd: frames to send */
     uint8_t mac[6];                     /* the NIC's station address, 0: none yet */
     uint64_t sent, received;
+    uint64_t tx_ms, rx_ms;              /* the last frame sent, received for the NIC's address (nc_net_in_play) */
     char pcap_path[128];                /* pcap=: "" none */
     FILE *pcap;                         /* under lock */
 } g_net = {
@@ -202,6 +203,29 @@ bool nc_net_link(void)
     return __atomic_load_n(&g_net.running, __ATOMIC_ACQUIRE);
 }
 
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+/* (the far end's timeouts are seconds: a match drops a console silent for
+ * a few, while one in a game sends and hears many frames a second) */
+#define IN_PLAY_MS 3000
+
+bool nc_net_in_play(void)
+{
+    if (!nc_net_link()) {
+        return false;
+    }
+    pthread_mutex_lock(&g_net.lock);
+    const uint64_t tx = g_net.tx_ms, rx = g_net.rx_ms;
+    pthread_mutex_unlock(&g_net.lock);
+    const uint64_t now = now_ms();
+    return tx && rx && now - tx < IN_PLAY_MS && now - rx < IN_PLAY_MS;
+}
+
 /* ---------------------------------------------------------- the capture */
 
 static void pcap_open(void)
@@ -242,8 +266,10 @@ void nc_net_send(const uint8_t *frame, size_t len)
     if (!nc_net_link()) {
         return;
     }
+    const uint64_t t = now_ms();
     pthread_mutex_lock(&g_net.lock);
     const bool ok = ring_put(&g_net.tx, frame, len);
+    g_net.tx_ms = t;
     pthread_mutex_unlock(&g_net.lock);
     if (ok) {
         const uint64_t one = 1;
@@ -274,8 +300,14 @@ bool nc_net_mac(uint8_t mac[6])
 
 void nc_net_deliver(const uint8_t *frame, size_t len)
 {
+    const uint64_t t = now_ms();
     pthread_mutex_lock(&g_net.lock);
     pcap_frame(frame, len);
+    /* (broadcasts are every console's: other games on the network, a lobby
+     * searched; frames to the NIC's own address are a game with it) */
+    if (len >= 6 && !(frame[0] & 1) && !memcmp(frame, g_net.mac, 6)) {
+        g_net.rx_ms = t;
+    }
     if (ring_put(&g_net.rx, frame, len)) {
         g_net.received++;
         pthread_cond_signal(&g_net.rx_cond);

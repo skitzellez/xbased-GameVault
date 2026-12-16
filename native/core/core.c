@@ -116,6 +116,39 @@ static bool title_update(const NcDisc *disc, const char *path, char *out, size_t
     return true;
 }
 
+/* Dead or Alive Ultimate's discs say which game each one is with a file
+ * named after it, doa1.txt on DOA1's disc and doa2.txt on DOA2's, and the
+ * games go by it: DOA1 hands over to DOA2 when it finds doa2.txt (after the
+ * arcade), DOA2 sends you back to DOA1 only when it finds doa1.txt. A game
+ * started from the other's disc (the game screen's rows for the disc's
+ * programs, #632) sees the disc as its own: the other's file under its name,
+ * for the run and the runs it relaunches (xbe= goes on with them), or a
+ * savestate's by the program it ran (#661). */
+static void disc_as_own(NcDisc *disc)
+{
+    static const struct {
+        const char *xbe, *mine, *other;
+    } k_marks[] = {
+        {"Doa1.xbe", "doa1.txt", "doa2.txt"},
+        {"DOA2.xbe", "doa2.txt", "doa1.txt"},
+    };
+    static const char cd[] = "\\Device\\CdRom0\\";
+    static NcStateInfo info;
+    const char *xbe = g_boot_xbe[0] ? g_boot_xbe + 1 : NULL;
+    if (!xbe && g_loadstate[0] && nc_state_read_info(g_loadstate, &info) &&
+        !strncasecmp(info.xbe_path, cd, sizeof(cd) - 1)) {
+        xbe = info.xbe_path + sizeof(cd) - 1;
+    }
+    for (size_t i = 0; xbe && i < sizeof(k_marks) / sizeof(k_marks[0]); i++) {
+        NcDiscFile f;
+        if (!strcasecmp(xbe, k_marks[i].xbe) && !nc_disc_find(disc, k_marks[i].mine, &f) &&
+            nc_disc_overlay_rename(disc, k_marks[i].other, k_marks[i].mine)) {
+            nc_log("xbased-native", "%s on the other game's disc: its %s is %s, as on the game's own disc", xbe,
+                   k_marks[i].other, k_marks[i].mine);
+        }
+    }
+}
+
 /* The title can't start: why, for the front end's message (NC_FATAL_BOOT). */
 static bool boot_failed(const char *why)
 {
@@ -214,7 +247,11 @@ bool nc_core_boot(NcCore *c, int disc_fd)
             close(disc_fd);
             return boot_failed("The game's file isn't an Xbox disc image.");
         }
+        if (!chihiro && !g_dashboard) {
+            disc_as_own(&c->disc);      /* (before the mods: one of theirs at the same path wins) */
+        }
         nc_mods_install(&c->disc);      /* the mods' files and XBE patches, the cheats */
+        nc_disc_overlay_seal(&c->disc); /* (the mods' seal it; without any, what disc_as_own added) */
     } else if (!g_dashboard && !g_loadstate[0]) {
         return boot_failed("The game's file can't be opened.");
     }
@@ -380,6 +417,9 @@ bool nc_core_boot(NcCore *c, int disc_fd)
         nc_mods_after_load(&c->kernel, c->kernel.image_path);
         g_loaded = true;
     }
+    /* the disc into memory (#696): here, once the title's GPU is up, the
+     * app's progress on the screen meanwhile */
+    nc_disc_load_ram(&c->disc);
     return true;
 }
 

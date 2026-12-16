@@ -752,9 +752,16 @@ static void general_use(VkCommandBuffer cb, HleVkSurf *s, VkImageLayout to)
         return;
     }
     o->rec_gen = g_rec_gen;
-    s->layout = VK_IMAGE_LAYOUT_GENERAL;
     if (o->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-        /* levels and faces never rendered read as zero, not stale memory */
+        /* levels and faces never rendered read as zero, not stale memory.
+         * Looked at before s is marked: s is the owner itself when its own
+         * levels are copied into (mips_of_targets) or it is sampled before
+         * any view drew, and marked first it never left UNDEFINED; its
+         * copies and samples went on in GENERAL over an image the GPU had
+         * never set up, whose texels a driver may read as anything (the
+         * validation layer's VUID-vkCmdDraw-None-09600). NBA Inside Drive
+         * 2004's crowd, mip levels the game draws of its spectators, came
+         * and went on an AMD card (#712). */
         barrier_range(cb, o->img, o->aspect, VK_IMAGE_LAYOUT_UNDEFINED,
                       VK_IMAGE_LAYOUT_GENERAL, 0, o->nlevels, 0, o->nfaces);
         VkImageSubresourceRange all = { o->aspect, 0, o->nlevels, 0, o->nfaces };
@@ -768,6 +775,7 @@ static void general_use(VkCommandBuffer cb, HleVkSurf *s, VkImageLayout to)
         o->layout = VK_IMAGE_LAYOUT_GENERAL;
         o->dirty = ~0ull;
     }
+    s->layout = VK_IMAGE_LAYOUT_GENERAL;
     uint32_t level = s->d.parent ? s->d.level : 0, face = s->d.parent ? s->d.face : 0;
     if (to == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
         to == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||

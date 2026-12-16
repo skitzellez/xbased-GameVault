@@ -100,6 +100,10 @@ static inline void hle_hitch_leave(uint32_t prev)
 
 /* the calling thread's slot (render and decode threads at start; the vCPU) */
 void hle_hitch_thread(int slot);
+/* A monitored thread's CPU time so far (ns; false: none): another thread's
+ * look, the frame-rate counter's full level (the render and decode threads,
+ * always monitored; the vCPU once the monitor is on). */
+bool hle_hitch_cpu(int slot, uint64_t *ns);
 /* the decode thread: a flip or a display start of swap id (closes the
  * frame window) */
 void hle_hitch_pb_swap(uint32_t id);

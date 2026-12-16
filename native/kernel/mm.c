@@ -1138,18 +1138,30 @@ static uint64_t MmIsAddressValid(NcKernel *k, NcFrame *f, const uint32_t *a)
 }
 
 /* MmLockUnlockBufferPages(BaseAddress, NumberOfBytes, UnlockPages): locked
- * pages (DMA) are never relocated. */
+ * pages (DMA) are never relocated; one that still could goes to the bottom
+ * of RAM first (vm.h nc_vm_settle_low). */
 static uint64_t MmLockUnlockBufferPages(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     if (!a[1]) {
         return 0;
     }
+    const bool unlock = a[2] & 0xFF;
     const uint64_t end = (uint64_t)a[0] + a[1];
     for (uint64_t va = a[0] & ~(NC_PAGE - 1); va < end; va += NC_PAGE) {
-        const uint32_t pa = nc_vm_phys(k->vm, (uint32_t)va);
-        if (pa != UINT32_MAX) {
-            nc_vm_pin(k->vm, pa, false, a[2] & 0xFF ? -1 : 1);
+        uint32_t pa = nc_vm_phys(k->vm, (uint32_t)va);
+        if (pa == UINT32_MAX) {
+            continue;
         }
+        if (!unlock) {
+            const uint32_t to = nc_vm_settle_low(k->vm, pa);
+            static unsigned s_moved;
+            if (to != pa && s_moved++ < 4) {
+                nc_log("xbased-native", "mm: page of %08x locked at %08x, moved down from %08x first", (uint32_t)va,
+                       to, pa);
+            }
+            pa = to;
+        }
+        nc_vm_pin(k->vm, pa, false, unlock ? -1 : 1);
     }
     return 0;
 }

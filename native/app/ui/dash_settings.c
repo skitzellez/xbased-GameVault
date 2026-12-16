@@ -140,15 +140,104 @@ static void row_crt(List *l)
         names[n] = uname[i];
         avail[n++] = true;
     }
-    /* the beam simulator's own help while it's the value */
+    /* the beam simulator's own help while it's the value; not with black
+     * frames (#697) */
+    const bool bfi = atoi(applied("bfi", "0")) > 0;
+    for (int i = 0; i < n; i++) {
+        avail[i] = avail[i] && !(bfi && nc_presets_is_beam(vals[i]));
+    }
     if (nc_presets_is_beam(applied("crt", "0"))) {
         list_next_off(LIST_ON, S_H_BEAM);
         if (!beam_avail()) {
             list_next_off(LIST_OFF_VALUE, S_H_BEAM_NA);
         }
     }
-    opt_choice_avail(l, S_CRT, "crt", vals, names, n, "0", avail, S_H_BEAM_NA);
+    opt_choice_avail(l, S_CRT, "crt", vals, names, n, "0", avail, bfi ? S_H_BEAM_BFI : S_H_BEAM_NA);
 }
+
+#ifndef XBASED_UWP
+/* The display's refresh as a game gets it, in whole Hz: its mode's, or full
+ * screen's highest multiple of 60 Hz when that's set (fsrate, win_main.c
+ * fs_mode); *k its refreshes a 60 Hz frame (2 to 8, within 1 %; 0 none).
+ * Looked at once a second. */
+static int bfi_display(int *k)
+{
+    static double t;
+    static int hz, kk;
+    const double now = ui_time();
+    if (t > 0 && now - t < 1.0) {
+        *k = kk;
+        return hz;
+    }
+    t = now;
+    SDL_Window *w = dash_win();
+    const SDL_DisplayID d = w ? SDL_GetDisplayForWindow(w) : SDL_GetPrimaryDisplay();
+    const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(d);
+    float r = m ? m->refresh_rate : 0;
+    const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(d);
+    if (!strcmp(applied("fsrate", "desktop"), "60") && dm) {
+        int n = 0;
+        SDL_DisplayMode **ms = SDL_GetFullscreenDisplayModes(d, &n);
+        for (int i = 0; ms && i < n; i++) {
+            const float f = ms[i]->refresh_rate;
+            const int j = (int)(f / 60.0f + 0.5f);
+            if (ms[i]->w == dm->w && ms[i]->h == dm->h && f <= dm->refresh_rate + 0.5f && j >= 2 &&
+                fabsf(f - 60.0f * (float)j) <= 0.6f * (float)j && f > r) {
+                r = f;
+            }
+        }
+        SDL_free(ms);
+    }
+    const int j = (int)(r / 60.0f + 0.5f);
+    kk = j >= 2 && j <= 8 && fabsf(r - 60.0f * (float)j) <= 0.6f * (float)j ? j : 0;
+    hz = (int)(r + 0.5f);
+    *k = kk;
+    return hz;
+}
+
+/* Black frame insertion (#697): each frame on its first refreshes, black on
+ * the last ones; as many as fit the display's refresh at 60 Hz, which the
+ * help under it tells; not with the beam simulator */
+static void row_bfi(List *l)
+{
+    int k;
+    const int hz = bfi_display(&k);
+    static const char *const v[] = {"0", "1", "2", "3", "4", "5", "6", "7"};
+    static char nm[8][64];
+    const char *names[8];
+    bool avail[8];
+    for (int i = 0; i < 8; i++) {
+        if (i == 0) {
+            snprintf(nm[i], sizeof(nm[i]), "%s", T(S_OFF));
+        } else if (i == 1) {
+            snprintf(nm[i], sizeof(nm[i]), "%s", T(S_BFI_ONE));
+        } else {
+            snprintf(nm[i], sizeof(nm[i]), T(S_BFI_MANY), i);
+        }
+        names[i] = nm[i];
+        avail[i] = i < (k ? k : 1);
+    }
+    const bool beam = nc_presets_is_beam(applied("crt", "0"));
+    if (beam) {
+        list_next_off(LIST_OFF, S_H_BFI_BEAM);
+    }
+    opt_choice_avail(l, S_BFI, "bfi", v, names, 8, "0", avail, S_H_BFI);
+    if (list_selected(l) && !beam) {
+        /* what fits this display */
+        static char help[512];
+        if (k >= 3) {
+            snprintf(help, sizeof(help), T(S_H_BFI_FITN), hz, k - 1, k - 1);
+        } else if (k == 2) {
+            snprintf(help, sizeof(help), T(S_H_BFI_FIT1), hz);
+        } else if (hz > 0) {
+            snprintf(help, sizeof(help), T(S_H_BFI_NA), hz);
+        } else {
+            snprintf(help, sizeof(help), "%s", T(S_H_BFI));
+        }
+        dash_help(help, HELP_NOW);
+    }
+}
+#endif
 
 /* The video signal (#463): the console's analog cable, alone or under any
  * CRT filter; the ones shipped that are in the shaders folder. */
@@ -248,6 +337,14 @@ static void rows_video(List *l)
         list_next_off(LIST_OFF, S_H_BY_TUBE);
     }
     opt_choice(l, S_UPSCALE, "upscale", uv, un, 4, "bilinear");
+    /* the 2D smoothing (#582), on unless set: off where the GPU can't keep
+     * up with it at a high render scale (#657); nearest and integer
+     * scaling keep the pixels hard, the tube's preset the console's */
+    const char *up = applied("upscale", "bilinear");
+    if (tube || !strcmp(up, "nearest") || !strcmp(up, "integer")) {
+        list_next_off(LIST_OFF, tube ? S_H_BY_TUBE : S_H_BY_NEAREST);
+    }
+    opt_bool(l, S_SMOOTH2D, "smooth2d", true, false);
     /* the frame at the render scale averaged to the console's resolution
      * (times 2 or 4) before it's scaled to the screen (#427) */
     static const char *dsv[] = {"0", "1", "2", "4"};
@@ -257,6 +354,9 @@ static void rows_video(List *l)
     }
     opt_choice(l, S_DOWNSAMPLE, "downsample", dsv, dsn, 4, "0");
     row_crt(l);
+#ifndef XBASED_UWP
+    row_bfi(l);         /* (the Xbox: its compositor's vsyncs are 60 Hz whatever the TV's) */
+#endif
     row_signal(l);
 }
 
@@ -270,7 +370,10 @@ static void rows_display(List *l)
 #ifndef XBASED_UWP
     opt_bool(l, S_FULLSCREEN, "fullscreen", true, true);
 #endif
-    opt_bool(l, S_SHOW_FPS, "showfps", false, false);
+    /* the frame rate's counter, by levels (#690 #699; osd.c) */
+    static const char *const sv[] = {"0", "1", "2", "3", "4"};
+    const char *sn[] = {T(S_OFF), T(S_FPS_ONLY), T(S_FPS_TIMES), T(S_FPS_GRAPH), T(S_FPS_FULL)};
+    opt_choice(l, S_SHOW_FPS, "showfps", sv, sn, 5, "0");
     opt_vsync(l);
 #ifndef XBASED_UWP
     static const char *const fv[] = {"desktop", "60"};
@@ -564,6 +667,7 @@ void scr_settings(void)
     switch (D.tab) {
     case 0:
         rows_video(&l);
+        opt_calib(&l);          /* the picture's calibration (#692) */
         rows_display(&l);
         break;
     case 1: {
@@ -616,6 +720,9 @@ void scr_settings(void)
             opt_choice(&l, S_DISC_SPEED, "devtime", dv, dn, 2, "2");
         }
 #ifndef XBASED_UWP
+        /* the game's image read into memory before it boots (#696; the
+         * Xbox: its app's 5 GB don't hold one) */
+        opt_bool(&l, S_LOAD_RAM, "loadram", false, false);
         {
             /* new shaders (shaders=, native/core/options.h): the interpreters'
              * meanwhile, their draws skipped meanwhile, or waited for (the
@@ -881,8 +988,8 @@ void scr_settings(void)
                              * captures, on the controller's Share button) */
             }
 #endif
-            static const char *const k_names[IM_HOTKEYS] = {"menu", "save", "load", "turbo", "turbotoggle", "pause", "shot",
-                                                            "full", "fps"};
+            static const char *const k_names[IM_HOTKEYS] = {"menu", "save", "load",    "turbo",     "turbotoggle", "pause",
+                                                            "shot", "full", "fps",     "arctest",   "arcservice"};
             char key[24], label[96];
             snprintf(key, sizeof(key), "hkpad.%s", k_names[h]);
 #ifdef XBASED_UWP
@@ -981,6 +1088,11 @@ static void rows_game_console(List *l)
         }
         opt_choice(l, S_DISC_SPEED, "devtime", dv, dn, 2, "2");
     }
+#ifndef XBASED_UWP
+    if (!dash_disc_is(D.cur) && !dash_real_drive()) {
+        opt_bool(l, S_LOAD_RAM, "loadram", false, false);     /* (#696) */
+    }
+#endif
 }
 
 /* A game's controls (#404), the global Controls tab's for this game: each
@@ -1086,7 +1198,7 @@ void scr_game_settings(void)
     switch (D.tab) {
     case 0:
         rows_video(&l);
-        opt_brightness(&l);     /* a game's alone (#692) */
+        opt_calib(&l);          /* the game's own calibration (#692) */
         rows_display(&l);
         break;
     case 1: {

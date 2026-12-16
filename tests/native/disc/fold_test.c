@@ -11,6 +11,7 @@
  *       native/core/xdvdfs.c -o fold_test
  */
 #include "native/core/xdvdfs.h"
+#include "native/core/ram_image.h"
 #include "native/core/chd_image.h"
 #include "native/core/fold_image.h"
 
@@ -43,6 +44,13 @@ bool nc_chd_is(int fd) { (void)fd; return false; }
 bool nc_chd_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)buf; (void)len; (void)off; return false; }
 uint64_t nc_chd_size(int fd) { (void)fd; return 0; }
 uint64_t nc_nbd_size(int fd) { (void)fd; return 0; }
+bool nc_ram_image_wanted(void) { return false; }
+bool nc_ram_image_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)buf; (void)len; (void)off; return false; }
+void *nc_chd_reader_open(int fd) { (void)fd; return NULL; }
+bool nc_chd_reader_read(void *r, void *buf, size_t len, uint64_t off) { (void)r; (void)buf; (void)len; (void)off; return false; }
+void nc_chd_reader_close(void *r) { (void)r; }
+void nc_ram_image_load(int fd, const NcRamPart *parts, size_t n, const NcRamSource *src) { (void)fd; (void)parts; (void)n; (void)src; }
+void nc_ram_image_detach(int fd) { (void)fd; }
 
 static int g_fail;
 #define CHECK(c)                                                                                                       \

@@ -12,9 +12,11 @@
 #include "native/core/xbe_load.h"
 #include "native/core/xdvdfs.h"
 #include "native/dev/dev.h"
+#include "native/kernel/save_mac.h"
 #include "native/kernel/xc_crypto.h"
 #include "native/net/net.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -356,11 +358,26 @@ static void eeprom_identity(const uint8_t hd_key[16])
     eeprom_seal();
 }
 
+/* The saves some titles encrypt under the console's MAC address (save_mac.c)
+ * made the console's with its new one: Dead or Alive 2 Ultimate's profiles
+ * read as damaged after a new MAC (#23). */
+static void saves_follow_mac(const uint8_t old_mac[6], const uint8_t hd_key[16])
+{
+    char p[330];
+    snprintf(p, sizeof(p), "%s/Partition1/UDATA", nc_io_hdd_root());
+    const int n = nc_save_mac_move(p, old_mac, g_eeprom + 0x40, hd_key);
+    if (n) {
+        nc_log("xbased-native", "ex: %d save%s encrypted for the console's new MAC address", n, n == 1 ? "" : "s");
+    }
+}
+
 /* The image loaded given an identity of its own, its HD key kept (the saves
- * locked to the console stay valid), and stored. */
+ * locked to the console stay valid, the ones under its MAC address follow
+ * the new one), and stored. */
 static void eeprom_reidentify(void)
 {
-    uint8_t hd_key[16];
+    uint8_t hd_key[16], mac[6];
+    memcpy(mac, g_eeprom + 0x40, sizeof(mac));
     if (g_sec_plain) {
         memcpy(hd_key, g_eeprom + 0x36, sizeof(hd_key));   /* nc_kernel_set_hd_key's */
         memcpy(g_sec + 0x2C, g_eeprom + 0x2C, 4);           /* the region, from the clear section */
@@ -369,6 +386,7 @@ static void eeprom_reidentify(void)
     }
     eeprom_identity(hd_key);
     eeprom_store();
+    saves_follow_mac(mac, hd_key);
 }
 
 /* The video standard of a console the running title is for (the EEPROM's word:
@@ -381,9 +399,41 @@ static uint32_t video_standard(const NcKernel *k)
     return k->game_region == 4 ? 0x00800300u : k->game_region == 2 ? 0x00400200u : 0x00400100u;
 }
 
+static void planned_mac_path(char *p, size_t len)
+{
+    snprintf(p, len, "%s/eeprom.mac", nc_io_hdd_root());
+}
+
+/* The MAC address the app gave the console before its first run
+ * (<hdd>/eeprom.mac, 12 hex digits, app/ui/xemu_import.c): the saves it
+ * imported then were encrypted for it (save_mac.c). */
+static void eeprom_planned_mac(void)
+{
+    char p[330], s[32] = "";
+    planned_mac_path(p, sizeof(p));
+    FILE *f = fopen(p, "r");
+    if (!f) {
+        return;
+    }
+    const bool got = fgets(s, sizeof(s), f) != NULL;
+    fclose(f);
+    uint8_t mac[6];
+    bool ok = got;
+    for (int i = 0; ok && i < 6; i++) {
+        unsigned v = 0;
+        ok = isxdigit((unsigned char)s[2 * i]) && isxdigit((unsigned char)s[2 * i + 1]) &&
+             sscanf(s + 2 * i, "%2x", &v) == 1;
+        mac[i] = (uint8_t)v;
+    }
+    if (ok && !(mac[0] & 1)) {          /* (a station's, not a group's) */
+        memcpy(g_eeprom + 0x40, mac, sizeof(mac));
+        eeprom_seal();
+    }
+}
+
 /* A new console's EEPROM: English, stereo, no parental limits, the region
- * of the first title it runs, an identity of its own but the HD key all
- * have. */
+ * of the first title it runs, an identity of its own (the MAC address the
+ * app gave it, if it did) but the HD key all have. */
 static void eeprom_create(NcKernel *k)
 {
     const bool pal = k->game_region == 4;
@@ -394,6 +444,7 @@ static void eeprom_create(NcKernel *k)
     nc_wr32(g_eeprom + 0x90, 1);                                 /* English */
     nc_wr32(g_eeprom + 0xBC, pal ? 2 : 1);                       /* DVD region */
     eeprom_identity(k_legacy_hd_key);
+    eeprom_planned_mac();
 }
 
 /* An image from before kept everyone's identity: serial 000000000001, MAC
@@ -523,6 +574,9 @@ static uint8_t *eeprom(NcKernel *k)
             eeprom_seal();
             eeprom_store();
             eeprom_sync_record();
+            char mp[330];
+            planned_mac_path(mp, sizeof(mp));
+            unlink(mp);
             nc_log("xbased-native", "ex: new console EEPROM in %s", p);
         } else {
             g_sec_plain = !sec_decrypt();
@@ -658,6 +712,18 @@ static uint64_t ExQueryNonVolatileSetting(NcKernel *k, NcFrame *f, const uint32_
     /* the game region is the encrypted section's, decrypted (the kernel's
      * copy); the sections whole are the image's, as the chip has them */
     memcpy(nc_vm_host(k->vm, a[2]), s->index == 0x104 ? g_sec + 0x2C : e + s->offset, s->size);
+    /* The video flags on a PAL console (its factory AV region PAL-I,
+     * 0x300) without 480p, 720p and 1080i: a PAL console has no HDTV modes
+     * (XGetVideoFlags never gives them there, and D3D's display mode table
+     * has them for NTSC alone), while the app's 480p is for every disc. A
+     * title reading the setting itself took it for the console's: Splinter
+     * Cell's Bonus Disc (PAL) asked D3D for 640x480 progressive, none was
+     * found, and it rebooted into itself over and over (#739). D3D's own
+     * view (the TV encoder's capabilities) keeps them, for the 720p patches
+     * of PAL games, which add such modes to its table. */
+    if (s->index == 0x08 && (nc_rd32(e + 0x58) & 0x0F00u) == 0x0300u) {
+        nc_vm_wr32(k->vm, a[2], nc_rd32(e + 0x94) & ~(NC_VIDEO_480P | NC_VIDEO_720P | NC_VIDEO_1080I));
+    }
     return NC_STATUS_SUCCESS;
 }
 

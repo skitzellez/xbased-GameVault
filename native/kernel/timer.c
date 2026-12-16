@@ -395,7 +395,11 @@ static uint64_t NtCreateTimer(NcKernel *k, NcFrame *f, const uint32_t *a)
         return NC_STATUS_INSUFFICIENT_RESOURCES;
     }
     timer_init(k, timer, a[2]);
-    nc_vm_wr32(k->vm, a[0], nc_ob_handle(k, timer, NC_OB_TIMER));
+    const uint32_t h = nc_ob_handle(k, timer, NC_OB_TIMER);
+    if (!h) {
+        return NC_STATUS_INSUFFICIENT_RESOURCES;  /* the handle table full */
+    }
+    nc_vm_wr32(k->vm, a[0], h);
     return NC_STATUS_SUCCESS;
 }
 

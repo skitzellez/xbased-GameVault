@@ -1,5 +1,121 @@
 # xbased changelog
 
+## 1.3.7 (2026-12)
+
+### New
+- CCI images, Cerbios' compressed ones, play, split ones too (#224). A
+  split image shows up once in the game list, named without the .1.
+- An arcade cabinet's Test and Service buttons can each go on a key or a
+  controller combination of their own, so a Chihiro test menu's long runs
+  of presses don't need a trip through the in-game menu each time.
+- 2D smoothing has its own row after Upscaling, for every game or one
+  (#657). It stays on unless turned off, and off it gives back the GPU
+  time it takes at high render scales.
+- Saves exported by another xbased import without xemu's files, so they
+  move between two Xboxes or two PCs. On a PC the question for xemu.toml
+  stays, and closing it imports the folder the same way.
+
+### Fixes
+- Showdown: Legends of Wrestling's ring mat was missing (#15).
+- Dead or Alive 2 Ultimate profiles imported from xemu or another console
+  read as damaged (#23). They're encrypted again for the console they land
+  on, and a new console identity carries them over.
+- A network game, system link or XLink Kai, lost the connection when the
+  in-game menu opened or the window was minimized (#642). The game goes on
+  behind them now, and the pause key shows a notice instead.
+- Draws with two-sided lighting or point sprites waited for their exact
+  shaders on a fresh cache instead of being drawn by the interpreters
+  (#727).
+- Fable stopped on a black screen when reloading after a death, on drives
+  formatted exFAT or FAT32 (#740).
+- Splinter Cell's Bonus Disc (PAL) rebooted itself over and over with 480p
+  on (#739).
+- SSX 3 said "Unable to load PLAYER 1" with every save (#707).
+- Fable showed the dirty disc screen in time zones whose summer time rules
+  changed since 2001, as Brazil's (#741).
+- Two threads changing the protection of the same page at once could leave
+  it locked with nothing watching it, and the game stopped. It may be what
+  stopped NBA Street V3 now and then as a Quick Game began (#724).
+- Otogi 2's cutscenes went dark for two frames every second or so (#728).
+- Wreckless had no dust or smoke behind the cars (#744).
+- Yager's sea had a grid of smeared bands over it (#726). Textures set to
+  wrap the short way round now do.
+- Black frame insertion flickered with games at 30 fps and when a frame
+  dropped, the CRT beam simulator with V-Sync off put most of a frame's
+  subframes in one refresh, and displays above 200 Hz had their refresh
+  measured wrong (#731).
+
+## 1.3.6 (2026-12)
+
+### Fixes
+- Serious Sam's camera stood still for a frame and then jumped twice as
+  far as it turned, and the game stalled for a moment after a state was
+  loaded (#38).
+- Battlestar Galactica went back to the dashboard after many hours of
+  play (#717).
+- Group S Challenge had dark blocks beside and ahead of the cars (#720).
+- TOCA Race Driver and Pro Race Driver's car shadows had a straight piece
+  cut out (#719).
+- Dead or Alive 1 Ultimate started from Dead or Alive 2 Ultimate's disc
+  went on to DOA2 after the arcade, and DOA2 started from DOA1's disc the
+  other way round (#661).
+- A cover picked for one of several entries of the same game, as both
+  discs of Dead or Alive Ultimate, a modified copy beside the original or
+  homebrews without an ID, changed the others too (#671).
+- Importing saves from an Xbox said the BIOS or boot ROM wasn't found when
+  both were there (#721). It now says which file failed and why, in the
+  message and in save_import.log. A UDATA with more than 512 games had the
+  rest copied but not re-signed, and now up to 4096 are.
+- Mip levels and cube faces that a game draws itself were read before the
+  GPU had set them up.
+
+### Xbox Series X|S
+- Call of Duty Finest Hour crashed as it started (#725). It looks for
+  controllers once, right after it starts USB, and opened one it found
+  that early before it was ready to read it. Controllers now take as long
+  to show up as on a real console.
+- Set to Dev Home's App type, xbased now opens with a large notice in your
+  language that says to switch it to Game and start it again, and it closes
+  when you accept (#734). An App only gets 1 GB of memory, so games ran
+  slowly or crashed.
+
+## 1.3.5 (2026-12)
+
+### New
+- Calibration takes the place of each game's brightness (#692). RGB range
+  (full or limited), brightness, contrast, color saturation and gamma, each
+  with its own test pattern, for every game or just one. Original leaves the
+  picture as the game makes it, and a brightness set in 1.3.4 carries over
+  as its gamma.
+- The frame rate counter has levels (#690, #699). The number alone, with
+  the frame times, with their graph, and Full, which adds the 1% and 0.1%
+  lows, CPU and GPU use of the PC and of the emulated Xbox, memory and the
+  system. The number takes only the room its digits need and updates every
+  half second.
+- Black frame insertion, in Video right after the CRT filter and per game
+  (#697). 1 to 7 black frames after each frame, as many as the refresh
+  fits, and the help under it says which. It needs a fixed refresh and
+  can't be on with CRT Beam. Not on the Xbox.
+- Games can be loaded into RAM before they start, in System and per game
+  (#696). Only the parts the game's files use are read, CHDs on several
+  threads, with a progress bar. PC only.
+- Covers have one section in a game's menu. Download with the likeliest
+  names first and their pictures, the game's own covers, from a file, its
+  folder, or no cover at all.
+
+### Fixes
+- At high render scales on smaller GPUs, games with 2D could stutter while
+  the counter showed 60, as Dead or Alive 2 Ultimate at 6x (#715). The 2D
+  smoothing costs about half as much now, with the same picture.
+- Madden NFL 2002 had darker triangles flickering inside the players'
+  shadows (#716).
+- ESPN NFL 2K5 froze right after the intro of a Quick Game (#708).
+- Group S Challenge's rear view box was empty in the bumper view (#702).
+- World Racing ran far below 60 in races (#703).
+- Gundam Battle Operating Simulator stopped at Error 5, and its netboot
+  image wasn't recognized (#667).
+- The CRT beam simulator dropped many of its refreshes on Windows.
+
 ## 1.3.4 (2026-12)
 
 ### New

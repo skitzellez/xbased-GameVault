@@ -36,12 +36,15 @@
  * buffer's steps (HLE_PSH_ZCUT), 3 W-buffering's (the others the rasterizer's):
  * hle_uber_fs_depth. */
 size_t hle_uber_vs_glsl(char *buf, size_t cap, unsigned set);
-size_t hle_uber_fs_glsl(char *buf, size_t cap, unsigned set, unsigned depth, bool full);
+size_t hle_uber_fs_glsl(char *buf, size_t cap, unsigned set, unsigned depth, unsigned form);
 unsigned hle_uber_fs_depth(const HlePshKey *k);
 /* The pixel stage's full form: shadow buffers, bump-env and dot-product stages,
  * signed channels (the key has one); without them it builds in half the
  * driver's time, first */
 bool hle_uber_fs_full(const HlePshKey *k);
+/* The pixel stage's text for the key (hle_uber_fs_glsl's form): bit 0 the full
+ * form, bit 1 a point sprite's (stage 3 reads gl_PointCoord: point lists alone) */
+unsigned hle_uber_fs_form(const HlePshKey *k);
 
 /* The program's steps as the vertex stage reads them, from word HLE_UBER_STEPS_AT:
  * how many (0: a slot that does not parse, or no final one) */

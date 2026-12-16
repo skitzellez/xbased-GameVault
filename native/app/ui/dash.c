@@ -384,7 +384,7 @@ void dash_choose(const char *q, const char *const *choices, int n, void (*on_cho
 {
     snprintf(D.ask_buf, sizeof(D.ask_buf), "%s", q);
     D.ask = D.ask_buf;
-    D.nchoices = n < 2 ? 2 : n > 3 ? 3 : n;
+    D.nchoices = n < 1 ? 1 : n > 3 ? 3 : n;    /* one: a notice and its OK */
     for (int i = 0; i < D.nchoices; i++) {
         D.choices[i] = choices[i];
     }
@@ -1772,9 +1772,9 @@ static const struct {
     {S_RENDER_SCALE, S_H_SCALE, HELP_ON_RESUME}, {S_ASPECT, S_H_ASPECT, HELP_NOW},
     {S_OVERSCAN, S_H_OVERSCAN, HELP_NOW}, {S_CROP_H, S_H_CROP, HELP_NOW}, {S_CROP_V, S_H_CROP, HELP_NOW},
     {S_FXAA, S_H_FXAA, HELP_NOW}, {S_ANISO, S_H_ANISO, HELP_ON_RESUME}, {S_UPSCALE, S_H_UPSCALE, HELP_NOW},
-    {S_DOWNSAMPLE, S_H_DOWNSAMPLE, HELP_NOW},
-    {S_CRT, S_H_CRT, HELP_NOW}, {S_SIGNAL, S_H_SIGNAL, HELP_NOW}, {S_FULLSCREEN, S_H_FULLSCREEN, HELP_NOW},
-    {S_SHOW_FPS, S_H_SHOW_FPS, HELP_NOW}, {S_BRIGHTNESS, S_H_BRIGHTNESS, HELP_NOW},
+    {S_DOWNSAMPLE, S_H_DOWNSAMPLE, HELP_NOW}, {S_SMOOTH2D, S_H_SMOOTH2D, HELP_NOW},
+    {S_CRT, S_H_CRT, HELP_NOW}, {S_BFI, S_H_BFI, HELP_NOW}, {S_SIGNAL, S_H_SIGNAL, HELP_NOW}, {S_FULLSCREEN, S_H_FULLSCREEN, HELP_NOW},
+    {S_SHOW_FPS, S_H_SHOW_FPS, HELP_NOW},
 #ifndef XBASED_UWP
     {S_VSYNC, S_H_VSYNC_MODES, HELP_NOW},   /* (adaptive's too; the Xbox has no row) */
 #endif
@@ -1786,6 +1786,7 @@ static const struct {
     {S_P720, S_H_VMODE, HELP_NEXT_START}, {S_I1080, S_H_VMODE, HELP_NEXT_START},
     {S_PAL_GAMES, S_H_PAL, HELP_NEXT_START}, {S_RAM_SIZE, S_H_RAM, HELP_NEXT_START},
     {S_AVPACK, S_H_AVPACK, HELP_NEXT_START}, {S_DISC_SPEED, S_H_DISC, HELP_ON_RESUME},
+    {S_LOAD_RAM, S_H_LOAD_RAM, HELP_NEXT_START},
     {S_SHADERS_MODE, S_H_SHADERS, HELP_ON_RESUME}, {S_PREBUILD, S_H_PREBUILD, HELP_NEXT_START},
     {S_UI_LANG, S_H_UI_LANG, HELP_NOW}, {S_COVERS_ONLINE, S_H_COVERS, HELP_NOW},
     {S_ANIMATED_BG, S_H_ANIM_BG, HELP_NOW}, {S_TRANSITIONS, S_H_TRANSITIONS, HELP_NOW},
@@ -2043,32 +2044,6 @@ void opt_int(List *l, enum UiStr label, const char *key, int lo, int hi, int ste
             cfg_unset(c, key);      /* a game's back at the global value: the global setting again */
         } else {
             cfg_set_int(c, key, x);
-        }
-    }
-}
-
-void opt_brightness(List *l)
-{
-    Config *c = &D.game;
-    const char *v = cfg_get(c, "brightness");
-    int x = v ? atoi(v) : 0;
-    x = x < -50 ? -50 : x > 50 ? 50 : x;
-    char text[32];
-    if (x) {
-        snprintf(text, sizeof(text), "%+d", x);
-    } else {
-        snprintf(text, sizeof(text), "%s", T(S_BRIGHT_ORIGINAL));
-    }
-    int delta = 0;
-    list_row(l, T(S_BRIGHTNESS), text, &delta);
-    opt_help(l, S_BRIGHTNESS);
-    if (delta) {
-        x += delta * 5;
-        x = x < -50 ? -50 : x > 50 ? 50 : x;
-        if (x) {
-            cfg_set_int(c, "brightness", x);
-        } else {
-            cfg_unset(c, "brightness");
         }
     }
 }
@@ -2999,10 +2974,13 @@ static void file_label(const LibGame *g, char *info, size_t n)
     snprintf(info, n, "%s", b);
     char *dot = strrchr(info, '.');
     if (dot && dot != info) {
+        const bool cci = !SDL_strcasecmp(dot, ".cci");
         *dot = 0;
         char *x = strrchr(info, '.');
         if (x && x != info && !SDL_strcasecmp(x, ".xiso")) {
             *x = 0;         /* name.xiso.iso */
+        } else if (cci && x && x != info && x[1] && strspn(x + 1, "0123456789") == strlen(x + 1)) {
+            *x = 0;         /* a split CCI's name.1.cci */
         }
     }
 }
@@ -3952,6 +3930,16 @@ void dash_cover_from_file(void)
     dash_browse_file(T(S_CHOOSE_COVER), "png;jpg;jpeg", cover_file_cb, NULL);
 }
 
+bool dash_cover_file_take(char *out, size_t n)
+{
+    if (!SDL_GetAtomicInt(&g_cover_file_set)) {
+        return false;
+    }
+    snprintf(out, n, "%s", g_cover_file);
+    SDL_SetAtomicInt(&g_cover_file_set, 0);
+    return true;
+}
+
 static void scr_game(void)
 {
     LibGame *g = D.cur;
@@ -4109,10 +4097,7 @@ static void scr_game(void)
         D.sel[SCR_MODS] = 0;
         dash_push(SCR_MODS);
     }
-    if (!arcade && list_row(&l, T(S_DOWNLOAD_COVER), NULL, NULL)) {
-        lib_fetch_cover(g);
-    }
-    if (list_row(&l, T(S_CHOOSE_COVER), NULL, NULL)) {
+    if (list_row(&l, T(S_COVERS), NULL, NULL)) {      /* the cover and where another comes from (dash_cover.c) */
         dash_cover_open(g);
     }
     if (disc) {
@@ -4143,11 +4128,9 @@ static void scr_game(void)
     }
     list_end(&l);
     /* a cover image picked (the dialog's callback may run on a thread of its own) */
-    if (SDL_GetAtomicInt(&g_cover_file_set)) {
-        if (!lib_set_cover_file(g, g_cover_file)) {
-            dash_toast(T(S_COVER_BAD));
-        }
-        SDL_SetAtomicInt(&g_cover_file_set, 0);
+    char cover_file[1200];
+    if (dash_cover_file_take(cover_file, sizeof(cover_file)) && !lib_set_cover_file(g, cover_file)) {
+        dash_toast(T(S_COVER_BAD));
     }
     /* Download cover's end, said: no name fitting the game did nothing to
      * be seen (#385), the picker opened for one */
@@ -4269,16 +4252,19 @@ static void draw_ask(void)
 {
     const float W = ui_w(), H = ui_h();
     ui_rect(0, 0, W, H, (UiColor){0, 0, 0, 170});
-    /* three answers take a wider panel (and the longer questions they come with) */
-    const float w = D.nchoices == 3 ? 900 : 620, fs = D.nchoices == 3 ? 24 : 26;
+    /* three answers take a wider panel (and the longer questions they come
+     * with); a notice with its one OK the widest, its text the largest */
+    const bool notice = D.nchoices == 1;
+    const float w = notice ? (W - 80 < 1080 ? W - 80 : 1080) : D.nchoices == 3 ? 900 : 620;
+    const float fs = notice ? 28 : D.nchoices == 3 ? 24 : 26;
     /* a longer question on lines of its own, the panel taller for them */
-    char qlines[5][512];
-    const int nq = dash_wrap_lines(D.ask, fs, UI_FONT_BOLD, w - 40, qlines, 5);
+    char qlines[8][512];
+    const int nq = dash_wrap_lines(D.ask, fs, UI_FONT_BOLD, notice ? w - 60 : w - 40, qlines, notice ? 8 : 5);
     const float extra = (nq > 1 ? nq - 1 : 0) * (fs + 8);
     const float h = 230 + extra, x = (W - w) / 2, y = (H - h) / 2;
     ui_glow(W / 2, H / 2, w * 0.8f, ui_alpha(UI_GREEN, 0.18f));
     ui_round(x, y, w, h, 18, (UiColor){0x0A, 0x1C, 0x06, 0xF4});
-    ui_round_outline(x, y, w, h, 18, 2, UI_GREEN);
+    ui_round_outline(x, y, w, h, 18, notice ? 3 : 2, UI_GREEN);
     for (int i = 0; i < nq; i++) {
         ui_text_fit(W / 2, y + 50 + i * (fs + 8), qlines[i], fs, UI_FONT_BOLD, UI_WHITE, UI_ALIGN_CENTER, w - 40);
     }
@@ -4297,7 +4283,7 @@ static void draw_ask(void)
     if (sel < 0) {
         sel = D.nchoices ? 0 : 1;
     }
-    const float bw = n == 3 ? 260 : 220, gap = n == 3 ? 24 : 40, bh = 56;
+    const float bw = n == 2 ? 220 : 260, gap = n == 3 ? 24 : 40, bh = 56;
     const float x0 = x + (w - (n * bw + (n - 1) * gap)) / 2;
     for (int i = 0; i < n; i++) {
         const float bx = x0 + i * (bw + gap), by = y + 130 + extra;
@@ -4456,7 +4442,25 @@ static void ready_signal(void)
 
 #ifdef XBASED_UWP
 void gv_link_poll(void);     /* win_main.c: a Game Vault link's game */
+static void app_type_ok(Dash *d, int choice)
+{
+    (void)choice;   /* OK or Back: either closes the app */
+    d->quit = true;
+}
+
+/* Dev Home's App type gives the app 1 GB of memory instead of a Game's 5:
+ * games crawl and crash there (#734). Said before anything else, in the
+ * user's language, and the app closes on its OK to be started as a Game. */
+static void app_type_check(void)
+{
+    const unsigned long long lim = uwp_mem_limit();
+    if (lim && lim < (2048ull << 20)) {
+        const char *ok[1] = {T(S_ACCEPT)};
+        dash_choose(T(S_XBOX_APP_TYPE), ok, 1, app_type_ok);
+    }
+}
 #endif
+
 int dash_run(SDL_Window *win, const char *exe)
 {
     memset(&D, 0, sizeof(D));
@@ -4516,6 +4520,7 @@ int dash_run(SDL_Window *win, const char *exe)
     lib_scan(fv, fn);
 #ifdef XBASED_UWP
     uwp_session_start();
+    app_type_check();
 #endif
     if (cfg_bool(&D.global, "covers", true) && fn) {
         /* box art for games without, once the scan is done (lib_poll) */
@@ -4685,6 +4690,7 @@ int dash_run(SDL_Window *win, const char *exe)
         case SCR_BROWSE: scr_browse(); break;
         case SCR_FIND: scr_find(); break;
         case SCR_COVER: scr_cover(); break;
+        case SCR_CALIB: scr_calib(); break;
         default: break;
         }
         soundtracks_notice();
@@ -5117,6 +5123,7 @@ int dash_ingame(SDL_Window *win, const char *key, const char *title, const char 
         case SCR_STICKS: scr_sticks(); break;
         case SCR_TRIGGERS: scr_triggers(); break;
         case SCR_SETTINGS: scr_settings(); break;
+        case SCR_CALIB: scr_calib(); break;
         default: dash_pop(); break;
         }
         if (D.ask) {

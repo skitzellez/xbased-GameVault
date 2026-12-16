@@ -13,6 +13,8 @@
 #include "native/kernel/kernel.h"
 #include "native/core/irq.h"
 #include "native/core/xdvdfs.h"
+#include "native/core/chd_image.h"
+#include "native/core/ram_image.h"
 #include "native/state/sections.h"
 #include "native/state/state.h"
 
@@ -92,12 +94,20 @@ bool nc_chd_is(int fd) { (void)fd; return false; }
 bool nc_chd_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)buf; (void)len; (void)off; return false; }
 uint64_t nc_chd_size(int fd) { (void)fd; return 0; }
 uint64_t nc_nbd_size(int fd) { (void)fd; return 0; }
+bool nc_ram_image_wanted(void) { return false; }
+bool nc_ram_image_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)buf; (void)len; (void)off; return false; }
+void *nc_chd_reader_open(int fd) { (void)fd; return NULL; }
+bool nc_chd_reader_read(void *r, void *buf, size_t len, uint64_t off) { (void)r; (void)buf; (void)len; (void)off; return false; }
+void nc_chd_reader_close(void *r) { (void)r; }
+void nc_ram_image_load(int fd, const NcRamPart *parts, size_t n, const NcRamSource *src) { (void)fd; (void)parts; (void)n; (void)src; }
+void nc_ram_image_detach(int fd) { (void)fd; }
 void nc_vm_kpool(NcVm *vm, uint32_t pa, uint32_t len) { (void)vm; (void)pa; (void)len; }
 NcThread *nc_ps_thread_of(NcKernel *k, uint32_t ethread) { (void)k; (void)ethread; return NULL; }
 uint32_t nc_ke_mutant_owner(NcKernel *k, uint32_t mutant) { (void)k; (void)mutant; return 0; }
 bool nc_fold_attach(int fd) { (void)fd; return false; }
 void nc_fold_detach(int fd) { (void)fd; }
 bool nc_fold_is(int fd) { (void)fd; return false; }
+bool nc_fold_fd_path(int fd, char *out, size_t cap) { (void)fd; (void)out; (void)cap; return false; }
 bool nc_fold_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)buf; (void)len; (void)off; return false; }
 NcVmDma nc_vm_dma;
 void (*nc_vm_write_hook)(uint32_t va, uint32_t len);
@@ -356,29 +366,56 @@ static void test_partition0(void)
     printf("%s nothing is renamed into or deleted from the raw disk\n", g_fail == before ? "PASS" : "FAIL");
 }
 
-/* An open that gets no handle (the table full) isn't open: its file's share
- * isn't held by nobody afterwards. */
+/* The handle table grows past NcKernel's slots as it fills, as the
+ * console's does: handles past them name their object and close. With every
+ * handle there is taken, an open that gets none isn't open: its file's
+ * share isn't held by nobody afterwards. */
 static void test_handles(void)
 {
     const int before = g_fail;
-    static uint32_t held[NC_MAX_HANDLES];
+    static uint32_t held[NC_HANDLES_MAX];
+    uint32_t h0 = 0, h, st;
+    CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h0) == ST_OK);
+    enum NcObType type = NC_OB_TYPES;
+    const uint32_t obj = nc_ob_lookup(&g_k, h0, &type);
+    CHECK(obj && type == NC_OB_FILE);
+    /* the folder's handles in every slot but the first (no handle 0) and h0's */
     unsigned n = 0;
-    uint32_t h, st = ST_OK;
-    while (n < NC_MAX_HANDLES - 1 && (st = nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h)) == ST_OK) {
+    while (obj && n < NC_HANDLES_MAX && (h = nc_ob_handle(&g_k, obj, NC_OB_FILE)) != 0) {
         held[n++] = h;
     }
-    /* every handle there is (the table's slots but the first) is taken, and
-     * no more were asked for: the open that finds none left is the file's */
-    CHECK(st == ST_OK && n == NC_MAX_HANDLES - 1);
+    CHECK(n == NC_HANDLES_MAX - 2);
+    CHECK(nc_ob_more_slots() == NC_HANDLES_MAX - NC_HANDLES_FIXED);
+    CHECK(n && held[n - 1] / 4 >= NC_HANDLES_FIXED && nc_ob_lookup(&g_k, held[n - 1], NULL) == obj);
     CHECK(nt_create(P1 "\\saves\\only.sav", GENERIC_WRITE, 0, FILE_OPEN_IF, SYNC | NOT_DIR, &h) ==
           NC_STATUS_INSUFFICIENT_RESOURCES);
     CHECK(n && nt_close(held[--n]) == ST_OK);
     CHECK(nt_create(P1 "\\saves\\only.sav", GENERIC_WRITE, 0, FILE_OPEN_IF, SYNC | NOT_DIR, &h) == ST_OK);
     CHECK(nt_close(h) == ST_OK);
     while (n) {
-        nt_close(held[--n]);
+        CHECK(nt_close(held[--n]) == ST_OK);
     }
-    printf("%s an open that gets no handle leaves nothing open\n", g_fail == before ? "PASS" : "FAIL");
+    CHECK(nt_close(h0) == ST_OK);
+    CHECK(!nc_ob_lookup(&g_k, h0, NULL) && nt_close(h0) != ST_OK);
+    /* a handle past the table is none */
+    CHECK(!nc_ob_lookup(&g_k, NC_HANDLES_MAX * 4, NULL) && nt_close(NC_HANDLES_MAX * 4) != ST_OK);
+    /* files open at once stop at the kernel's file slots (as many as the
+     * table's fixed part), handles to spare: the next open fails with
+     * nothing left open, and a close lets one more in */
+    n = 0;
+    while (n < NC_HANDLES_MAX && (st = nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h)) == ST_OK) {
+        held[n++] = h;
+    }
+    CHECK(st == NC_STATUS_INSUFFICIENT_RESOURCES && n >= NC_HANDLES_FIXED - 8 && n <= NC_HANDLES_FIXED);
+    CHECK(n && nt_close(held[--n]) == ST_OK);
+    CHECK(nt_create(P1, GENERIC_READ, 3, FILE_OPEN, OPT_DIR | SYNC, &h) == ST_OK);
+    CHECK(nt_close(h) == ST_OK);
+    while (n) {
+        CHECK(nt_close(held[--n]) == ST_OK);
+    }
+    CHECK(nc_ob_more_reset(0));         /* the table as at power-on for the tests after */
+    printf("%s the handle table grows to its limit; an open that gets no handle or file slot leaves nothing open\n",
+           g_fail == before ? "PASS" : "FAIL");
 }
 
 /* A path through folders deep enough that the host's path is longer than

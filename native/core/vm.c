@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #ifndef _WIN32
@@ -16,6 +17,16 @@
 
 static uint8_t *g_na;   /* per physical page: no guest access (nc_vm_noaccess), made on first use */
 static uint8_t *g_ro;   /* per user page (below the contiguous window): read-only (nc_vm_guest_ro), made on first use */
+/* A page's tracking flag and its views' protection change together, one
+ * thread at a time (nc_vm_protect_pages, nc_vm_noaccess, nc_vm_guest_ro).
+ * Each keeps the flag and the protection in an order a fault can follow,
+ * but two at once crossed: the render thread protecting a page again (flag
+ * clean, views read-only) while another thread opened it (views writable,
+ * flag cleared) left it read-only and cleared, a page nobody tracked whose
+ * views no store could get through. The guest's next store there faulted
+ * over and over and the title stopped: NBA Street V3 as a Quick Game
+ * began, now and then (#724). */
+static pthread_mutex_t g_prot_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static bool guest_ro(uint32_t va)
 {
@@ -282,11 +293,8 @@ static void prot_views(NcVm *vm, uint32_t page, uint32_t n, int prot)
     }
 }
 
-void nc_vm_protect_pages(NcVm *vm, uint32_t pa, uint32_t n, bool ro)
+static void protect_pages(NcVm *vm, uint32_t pa, uint32_t n, bool ro)
 {
-    if (!n) {
-        return;
-    }
     const uint32_t page = pa / NC_PAGE;
     const int prot = ro ? PROT_READ : PROT_READ | PROT_WRITE;
     /* The flag is set before the pages are protected and cleared after
@@ -325,7 +333,17 @@ void nc_vm_protect_pages(NcVm *vm, uint32_t pa, uint32_t n, bool ro)
     }
 }
 
-void nc_vm_noaccess(NcVm *vm, uint32_t pa, uint32_t n, bool on)
+void nc_vm_protect_pages(NcVm *vm, uint32_t pa, uint32_t n, bool ro)
+{
+    if (!n) {
+        return;
+    }
+    pthread_mutex_lock(&g_prot_mu);
+    protect_pages(vm, pa, n, ro);
+    pthread_mutex_unlock(&g_prot_mu);
+}
+
+static void noaccess(NcVm *vm, uint32_t pa, uint32_t n, bool on)
 {
     const uint32_t page = pa / NC_PAGE;
     if (!n || (uint64_t)page + n > vm->phys_end / NC_PAGE) {
@@ -362,6 +380,13 @@ void nc_vm_noaccess(NcVm *vm, uint32_t pa, uint32_t n, bool on)
     for (uint32_t i = 0; i < n; i++) {
         __atomic_store_n(&g_na[page + i], 0, __ATOMIC_RELEASE);
     }
+}
+
+void nc_vm_noaccess(NcVm *vm, uint32_t pa, uint32_t n, bool on)
+{
+    pthread_mutex_lock(&g_prot_mu);
+    noaccess(vm, pa, n, on);
+    pthread_mutex_unlock(&g_prot_mu);
 }
 
 bool nc_vm_noaccess_has(NcVm *vm, uint32_t pa)
@@ -406,7 +431,7 @@ bool nc_vm_unmap(NcVm *vm, uint32_t va, uint32_t len)
     return true;
 }
 
-void nc_vm_guest_ro(NcVm *vm, uint32_t va, uint32_t len, bool ro)
+static void guest_ro_set(NcVm *vm, uint32_t va, uint32_t len, bool ro)
 {
     va &= ~(NC_PAGE - 1);
     const uint64_t end = (uint64_t)va + len < NC_CONTIG_WINDOW ? (uint64_t)va + len : NC_CONTIG_WINDOW;
@@ -459,6 +484,13 @@ void nc_vm_guest_ro(NcVm *vm, uint32_t va, uint32_t len, bool ro)
         }
         p = q;
     }
+}
+
+void nc_vm_guest_ro(NcVm *vm, uint32_t va, uint32_t len, bool ro)
+{
+    pthread_mutex_lock(&g_prot_mu);
+    guest_ro_set(vm, va, len, ro);
+    pthread_mutex_unlock(&g_prot_mu);
 }
 
 bool nc_vm_guest_ro_has(const NcVm *vm, uint32_t va)
@@ -638,6 +670,24 @@ static bool relocate(NcVm *vm, uint32_t q, uint32_t to)
         nc_vm_dma.wrote(to * NC_PAGE, NC_PAGE);
     }
     return true;
+}
+
+uint32_t nc_vm_settle_low(NcVm *vm, uint32_t pa)
+{
+    const uint32_t q = pa / NC_PAGE;
+    if (pa >= vm->ram_size || !movable(vm, q)) {
+        return pa;
+    }
+    for (const uint8_t *u = vm->page_used, *f = memchr(u, 0, q); f; f = memchr(f + 1, 0, (size_t)(u + q - f - 1))) {
+        const uint32_t to = (uint32_t)(f - u);
+        if (takes_move(vm, to)) {
+            return relocate(vm, q, to) ? to * NC_PAGE : pa;
+        }
+        if (to + 1 >= q) {
+            break;
+        }
+    }
+    return pa;
 }
 
 /* movable, or only known (its address went out, no lock on it): the last

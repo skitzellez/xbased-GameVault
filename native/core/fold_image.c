@@ -11,6 +11,7 @@
  * volume (arcade/fatx.h), each file's sectors from its clusters.
  */
 #include "native/core/fold_image.h"
+#include "native/core/cci_image.h"
 #include "native/arcade/chihiro.h"
 #include "native/arcade/fatx.h"
 #include "native/arcade/gdrom.h"
@@ -469,6 +470,11 @@ static bool fd_path(int fd, char *out, size_t cap)
     return false;
 }
 
+bool nc_fold_fd_path(int fd, char *out, size_t cap)
+{
+    return fd_path(fd, out, cap);
+}
+
 /* The folder of an open file, from its descriptor */
 static bool fd_dir_os(int fd, char *out, size_t cap)
 {
@@ -746,7 +752,8 @@ bool nc_fold_read(int fd, void *buf, size_t len, uint64_t off)
 static bool image_name(const char *name)
 {
     const char *dot = strrchr(name, '.');
-    return dot && (!strcasecmp(dot, ".iso") || !strcasecmp(dot, ".xiso") || !strcasecmp(dot, ".chd"));
+    return dot && (!strcasecmp(dot, ".iso") || !strcasecmp(dot, ".xiso") || !strcasecmp(dot, ".chd") ||
+                   (!strcasecmp(dot, ".cci") && !nc_cci_later_part(name)));
 }
 
 bool nc_fold_attached_image(const char *path, char *out, size_t cap)

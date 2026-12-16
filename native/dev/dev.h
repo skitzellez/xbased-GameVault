@@ -56,8 +56,12 @@ uint64_t nc_dev_nv2a_last_vblank(void);
 /* True while the vblank is locked to the display's vsyncs (a fixed refresh
  * rate that a frame is a whole number of). */
 bool nc_dev_nv2a_vblank_locked(void);
-/* ... the display's refreshes a vblank then (1-4; 0 not locked). */
+/* ... the display's refreshes a vblank then (1-4, up to 8 when asked;
+ * 0 not locked). */
 unsigned nc_dev_nv2a_vblank_refreshes(void);
+/* The most refreshes a vblank locks to: 4 (240 Hz at 60), or up to 8 (480
+ * Hz) while black frames ask for them (#697). */
+void nc_dev_nv2a_set_lock_max(unsigned k);
 /* ... and placed for a presenter that shows each frame a lead after its
  * vblank (Windows' frame): frames are shown as they come, at their times. */
 bool nc_dev_nv2a_vblank_timed(void);

@@ -1,0 +1,8 @@
+section HNDL
+record NcHandleMore
+  slots U32 x1 since 1
+  taken U32 x1 since 1
+record NcHandleAt
+  index U32 x1 since 1
+  object U32 x1 since 1
+  type U32 x1 since 1

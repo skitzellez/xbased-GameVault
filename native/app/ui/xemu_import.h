@@ -21,6 +21,7 @@ typedef struct XiReport {
     int unsigned_files;     /* files whose signature wasn't found (left as they were) */
     int no_key;             /* titles whose game isn't in the library (left as they were) */
     bool no_cert;           /* no BIOS key: only the console-locked part could change */
+    char key_why[400];      /* no_cert: why (its boot ROM or BIOS) */
     bool folder;            /* from a folder (xi_start_folder), not xemu's disk */
     bool content;           /* downloads and title updates (xi_start_content) */
     bool mu, mu_out;        /* a memory unit's image brought in (xi_start_mu_import), made (_export) */

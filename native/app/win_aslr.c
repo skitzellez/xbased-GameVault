@@ -16,7 +16,8 @@
 #define PROCESS_CREATION_MITIGATION_POLICY_HIGH_ENTROPY_ASLR_ALWAYS_ON (0x00000001ull << 20)
 #endif
 
-bool xb_spawn_inherit(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *pi, void *inherit)
+bool xb_spawn_flags(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *pi, void *inherit,
+                    DWORD flags)
 {
     STARTUPINFOEXA si;
     ZeroMemory(&si, sizeof(si));
@@ -42,18 +43,23 @@ bool xb_spawn_inherit(const char *exe, char *cmd, const char *dir, PROCESS_INFOR
     }
     bool ok = false;
     if (si.lpAttributeList) {
-        ok = CreateProcessA(exe, cmd, NULL, NULL, listed, EXTENDED_STARTUPINFO_PRESENT, NULL, dir,
+        ok = CreateProcessA(exe, cmd, NULL, NULL, listed, EXTENDED_STARTUPINFO_PRESENT | flags, NULL, dir,
                             &si.StartupInfo, pi);
     }
     if (!ok) {
         /* a Windows that doesn't take the attribute: as before */
         si.StartupInfo.cb = sizeof(STARTUPINFOA);
-        ok = CreateProcessA(exe, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si.StartupInfo, pi);
+        ok = CreateProcessA(exe, cmd, NULL, NULL, FALSE, flags, NULL, dir, &si.StartupInfo, pi);
     }
     if (si.lpAttributeList) {
         DeleteProcThreadAttributeList(list);
     }
     return ok;
+}
+
+bool xb_spawn_inherit(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *pi, void *inherit)
+{
+    return xb_spawn_flags(exe, cmd, dir, pi, inherit, 0);
 }
 
 bool xb_spawn(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *pi)

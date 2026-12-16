@@ -235,8 +235,12 @@ static void test_gates(void)
     b.fog = 5;
     HT_CHECK(!hle_uber_ps_ok(&b));
     b = pk;
-    b.point_sprite = 1;
-    HT_CHECK(!hle_uber_ps_ok(&b));
+    b.point_sprite = 1;                         /* point sprites and two sides drawn too (#727) */
+    HT_CHECK(hle_uber_ps_ok(&b));
+    HT_CHECK(hle_uber_fs_form(&b) & 2u);
+    b = pk;
+    b.two_side = 1;
+    HT_CHECK(hle_uber_ps_ok(&b));
 }
 
 int main(void)

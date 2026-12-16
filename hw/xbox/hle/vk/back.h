@@ -82,4 +82,11 @@ void hle_back_draw_diag(void);      /* logs the draw-feature counters */
  * savestate's load, the frames since it). Any thread. */
 uint64_t hle_back_swap_count(void);
 
+/* For the frame-rate counter's full level (#699), any thread's: the time
+ * the frames' work took on the GPU, summed while watched (ns; false: the
+ * GPU can't time it); the GPU's name. */
+void hle_back_gpu_time_watch(bool on);
+bool hle_back_gpu_time(uint64_t *ns);
+const char *hle_back_gpu_name(void);
+
 #endif

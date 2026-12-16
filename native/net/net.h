@@ -74,6 +74,12 @@ NcNetMode nc_net_mode(void);
 void nc_net_start(void);
 /* Whether the NIC's link is up (a backend running). */
 bool nc_net_link(void);
+/* A game over the network going on: the guest sent frames and others came
+ * addressed to it in the last seconds (a match, a lobby joined, Xbox Live's
+ * session). The far end doesn't wait for this console: the front end
+ * doesn't stop it then (the in-game menu, a pause, the window minimized,
+ * #642). */
+bool nc_net_in_play(void);
 /* The process ending (the app's exit and a run started again end it with
  * neither atexit's handlers nor the network thread's last turn): the backend
  * says goodbye to the far end, once. */

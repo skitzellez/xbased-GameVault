@@ -181,6 +181,26 @@ static void wheel_rest(Board *b, bool made)
     }
 }
 
+/* The board's identity in its first EEPROM, as the factory left it (MAME's
+ * ic10 dump): a 1 and 0xFE at 0x1F00, its serial number at 0x1F10, the
+ * rest 0xFF. The library reads it as it starts, for the test mode's board
+ * information; G-B.O.S. stops at "Error 5" without the 1 (#667). Written
+ * where it's still empty (a new file, or one from before this). */
+#define BOARD_ID 0x1F00
+
+static void board_id(Board *b)
+{
+    uint8_t *e = b->nv + NV_EEPROM1 + BOARD_ID;
+    for (int i = 0; i < 0x20; i++) {
+        if (e[i]) {
+            return;
+        }
+    }
+    memset(e, 0xFF, 0x20);
+    e[0] = 0x01, e[1] = 0xFE;
+    memcpy(e + 0x10, "AAEE-01A21000416", 16);
+}
+
 /* The game's settings from its file, none (zeros) the first time */
 static void nv_load(Board *b)
 {
@@ -699,6 +719,7 @@ NcUsbDev *nc_baseboard_jvs_new(NcVm *vm)
         b->vm = vm;
         b->wheel_rest = g && g->kind == NC_ARC_DRIVE && g->card;     /* the Maximum Tunes */
         nv_load(b);
+        board_id(b);
         g_jvs_board = b;
     }
     return d;

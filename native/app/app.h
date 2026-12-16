@@ -9,6 +9,8 @@
 
 #include "native/core/nc.h"
 
+#include <pthread.h>
+
 typedef struct HleWindow HleWindow;
 
 /* present.c — on the window's thread. */
@@ -36,9 +38,22 @@ void nc_present_set_overscan(int pct);
 void nc_present_set_crop(int h, int v);
 /* FXAA over each frame before it's scaled to the window. */
 void nc_present_set_fxaa(bool on);
-/* The frame rate in the window's corner. */
-void nc_present_set_show_fps(bool on);
-bool nc_present_show_fps(void);
+/* the 2D smoothing of the picture at a render scale (#582, #657) */
+void nc_present_set_smooth2d(bool on);
+/* The frame rate's counter (osd.c, #690 #699), the window's thread's: its
+ * level (0 off; 1 the number in the window's corner, the presenter's; 2 the
+ * frame times too; 3 their graph; 4 everything, the lows and the CPU's,
+ * GPU's and memory's use); the vCPU's thread (its use, at 4); each loop's
+ * look at the frames presented (present.c); the number (0: none yet); and
+ * the panel under it (2 to 4), drawn into the overlay (between ui_begin and
+ * ui_overlay_submit). */
+void nc_osd_set_level(int level);
+int nc_osd_level(void);
+void nc_osd_set_vcpu(pthread_t t);
+void nc_osd_tick(uint64_t presented);
+float nc_osd_fps(void);
+bool nc_osd_panel(void);
+void nc_osd_draw(void);
 /* A frame smaller than its place in the window: scaled up bilinearly, or by
  * AMD FidelityFX Super Resolution 1 (a larger one is always averaged down). */
 enum { NC_UPSCALE_BILINEAR, NC_UPSCALE_FSR, NC_UPSCALE_NEAREST, NC_UPSCALE_INTEGER };    /* swapchain.h HLE_UPSCALE_*'s */

@@ -380,6 +380,7 @@ typedef struct FpSrc {
     int64_t slow[FP_SLOW], slow_at;     /* ... the slowest picture of each of the last spans (the newest's number) */
     int64_t paced_due;                  /* ... the picture before's time, */
     uint64_t paced_v;                   /* ... and its number (the run's v) */
+    uint32_t undue;                     /* ... pictures with no time presented since (no frame's) */
     int64_t step_ns;                    /* ... the time between pictures, smoothed (fp_lead_max) */
 } FpSrc;
 
@@ -737,8 +738,15 @@ static int64_t fp_pace(int k, int64_t due, uint64_t v)
      * settles as fast as a 60 fps one's) */
     const int64_t step = due - s->paced_due;
     /* the time between the run's pictures, those let go between included
-     * (the presenter takes the newest) */
-    const int64_t per = s->paced_v && v > s->paced_v && v - s->paced_v < 64 ? step / (int64_t)(v - s->paced_v) : 0;
+     * (the presenter takes the newest), not those presented without a time
+     * of their own: an overlay's change over the same frame, the beam
+     * simulator's subframes and black frames (#697; counted, 4 pictures a
+     * frame at 240 Hz made the frames 4 ms apart, and the lead, kept under
+     * 3/4 of that, came a quarter refresh short of the vsync for one frame
+     * in ten) */
+    const uint64_t frames = v > s->paced_v + s->undue ? v - s->paced_v - s->undue : 1;
+    s->undue = 0;
+    const int64_t per = s->paced_v && v > s->paced_v && frames < 64 ? step / (int64_t)frames : 0;
     if (per > 2000000 && per < 60000000) {
         s->step_ns = s->step_ns ? s->step_ns + (per - s->step_ns) / 16 : per;
     }
@@ -1030,6 +1038,7 @@ static int fp_present(int k, uint64_t v, unsigned i)
 #ifdef XBASED_DEVCTL
         fp_dev_present(dd0.QuadPart, vsync ? 1 : 0, 0, 0, 0);
 #endif
+        s->undue++;
         fp_wait(P.used[b]);     /* the copy done (a moment): the run's image free again */
         fp_freed(k, v);
     }

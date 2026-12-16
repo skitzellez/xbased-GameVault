@@ -351,6 +351,11 @@ static struct {
     uint64_t ns, n, max_ns;
     int64_t last_log;
 } g_gput;
+/* the frame-rate counter's full level (hle_back_gpu_time_watch): the same
+ * timestamps on, the GPU's time on them summed for it (ns, any thread's to
+ * read), a part overlapping the one before once (end: its last timestamp) */
+static bool g_gput_watch;
+static uint64_t g_gput_total, g_gput_end;
 
 static void gput_collect(unsigned slot)
 {
@@ -366,6 +371,16 @@ static void gput_collect(unsigned slot)
         g_gput.ns += ns;
         g_gput.n++;
         g_gput.max_ns = MAX(g_gput.max_ns, ns);
+        const uint64_t from = MAX(t[0], g_gput_end);
+        if (t[1] > from) {
+            __atomic_add_fetch(&g_gput_total,
+                               (uint64_t)((double)(t[1] - from) * g_hvk.props.limits.timestampPeriod),
+                               __ATOMIC_RELAXED);
+        }
+        g_gput_end = MAX(g_gput_end, t[1]);
+    }
+    if (!g_hle_prof_on) {
+        return;
     }
     int64_t now = hle_now_ns();
     if (now - g_gput.last_log >= 1000000000) {
@@ -381,10 +396,18 @@ static void gput_collect(unsigned slot)
 
 static void gput_begin(VkCommandBuffer cb, unsigned slot)
 {
-    if (!g_hle_prof_on || g_gput.failed) {
+    if (!(g_hle_prof_on || __atomic_load_n(&g_gput_watch, __ATOMIC_RELAXED)) || g_gput.failed) {
         return;
     }
     if (!g_gput.pool) {
+        /* (a queue without timestamps: no GPU time) */
+        VkQueueFamilyProperties qf[16];
+        uint32_t nq = 16;
+        vkGetPhysicalDeviceQueueFamilyProperties(g_hvk.phys, &nq, qf);
+        if (g_hvk.qfam >= nq || !qf[g_hvk.qfam].timestampValidBits) {
+            g_gput.failed = true;
+            return;
+        }
         VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
                                      .queryType = VK_QUERY_TYPE_TIMESTAMP,
                                      .queryCount = 2 * HLE_FRAMES };
@@ -397,6 +420,22 @@ static void gput_begin(VkCommandBuffer cb, unsigned slot)
     T.vkCmdResetQueryPool(cb, g_gput.pool, 2 * slot, 2);
     T.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_gput.pool, 2 * slot);
     g_gput.armed[slot] = true;
+}
+
+void hle_back_gpu_time_watch(bool on)
+{
+    __atomic_store_n(&g_gput_watch, on, __ATOMIC_RELAXED);
+}
+
+bool hle_back_gpu_time(uint64_t *ns)
+{
+    *ns = __atomic_load_n(&g_gput_total, __ATOMIC_RELAXED);
+    return hle_vk_ready() && !g_gput.failed;
+}
+
+const char *hle_back_gpu_name(void)
+{
+    return hle_vk_ready() ? g_hvk.props.deviceName : "";
 }
 
 static void gput_end(VkCommandBuffer cb, unsigned slot)
@@ -2361,6 +2400,18 @@ static void cmd_copy(const HleCmdCopy *c)
         return;
     }
     int32_t k = (int32_t)s->scale, kd = (int32_t)d->scale;
+    if (k != kd && !(s->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
+        /* depth at two scales: a blit, which a depth format needn't take */
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(g_hvk.phys, s->fmt, &fp);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        if ((fp.optimalTilingFeatures & need) != need) {
+            if (g_back.st.copy_skips++ < 8) {
+                hle_log("xbased-hle-back", "copy %u -> %u skipped: no depth blits", c->src, c->dst);
+            }
+            return;
+        }
+    }
     uint32_t n = 0;
     for (uint32_t i = 0; i < c->nrects && i < HLE_CMD_MAX_RECTS; i++) {
         const HleRect *r = &c->rect[i];

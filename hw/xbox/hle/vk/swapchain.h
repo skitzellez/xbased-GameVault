@@ -29,6 +29,9 @@ bool hle_present_front_new(void);
 /* Each refresh wants its own picture: a shader preset to take up, or the
  * tube's subframes. */
 bool hle_present_each_refresh(void);
+/* When the subframes start again without a new frame (CLOCK_MONOTONIC ns),
+ * for the loop to look then: 0 while none wait for it. */
+int64_t hle_present_subframes_at(void);
 
 /* Each display refresh, on the window's thread, these three in order.
  * begin: an image of win's swapchain (made or remade as the window comes,
@@ -47,6 +50,9 @@ bool hle_present_frame(uint32_t *w, uint32_t *h);
  * resolution times it first (1, 2, 4; 0 none). key: what
  * hle_present_unchanged compares next. */
 void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, int down, uint64_t key);
+/* The 2D smoothing (#582) on or off (the setting, on unless set; #657): it
+ * costs the GPU most at high render scales. */
+void hle_present_set_smooth2d(bool on);
 
 /* A picture of the next refresh that goes through, as the window shows it,
  * written to path (a BMP) on the window's thread. */
@@ -75,16 +81,21 @@ int hle_present_presets_state(char *why, size_t n, uint32_t *seq);
  * simulator's subframes, each refresh presented, the first one with each
  * new frame; 1 none, the default). */
 void hle_present_set_subframes(uint32_t n);
+/* Black frame insertion (#697): of each frame's subframes, the last n black
+ * (fewer than the subframes; 0 none). */
+void hle_present_set_bfi(uint32_t n);
 /* V-Sync: 1 on (the default), 0 off (tearing), 2 adaptive (#554: on, a
  * picture that missed its refresh shown at once, torn; on while the beam
  * simulator runs): applied at the next frame */
 void hle_present_set_vsync(int mode);
 /* The frame rate shown in the window's corner, 0 none (any thread). */
 void hle_present_set_osd(float fps);
-/* A game's brightness (#692), -50 to +50, 0 the picture as the game makes
- * it: a gamma curve after the game's own ramp, black and white kept and the
- * tones between them lifted or lowered (any thread; the next present). */
-void hle_present_set_brightness(int b);
+/* The picture's calibration (#692, hw/xbox/hle/calib.h): RGB range,
+ * brightness, contrast, saturation and gamma after the game's own ramp;
+ * NULL or all 0 the picture as the game makes it (any thread; the next
+ * present). */
+struct HleCalib;
+void hle_present_set_calib(const struct HleCalib *c);
 /* Fast forward on (#404): a >> in the picture's top right corner. */
 void hle_present_set_ff(bool on);
 /* Windows: the pictures drawn for the game's frame (vk/share.h, token: its

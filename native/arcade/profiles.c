@@ -43,7 +43,7 @@ static const struct {
     uint16_t number;
 } k_boot_ids[] = {
     {"SBFN", 1}, {"SBFY", 2}, {"SBFZ", 3}, {"SGBZ", 4}, {"GBZ", 4}, {"SBHF", 7}, {"SBHQ", 9},
-    {"SBJE", 14}, {"SBHU", 12}, {"SBKD", 16}, {"SBLF", 18},
+    {"SBJE", 14}, {"SBHU", 12}, {"SBJK", 13}, {"SBKD", 16}, {"SBLF", 18},
 };
 
 uint32_t nc_arc_boot_version(const char *game_id, const char *name)

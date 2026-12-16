@@ -11,8 +11,10 @@
 #include "native/core/xdvdfs.h"
 #include "native/core/fold_image.h"
 #include "native/core/chd_image.h"
+#include "native/core/cci_image.h"
 #include "native/core/nbd_image.h"
 #include "native/core/gdox_image.h"
+#include "native/core/ram_image.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -50,8 +52,14 @@ static bool pread_all(int fd, void *buf, size_t len, uint64_t off)
  * title reads anyway. */
 static bool image_read(int fd, void *buf, size_t len, uint64_t off)
 {
+    if (nc_ram_image_read(fd, buf, len, off)) {
+        return true;    /* the image in memory (#696) */
+    }
     if (nc_chd_is(fd)) {
         return nc_chd_read(fd, buf, len, off);     /* a CHD: the image it holds */
+    }
+    if (nc_cci_is(fd)) {
+        return nc_cci_read(fd, buf, len, off);     /* a CCI: the image it holds */
     }
     if (nc_nbd_is(fd)) {
         return nc_nbd_read(fd, buf, len, off);     /* an NBD server's (GDOX's drive) */
@@ -103,13 +111,14 @@ bool nc_disc_open(NcDisc *d, int fd)
             nc_chd_detach(fd);      /* a Chihiro game's GD-ROM: its files read as a folder's */
             nc_fold_attach(fd);
         }
-    } else if (!nc_nbd_attach(fd) && !nc_gdox_attach(fd)) {
+    } else if (!nc_cci_attach(fd) && !nc_nbd_attach(fd) && !nc_gdox_attach(fd)) {
         nc_fold_attach(fd);         /* or a Chihiro game's .cue or .gdi */
     }
     for (size_t i = 0; i < sizeof(k_part_offsets) / sizeof(k_part_offsets[0]); i++) {
         uint8_t vd[NC_XDVDFS_SECTOR];
         uint64_t off = k_part_offsets[i];
         if (!(nc_chd_is(fd)    ? nc_chd_read(fd, vd, sizeof(vd), off + 32ull * NC_XDVDFS_SECTOR)
+              : nc_cci_is(fd)  ? nc_cci_read(fd, vd, sizeof(vd), off + 32ull * NC_XDVDFS_SECTOR)
               : nc_nbd_is(fd)  ? nc_nbd_read(fd, vd, sizeof(vd), off + 32ull * NC_XDVDFS_SECTOR)
               : nc_gdox_is(fd) ? nc_gdox_read(fd, vd, sizeof(vd), off + 32ull * NC_XDVDFS_SECTOR)
               : nc_fold_is(fd) ? nc_fold_read(fd, vd, sizeof(vd), off + 32ull * NC_XDVDFS_SECTOR)
@@ -127,6 +136,7 @@ bool nc_disc_open(NcDisc *d, int fd)
     }
     nc_log("xbased-native", "disc: no XDVDFS volume found");
     nc_chd_detach(fd);      /* its caller closes the descriptor */
+    nc_cci_detach(fd);
     nc_nbd_detach(fd);
     nc_gdox_detach(fd);
     nc_fold_detach(fd);
@@ -146,6 +156,9 @@ uint64_t nc_disc_image_size(const NcDisc *d)
     if (nc_chd_is(d->fd)) {
         return nc_chd_size(d->fd);
     }
+    if (nc_cci_is(d->fd)) {
+        return nc_cci_size(d->fd);
+    }
     if (nc_nbd_is(d->fd)) {
         return nc_nbd_size(d->fd);
     }
@@ -156,10 +169,135 @@ uint64_t nc_disc_image_size(const NcDisc *d)
     return fstat(d->fd, &st) == 0 ? (uint64_t)st.st_size : 0;
 }
 
+/* The image into memory (#696): the parts its files and folders take. */
+typedef struct RamWalk {
+    NcRamPart *v;
+    size_t n, cap;
+    uint32_t (*dirs)[2];        /* folders still to read: sector, size */
+    size_t nd, capd;
+    uint64_t base;
+} RamWalk;
+
+static bool ram_part(RamWalk *w, uint64_t off, uint64_t len)
+{
+    if (w->n == w->cap) {
+        const size_t cap = w->cap ? w->cap * 2 : 1024;
+        NcRamPart *v = realloc(w->v, cap * sizeof(*v));
+        if (!v) {
+            return false;
+        }
+        w->v = v;
+        w->cap = cap;
+    }
+    w->v[w->n++] = (NcRamPart){off, len};
+    return true;
+}
+
+static bool ram_entry(void *ctx, const uint8_t *e)
+{
+    RamWalk *w = ctx;
+    const uint32_t sector = nc_rd32(e + 4), size = nc_rd32(e + 8);
+    if (!size || sector >= NC_DISC_OVERLAY) {
+        return false;
+    }
+    const uint64_t len = ((uint64_t)size + NC_XDVDFS_SECTOR - 1) / NC_XDVDFS_SECTOR * NC_XDVDFS_SECTOR;
+    if (!ram_part(w, w->base + (uint64_t)sector * NC_XDVDFS_SECTOR, len)) {
+        return true;
+    }
+    if ((e[12] & 0x10) && size <= NC_DISC_DIR_MAX) {
+        if (w->nd == w->capd) {
+            const size_t cap = w->capd ? w->capd * 2 : 256;
+            uint32_t(*v)[2] = realloc(w->dirs, cap * sizeof(*v));
+            if (!v) {
+                return true;
+            }
+            w->dirs = v;
+            w->capd = cap;
+        }
+        w->dirs[w->nd][0] = sector;
+        w->dirs[w->nd][1] = size;
+        w->nd++;
+    }
+    return false;
+}
+
+/* the image's reads into memory: a CHD's by threads, each its own reader
+ * (decompressing beside the others), a plain image's by one (a hard
+ * drive's best read in a row) */
+static bool ram_read(void *own, int fd, void *buf, size_t len, uint64_t off)
+{
+    return own ? nc_chd_reader_read(own, buf, len, off) : image_read(fd, buf, len, off);
+}
+
+static int part_cmp(const void *a, const void *b)
+{
+    const NcRamPart *x = a, *y = b;
+    return x->off < y->off ? -1 : x->off > y->off;
+}
+
+void nc_disc_load_ram(NcDisc *d)
+{
+    if (d->fd < 0 || nc_nbd_is(d->fd) || nc_gdox_is(d->fd) || nc_fold_is(d->fd) || !nc_ram_image_wanted()) {
+        return;     /* (a plain image or a CHD's) */
+    }
+    const uint64_t size = nc_disc_image_size(d);
+    RamWalk w = {.base = d->part_off};
+    /* the volume's first sectors (its descriptor at 32), the root folder, and
+     * each folder's entries; a damaged table's loop ends at a bound */
+    bool ok = ram_part(&w, d->part_off, 34ull * NC_XDVDFS_SECTOR);
+    uint8_t root[14] = {0};
+    nc_wr32(root + 4, d->root_sector);
+    nc_wr32(root + 8, d->root_size);
+    root[12] = 0x10;
+    ok = ok && !ram_entry(&w, root);
+    for (size_t read = 0; ok && w.nd && read < 100000; read++) {
+        const uint32_t sector = w.dirs[w.nd - 1][0], len = w.dirs[w.nd - 1][1];
+        w.nd--;
+        uint8_t *dir = malloc(len);
+        ok = dir && image_read(d->fd, dir, len, d->part_off + (uint64_t)sector * NC_XDVDFS_SECTOR);
+        ok = ok && !nc_disc_dir_each(dir, len, ram_entry, &w);
+        free(dir);
+    }
+    if (ok && w.nd) {
+        nc_log("xbased-native", "disc: its folders go on past 100000: read from the disc");
+        ok = false;
+    }
+    if (ok) {
+        /* in order, those that meet or lie close (1 MiB) as one, within the image */
+        qsort(w.v, w.n, sizeof(*w.v), part_cmp);
+        size_t m = 0;
+        for (size_t i = 0; i < w.n; i++) {
+            uint64_t off = w.v[i].off, end = off + w.v[i].len;
+            end = end > size ? size : end;
+            if (off >= end) {
+                continue;
+            }
+            if (m && off <= w.v[m - 1].off + w.v[m - 1].len + (1u << 20)) {
+                const uint64_t e = w.v[m - 1].off + w.v[m - 1].len;
+                w.v[m - 1].len = (end > e ? end : e) - w.v[m - 1].off;
+            } else {
+                w.v[m++] = (NcRamPart){off, end - off};
+            }
+        }
+        NcRamSource src = {1, NULL, ram_read, NULL};
+        if (nc_chd_is(d->fd)) {
+            const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+            src.threads = cpus > 9 ? 8 : cpus > 2 ? (unsigned)cpus - 1 : 1;
+            src.begin = nc_chd_reader_open;
+            src.end = nc_chd_reader_close;
+        }
+        nc_ram_image_load(d->fd, w.v, m, &src);
+    }
+    free(w.v);
+    free(w.dirs);
+}
+
 void nc_disc_close(NcDisc *d)
 {
     if (d->fd >= 0) {
+        nc_ram_image_detach(d->fd);
         nc_chd_detach(d->fd);
+        nc_cci_detach(d->fd);
         nc_nbd_detach(d->fd);
         nc_gdox_detach(d->fd);
         nc_fold_detach(d->fd);
@@ -362,13 +500,17 @@ static bool disc_find(const NcDisc *d, const char *path, NcDiscFile *out)
  * Entries keyed by their path, normalized: no leading slash, backslashes,
  * lower case. Added in the mods' order, then sorted (the later of two at a
  * path stays); a file's descriptor opens at its first read. */
+enum { OV_DIR, OV_HOST, OV_DISC, OV_GONE };
+
 typedef struct OvEntry {
     char path[256];             /* normalized: the key */
     char shown[256];            /* as the mod has it (listings) */
-    char *host;                 /* NULL: a folder */
+    char *host;                 /* OV_HOST's file */
     uint32_t size;
     unsigned seq;               /* the order added: the later wins */
     int fd;                     /* atomic: -1 until the first read */
+    uint8_t kind;               /* a folder, a host file, a disc file under another name, a disc file gone */
+    NcDiscFile disc;            /* OV_DISC: the disc's file */
 } OvEntry;
 
 typedef struct OvPatch {
@@ -453,6 +595,7 @@ bool nc_disc_overlay_file(NcDisc *d, const char *path, const char *host)
     if (!e || !(e->host = strdup(host))) {
         return false;
     }
+    e->kind = OV_HOST;
     e->size = (uint32_t)st.st_size;
     /* the folders on its way the disc doesn't have */
     for (char *s = strchr(p, '\\'); s; s = strchr(s + 1, '\\')) {
@@ -468,6 +611,41 @@ bool nc_disc_overlay_file(NcDisc *d, const char *path, const char *host)
         *s = '\\';
         shown[at] = '\\';
     }
+    return true;
+}
+
+bool nc_disc_overlay_rename(NcDisc *d, const char *from, const char *to)
+{
+    char f[256], t[256], shown[256];
+    norm_path(from, f, sizeof(f));
+    norm_path(to, t, sizeof(t));
+    NcDiscFile file, there;
+    if ((d->ov && d->ov->sealed) || !*f || !*t || !strcmp(f, t) || !disc_find(d, f, &file) || (file.attr & 0x10) ||
+        disc_find(d, t, &there)) {
+        return false;
+    }
+    /* both in one folder: the name changes, not where it is */
+    const char *fs = strrchr(f, '\\'), *ts = strrchr(t, '\\');
+    const size_t fdir = fs ? (size_t)(fs - f) : 0, tdir = ts ? (size_t)(ts - t) : 0;
+    NcDiscOverlay *o = fdir == tdir && !strncmp(f, t, fdir) ? ov_of(d) : NULL;
+    if (!o) {
+        return false;
+    }
+    norm_case(from, shown, sizeof(shown), false);
+    OvEntry *gone = ov_push(o, f, shown);
+    if (!gone) {
+        return false;
+    }
+    gone->kind = OV_GONE;
+    norm_case(to, shown, sizeof(shown), false);
+    OvEntry *e = ov_push(o, t, shown);
+    if (!e) {
+        o->n--;
+        return false;
+    }
+    e->kind = OV_DISC;
+    e->disc = file;
+    e->size = file.size;
     return true;
 }
 
@@ -489,7 +667,7 @@ void nc_disc_overlay_seal(NcDisc *d)
     for (unsigned i = 0; i < o->n; i++) {
         /* of the entries at a path the last added stays; a file over a folder */
         if (n && !strcmp(o->e[n - 1].path, o->e[i].path)) {
-            if (!o->e[i].host && o->e[n - 1].host) {
+            if (o->e[i].kind == OV_DIR && o->e[n - 1].kind != OV_DIR) {
                 continue;
             }
             free(o->e[n - 1].host);
@@ -529,10 +707,17 @@ bool nc_disc_find(const NcDisc *d, const char *path, NcDiscFile *out)
         char p[256];
         norm_path(path, p, sizeof(p));
         const OvEntry *e = ov_find(d->ov, p);
+        if (e && e->kind == OV_GONE) {
+            return false;
+        }
+        if (e && e->kind == OV_DISC) {
+            *out = e->disc;                         /* read from the disc as itself */
+            return true;
+        }
         if (e) {
             out->sector = NC_DISC_OVERLAY + (uint32_t)(e - d->ov->e);
             out->size = e->size;
-            out->attr = e->host ? 0x01 : 0x10;      /* read-only, or a folder */
+            out->attr = e->kind == OV_HOST ? 0x01 : 0x10;      /* read-only, or a folder */
             return true;
         }
     }
@@ -568,7 +753,7 @@ bool nc_disc_overlay_patch(NcDisc *d, const char *path, uint64_t off, const uint
 }
 
 void nc_disc_overlay_list(const NcDisc *d, const char *dir,
-                          void (*fn)(void *ctx, const char *name, uint32_t size, bool is_dir), void *ctx)
+                          void (*fn)(void *ctx, const char *name, uint32_t size, bool is_dir, bool gone), void *ctx)
 {
     const NcDiscOverlay *o = d->ov;
     if (!o || !o->sealed) {
@@ -584,7 +769,7 @@ void nc_disc_overlay_list(const NcDisc *d, const char *dir,
         }
         const size_t at = n ? n + 1 : 0;
         if (e[at] && !strchr(e + at, '\\')) {
-            fn(ctx, o->e[i].shown + at, o->e[i].size, !o->e[i].host);
+            fn(ctx, o->e[i].shown + at, o->e[i].size, o->e[i].kind == OV_DIR, o->e[i].kind == OV_GONE);
         }
     }
 }
@@ -593,7 +778,7 @@ static bool ov_read(const NcDisc *d, const NcDiscFile *f, uint64_t off, void *bu
 {
     const NcDiscOverlay *o = d->ov;
     const uint32_t i = f->sector - NC_DISC_OVERLAY;
-    if (!o || i >= o->n || !o->e[i].host) {
+    if (!o || i >= o->n || o->e[i].kind != OV_HOST || !o->e[i].host) {
         return false;
     }
     OvEntry *e = &o->e[i];

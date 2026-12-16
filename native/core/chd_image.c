@@ -35,6 +35,17 @@ uint64_t nc_chd_size(int fd)
 {
     return 0;
 }
+void *nc_chd_reader_open(int fd)
+{
+    return NULL;
+}
+bool nc_chd_reader_read(void *r, void *buf, size_t len, uint64_t off)
+{
+    return false;
+}
+void nc_chd_reader_close(void *r)
+{
+}
 #else
 #include <libchdr/cdrom.h>
 #include <libchdr/chd.h>
@@ -304,14 +315,9 @@ static const uint8_t *hunk(Chd *c, uint64_t n)
     return c->cache[slot];
 }
 
-bool nc_chd_read(int fd, void *buf, size_t len, uint64_t off)
+/* len bytes of c's image at off */
+static bool chd_read_at(Chd *c, void *buf, size_t len, uint64_t off)
 {
-    pthread_mutex_lock(&g_mu);
-    Chd *c = find(fd);
-    pthread_mutex_unlock(&g_mu);
-    if (!c) {
-        return false;
-    }
     uint8_t *p = buf;
     bool ok = true;
     pthread_mutex_lock(&c->mu);
@@ -347,5 +353,61 @@ bool nc_chd_read(int fd, void *buf, size_t len, uint64_t off)
     }
     pthread_mutex_unlock(&c->mu);
     return ok;
+}
+
+bool nc_chd_read(int fd, void *buf, size_t len, uint64_t off)
+{
+    pthread_mutex_lock(&g_mu);
+    Chd *c = find(fd);
+    pthread_mutex_unlock(&g_mu);
+    return c && chd_read_at(c, buf, len, off);
+}
+
+void *nc_chd_reader_open(int fd)
+{
+    pthread_mutex_lock(&g_mu);
+    const Chd *c = find(fd);
+    Chd *r = c ? calloc(1, sizeof(*r)) : NULL;
+    if (r) {
+        /* (what attach found, the same from then on) */
+        r->fd = c->fd;
+        r->hunk_bytes = c->hunk_bytes;
+        r->size = c->size;
+        r->unit_bytes = c->unit_bytes;
+        r->data_off = c->data_off;
+        r->frame0 = c->frame0;
+        r->gdrom = c->gdrom;
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (!r) {
+        return NULL;
+    }
+    if (chd_open_core_file_callbacks(&k_cb, r, CHD_OPEN_READ, NULL, &r->chd) != CHDERR_NONE) {
+        free(r);
+        return NULL;
+    }
+    pthread_mutex_init(&r->mu, NULL);
+    for (int i = 0; i < 2; i++) {
+        r->cache[i] = malloc(r->hunk_bytes);
+        r->cached[i] = -1;
+    }
+    return r;
+}
+
+bool nc_chd_reader_read(void *r, void *buf, size_t len, uint64_t off)
+{
+    return chd_read_at(r, buf, len, off);
+}
+
+void nc_chd_reader_close(void *r)
+{
+    Chd *c = r;
+    if (c) {
+        chd_close(c->chd);
+        free(c->cache[0]);
+        free(c->cache[1]);
+        pthread_mutex_destroy(&c->mu);
+        free(c);
+    }
 }
 #endif /* NC_HAVE_CHD */

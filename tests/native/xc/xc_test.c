@@ -118,6 +118,41 @@ int main(void)
         printf("%s modexp 64-bit #%d\n", got == want ? "PASS" : "FAIL", i);
         x = x * 6364136223846793005ull + 1442695040888963407ull;
     }
+
+    /* Blowfish: Eric Young's ECB vectors (key, plaintext, ciphertext) */
+    static const uint32_t bfv[4][6] = {
+        {0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x4EF99745, 0x6198DD78},
+        {0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0x51866FD5, 0xB85ECB8A},
+        {0x30000000, 0x00000000, 0x10000000, 0x00000001, 0x7D856F9A, 0x613063F2},
+        {0x11111111, 0x11111111, 0x11111111, 0x11111111, 0x2466DD87, 0x8B963C9D},
+    };
+    static NcBlowfish bf;
+    for (int i = 0; i < 4; i++) {
+        uint8_t key[8];
+        for (int j = 0; j < 8; j++) {
+            key[j] = (uint8_t)(bfv[i][j / 4] >> (24 - 8 * (j % 4)));
+        }
+        nc_bf_key(&bf, key, 8);
+        uint32_t l = bfv[i][2], r = bfv[i][3];
+        nc_bf_encrypt(&bf, &l, &r);
+        const bool enc = l == bfv[i][4] && r == bfv[i][5];
+        nc_bf_decrypt(&bf, &l, &r);
+        const bool dec = l == bfv[i][2] && r == bfv[i][3];
+        g_fail += !enc + !dec;
+        printf("%s blowfish #%d\n", enc && dec ? "PASS" : "FAIL", i);
+    }
+
+    /* MT19937: mt19937ar.c's init_by_array({0x123, 0x234, 0x345, 0x456}) */
+    static const uint32_t mtk[4] = {0x123, 0x234, 0x345, 0x456};
+    static const uint32_t mtw[5] = {1067595299u, 955945823u, 477289528u, 4107218783u, 4228976476u};
+    static NcMt mt;
+    nc_mt_seed(&mt, mtk, 4);
+    bool mok = true;
+    for (int i = 0; i < 5; i++) {
+        mok &= nc_mt_next(&mt) == mtw[i];
+    }
+    g_fail += !mok;
+    printf("%s mt19937 init_by_array\n", mok ? "PASS" : "FAIL");
     printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail != 0;
 }

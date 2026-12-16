@@ -121,6 +121,10 @@ typedef struct NcStateSection {
     bool optional;
     /* Such a load: the section's part as at power-on (NULL: as it is). */
     void (*absent)(void);
+    /* An optional section with nothing to keep: false leaves it out of the
+     * state, which a core from before the section then reads (NULL: always
+     * written). */
+    bool (*wanted)(void);
 } NcStateSection;
 
 /* ---- the state file ------------------------------------------------------- */

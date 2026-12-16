@@ -1,6 +1,7 @@
 /*
  * xbased native core — the crypto behind the kernel's Xc exports: SHA-1,
- * HMAC-SHA1, RC4, DES / triple DES and modular exponentiation. Plain
+ * HMAC-SHA1, RC4, DES / triple DES and modular exponentiation; Blowfish and
+ * MT19937 for the saves games encrypt with them (save_mac.c). Plain
  * functions over host memory, unit-tested on the host (tests/native/xc).
  */
 #ifndef NATIVE_KERNEL_XC_CRYPTO_H
@@ -50,6 +51,28 @@ void nc_des_parity(uint8_t *key, size_t len);
 
 /* a = b^c mod d over n little-endian 32-bit words. False if d is zero. */
 bool nc_modexp(uint32_t *a, const uint32_t *b, const uint32_t *c, const uint32_t *d, unsigned n);
+
+/* Blowfish (Schneier, 1993), a key of 1 to 56 bytes; a block as its two
+ * 32-bit halves. Not a kernel export: games carry their own, and their
+ * saves are re-encrypted with it (native/kernel/save_mac.c). */
+typedef struct NcBlowfish {
+    uint32_t p[18];
+    uint32_t s[4][256];
+} NcBlowfish;
+
+void nc_bf_key(NcBlowfish *b, const uint8_t *key, size_t len);
+void nc_bf_encrypt(const NcBlowfish *b, uint32_t *l, uint32_t *r);
+void nc_bf_decrypt(const NcBlowfish *b, uint32_t *l, uint32_t *r);
+
+/* MT19937 (Matsumoto and Nishimura), seeded by an array as the 2002
+ * reference's init_by_array. */
+typedef struct NcMt {
+    uint32_t mt[624];
+    unsigned i;
+} NcMt;
+
+void nc_mt_seed(NcMt *m, const uint32_t *key, unsigned len);
+uint32_t nc_mt_next(NcMt *m);
 
 #ifdef __cplusplus
 }

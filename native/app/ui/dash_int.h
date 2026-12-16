@@ -38,7 +38,7 @@ typedef struct In {
 enum Screen {
     SCR_MAIN, SCR_GAMES, SCR_GAME, SCR_GAME_SETTINGS, SCR_MODS, SCR_STATES, SCR_SETTINGS,
     SCR_REMAP, SCR_MEMORY, SCR_MEMORY_TITLE, SCR_ONLINE, SCR_ABOUT, SCR_INGAME, SCR_INGAME_SLOTS, SCR_STICKS,
-    SCR_TRIGGERS, SCR_BROWSE, SCR_FIND, SCR_COVER, SCR_PADMAP, SCR_GAME_SAVES, SCR_COUNT
+    SCR_TRIGGERS, SCR_BROWSE, SCR_FIND, SCR_COVER, SCR_PADMAP, SCR_GAME_SAVES, SCR_CALIB, SCR_COUNT
 };
 
 typedef struct Dash {
@@ -58,7 +58,7 @@ typedef struct Dash {
     const char *choices[3];
     int nchoices;                               /* 0: yes/no */
     void (*on_choice)(struct Dash *, int);      /* the choice, -1 backed out */
-    char ask_buf[256];
+    char ask_buf[768];
     char toast[1024];
     double toast_until;
     /* a setting's warning (dash_toast_row): the row it is about, the
@@ -166,9 +166,10 @@ void opt_choice_avail(List *l, enum UiStr label, const char *key, const char *co
 void opt_next_game_default(const char *v);
 void opt_bool(List *l, enum UiStr label, const char *key, bool def, bool flag_style);
 void opt_int(List *l, enum UiStr label, const char *key, int lo, int hi, int step, int def, const char *unit);
-/* A game's brightness (#692), its Game settings' alone: -50 to +50 in 5s, 0
- * (Original, nothing kept) the picture as the game makes it. */
-void opt_brightness(List *l);
+/* The picture's calibration (#692, dash_calib.c): its row in the settings
+ * (the global ones, or a game's), and its screen of test patterns. */
+void opt_calib(List *l);
+void scr_calib(void);
 void opt_videoflag(List *l, enum UiStr label, unsigned bit);
 
 /* drawing helpers */
@@ -264,12 +265,14 @@ void dash_edit_draw(float x, float w, float ty, float size, bool right);
 void dash_text_take(In *in);
 bool dash_text_panel(const In *in, const char *label);     /* (D.edit_tmp's) */
 void dash_text_hints(const In *in);
-/* The cover picker (dash_cover.c): box art to choose for g, by its name or
- * a search, or a picture file of the user's (dash_cover_from_file, dash.c's
- * file dialog, once the picker is closed). */
+/* A game's covers (dash_cover.c): the one it has; box art to download, by
+ * its name or a search; the game's own pictures; a picture file of the
+ * user's (dash_cover_from_file, dash.c's file dialog: the file picked,
+ * once, from dash_cover_file_take). */
 void dash_cover_open(LibGame *g);
 void scr_cover(void);
 void dash_cover_from_file(void);
+bool dash_cover_file_take(char *out, size_t n);
 /* The file browser (dash_browse.c), the dashboard's own for the gamepad,
  * the keyboard and the mouse: dash_browse_games adds folders and game
  * files to the library; dash_browse_file has one file chosen (exts:

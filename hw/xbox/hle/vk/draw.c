@@ -81,6 +81,7 @@ enum {
                                    22..25 to BUMP_ENV_MAT 0..3 (Otogi 0xf5c50) */
     TSS_BUMPENVLSCALE = 26, TSS_BUMPENVLOFFSET,
     TSS_TEXCOORDINDEX = 28, TSS_BORDERCOLOR = 29, TSS_COLORKEYCOLOR = 30,
+    TSS_NV_CYLWRAP = 31,        /* bit 0 u, 1 v, 2 p, 3 q: cylinder wrap (pb/kelvin.c) */
 };
 
 /* Two floats (bits) as IEEE halves, a in the low 16 bits (GLSL
@@ -3279,7 +3280,7 @@ static struct {
     VkDeviceMemory mem;
     uint8_t *map;
     uint32_t stride;                    /* a slot's bytes */
-    char *vsrc, *vsrc_ff, *fsrc[5][2];  /* their texts (the pixel stage's by its depth, full form) */
+    char *vsrc, *vsrc_ff, *fsrc[5][4];  /* their texts (the pixel stage's by its depth, form) */
     uint64_t sused[UB_SLOTS];           /* the swap a slot was last drawn in, + 1 (0 never) */
     uint64_t sown[UB_SLOTS];            /* the entry (hash) whose config it holds */
     uint8_t slive[UB_SLOTS];            /* held by an entry (PIPE_AHEAD, PIPE_UBER) */
@@ -3452,9 +3453,9 @@ static void uber_init(const VkDescriptorSetLayout *sets, uint32_t nsets, const V
     bool ok = g_ub.map && hle_uber_vs_glsl(g_ub.vsrc, SRC, g_ub.set) &&
               hle_uber_ff_vs_glsl(g_ub.vsrc_ff, SRC, g_ub.set);
     for (unsigned d = 0; d < 5; d++) {
-        for (unsigned f = 0; f < 2; f++) {
+        for (unsigned f = 0; f < 4; f++) {
             g_ub.fsrc[d][f] = g_malloc(SRC);
-            ok = ok && hle_uber_fs_glsl(g_ub.fsrc[d][f], SRC, g_ub.set, d, f != 0);
+            ok = ok && hle_uber_fs_glsl(g_ub.fsrc[d][f], SRC, g_ub.set, d, f);
         }
     }
     g_ub.on = ok;
@@ -3604,6 +3605,20 @@ static void uber_prebuild(const PipeKey *kf)
             }
         }
     }
+    /* point sprites' pixel stage, a form of its own (point lists alone), for
+     * the plain depth: a title's first rain or sparks drew in place while it
+     * was built (not built whole: a whole pipeline takes Dozen seconds) */
+    for (unsigned ff = 0; ff < 2 && !g_ub.whole; ff++) {
+        PipeKey v = *kf;
+        v.topo_class = 0;
+        v.pk.point_sprite = 1;
+        v.pk.dot_map = 0;
+        v.vk.zclamp = 0;
+        v.vk.wbuf = 0;
+        v.pk.wbuf = 0;
+        v.pk.vol = (uint8_t)(v.pk.vol & ~HLE_PSH_ZCUT);
+        uber_pipe_q(&v, ff != 0, false);
+    }
 }
 
 /* (no dynamic vertex input) their layout in key v: its formats theirs, the
@@ -3652,7 +3667,7 @@ static bool uber_key(const PipeKey *kf, bool ff, PipeKey *v, uint64_t *h, uint64
     }
     struct { uint32_t topo, clamp, depth, blend_en, src, dst, op, wmask, cfmt, dfmt, ff, full; } uk = {
         v->topo_class, v->vk.zclamp, hle_uber_fs_depth(&v->pk), v->blend_en, v->src, v->dst, v->op,
-        v->wmask, v->cfmt, v->dfmt, ff, hle_uber_fs_full(&v->pk) };
+        v->wmask, v->cfmt, v->dfmt, ff, hle_uber_fs_form(&v->pk) };
     uint64_t k = key_hash(&uk, sizeof(uk));
     /* (the layout and the states built into the pipelines, where they are) */
     const size_t vo = offsetof(PipeKey, vi);
@@ -4469,6 +4484,37 @@ static int point_quads(char *vsrc, char *fsrc, char *gsrc, size_t cap)
 }
 #endif
 
+/* Cylinder wrap (psh.h HLE_PSH_CYLWRAP): the vertex stage's coordinates of
+ * the stages whose pixel stage wraps them, once more after its own main
+ * (renamed, the same length) as vCyl0..3 (locations 24-27): wrapped into
+ * 0..1 and half a unit on, which the rasterizer interpolates as it does
+ * them (psh.c nvcyl picks one). Every vertex stage's text names its
+ * coordinates vTex0..3 (vsh.c, ffhw.c, ff_gen.c). */
+static bool cylwrap_text(char *vsrc, size_t cap, uint32_t input_tex)
+{
+    char *m = strstr(vsrc, "void main()");
+    if (!m) {
+        return false;
+    }
+    memcpy(m, "void xbmn()", 11);
+    size_t n = strlen(vsrc);
+    for (unsigned s = 0; s < 4; s++) {
+        if ((input_tex >> (22 + 2 * s)) & 3u) {
+            n += (size_t)snprintf(vsrc + MIN(n, cap), n < cap ? cap - n : 0,
+                                  "layout(location = %u) out vec4 vCyl%u;\n", 24 + s, s);
+        }
+    }
+    n += (size_t)snprintf(vsrc + MIN(n, cap), n < cap ? cap - n : 0, "void main() {\n  xbmn();\n");
+    for (unsigned s = 0; s < 4; s++) {
+        if ((input_tex >> (22 + 2 * s)) & 3u) {
+            n += (size_t)snprintf(vsrc + MIN(n, cap), n < cap ? cap - n : 0,
+                                  "  vCyl%u = vec4(fract(vTex%u.xy), fract(vTex%u.xy + 0.5));\n", s, s, s);
+        }
+    }
+    n += (size_t)snprintf(vsrc + MIN(n, cap), n < cap ? cap - n : 0, "}\n");
+    return n < cap;
+}
+
 /* key's pipeline: GLSL from the key (and the vertex program's tokens),
  * SPIR-V, the Vulkan pipeline. No render-thread state: the workers and the
  * prebuild run it too. cache_only: SPIR-V from the disk cache and the
@@ -4556,7 +4602,7 @@ static HlePbResult pipeline_build_now(const void *key, const uint32_t *tok, uint
     const bool uber = t_uber != 0, have = uber && t_have;
     if (uber) {
         snprintf(vsrc, SRC_MAX, "%s", t_uber == 2 ? g_ub.vsrc_ff : g_ub.vsrc);
-        snprintf(fsrc, SRC_MAX, "%s", g_ub.fsrc[hle_uber_fs_depth(&k->pk)][hle_uber_fs_full(&k->pk)]);
+        snprintf(fsrc, SRC_MAX, "%s", g_ub.fsrc[hle_uber_fs_depth(&k->pk)][hle_uber_fs_form(&k->pk)]);
         if (!g_hvk.caps.vids && !uber_typed_vin(vsrc, SRC_MAX, &k->vi)) {
             return HLE_PB_FAILED;
         }
@@ -4576,6 +4622,12 @@ static HlePbResult pipeline_build_now(const void *key, const uint32_t *tok, uint
                : !hle_ff_ps_glsl(&k->ps, fsrc, SRC_MAX)) {
         hle_log("xbased-hle-pipe", "pixel shader (%s, fvf=0x%x vsh=%016llx): translation failed",
                 k->psh ? "combiners" : "stages", k->vs.fvf, (unsigned long long)k->vsh);
+        return HLE_PB_FAILED;
+    }
+    if (!uber && k->psh && (k->pk.input_tex & HLE_PSH_CYLWRAP) &&
+        !cylwrap_text(vsrc, SRC_MAX, k->pk.input_tex)) {
+        hle_log("xbased-hle-pipe", "vertex shader %016llx: no room for the cylinder wrap",
+                (unsigned long long)k->vsh);
         return HLE_PB_FAILED;
     }
 #ifdef XBASED_DOZEN
@@ -6556,6 +6608,23 @@ static uint8_t dither_mode(const HleCmdState *s, const HleVkSurf *rt)
     }
 }
 
+/* The draw's triangles recorded once more, as they are (its state bound) */
+static void draw_again(VkCommandBuffer cb, const HleCmdDraw *c, uint32_t vfirst)
+{
+    if (c->ib_off != UINT32_MAX) {
+        const bool restart = c->restart && g_hvk.caps.eds2;
+        if (restart) {
+            T.vkCmdSetPrimitiveRestartEnable(cb, VK_TRUE);
+        }
+        T.vkCmdDrawIndexed(cb, c->count, 1, c->ib_off / 2, (int32_t)vfirst, 0);
+        if (restart) {
+            T.vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+        }
+    } else {
+        T.vkCmdDraw(cb, c->count, 1, vfirst, 0);
+    }
+}
+
 void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, uint32_t ds_id,
                        const HleCmdViewport *vpc)
 {
@@ -6679,6 +6748,7 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
     memcpy(&pc.fog[1], &s->rs[RS_FOGEND], 4);
     memcpy(&pc.fog[2], &s->rs[RS_FOGDENSITY], 4);
     uint32_t rect = 0;                  /* lin_rect's (register combiners: a stage's that samples by it) */
+    uint32_t srect = 0;                 /* a shadow stage's, the slot's if no colour stage takes it */
     /* POINTSPRITEENABLE: the cascade is texture stage 3 alone (ff.h) */
     unsigned first = s->rs[RS_POINTSPRITEENABLE] ? HLE_FF_SPRITE_STAGE : 0;
     for (unsigned st = first; st < HLE_FF_STAGES; st++) {
@@ -6771,6 +6841,17 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
                 k.pk.dot_map |= sg << (16 + 4 * st);
             }
         }
+        for (unsigned st = 0; st < 4; st++) {
+            /* cylinder wrap of u, v (psh.h HLE_PSH_CYLWRAP) on a stage that looks its
+             * texture up by its coordinates, where they wrap (address mode 1):
+             * Yager's water (#726), u and v of its waves' stage */
+            const unsigned m = (k.pk.tex_modes >> (5 * st)) & 0x1F, cw = s->tss[st][TSS_NV_CYLWRAP];
+            if (m == HLE_PST_PROJECT2D || m == HLE_PST_PROJECT3D || m == HLE_PST_BUMPENVMAP ||
+                m == HLE_PST_BUMPENVMAP_LUM) {
+                k.pk.input_tex |= ((cw & 1u) && s->tss[st][TSS_ADDRESSU] == 1 ? 1u : 0u) << (22 + 2 * st);
+                k.pk.input_tex |= ((cw & 2u) && s->tss[st][TSS_ADDRESSV] == 1 ? 1u : 0u) << (23 + 2 * st);
+            }
+        }
         for (unsigned st = 0; st < 4; st++) {   /* signed stages read point-sampled (HLE_PSH_TPOINT) */
             if (((HLE_PSH_TSIGN(&k.pk) >> (4 * st)) & 15) && s->tss[st][TSS_MAGFILTER] == 1) {
                 k.pk.dot_map |= 1u << (12 + st);
@@ -6845,26 +6926,37 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
          * and 48-pixel targets (the pitch's 64-byte multiple): kept to the
          * first one's size alone, the others' filters read the columns never
          * drawn, and the glow put a band of their stale colours down the
-         * right of the screen. */
+         * right of the screen. A shadow buffer's stage (psh.c shadow_sample)
+         * the same: Group S Challenge's race draws its cars' depth into the
+         * top 128 rows of a 2048-pixel-wide buffer the menus had drawn 256
+         * rows of, and compares against it as a 2048 x 128 texture with a
+         * far-depth border. Read as the 256-row surface, the menus' old depth
+         * below row 128 put the ground around the cars in shadow where the
+         * border lights it: dark blocks beside and ahead of the cars (#720). */
         for (unsigned st = 0; st < 4; st++) {
             const unsigned m = (k.pk.tex_modes >> (5 * st)) & 0x1F;
             const bool v = (k.pk.vol >> st) & 1;
+            const bool sh = (k.pk.shadow >> st) & 1;
             const bool samp2d = m == HLE_PST_DOT_ST || m == HLE_PST_BRDF || m == HLE_PST_DOT_ZW ||
                                 m > HLE_PST_DOT_RFLCT_SPEC_CONST ||
                                 ((m == HLE_PST_PROJECT2D || m == HLE_PST_BUMPENVMAP ||
                                   m == HLE_PST_BUMPENVMAP_LUM) && !v) ||
                                 ((m == HLE_PST_DPNDNT_AR || m == HLE_PST_DPNDNT_GB) && !st);
-            if (samp2d && !((k.pk.shadow >> st) & 1) && !((k.pk.fbfetch >> st) & 1) &&
+            const bool shadow2d = sh && !v && (m == HLE_PST_PROJECT2D || m == HLE_PST_PROJECT3D);
+            if (((samp2d && !sh) || shadow2d) && !((k.pk.fbfetch >> st) & 1) &&
                 (pc.tex[st] & 0xFFFFu)) {
                 const uint32_t r = lin_rect(c, s, st);
                 if (r && prog) {
                     memcpy(&pc.scr[st], &r, 4);
                     k.pk.vol |= HLE_PSH_RECT4;
+                } else if (r && sh) {
+                    srect = srect ? srect : r;
                 } else if (r && !rect) {
                     rect = r;
                 }
             }
         }
+        rect = rect ? rect : srect;             /* a colour stage's first: the slot is one */
         if (rect) {
             k.pk.vol |= HLE_PSH_RECT;           /* the stage fog.w names, kept to its size */
         }
@@ -7190,9 +7282,19 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
      * the far plane, was black): the rasterizer's depth clamp */
     bool zclamp = ds && s->rs[RS_ZENABLE] != 0 && s->zclamp;
     /* a program's single depth (c->zconst): the depth range's, its z clips
-     * nothing (not with a depth offset, which goes on top of it) */
+     * nothing. A depth offset on it goes into that depth on an integer
+     * buffer (zcv, below): the polygon's slope is nothing with every vertex
+     * at one depth, its offset whole steps of the buffer. Madden NFL 2002's
+     * player shadows are such draws, depth tested LESS and written so that
+     * their overlapping triangles darken the field once, some players' with
+     * an offset of one step; through the clip space their triangles came out
+     * a step apart from pixel to pixel, overlaps passed, and darker
+     * triangles flickered inside the shadows (#716). A float buffer's steps
+     * are the depth's own: those keep the clip-space depth and the offset. */
+    const bool zcint = c->zscale == 0x1p-24f || c->zscale == 0x1p-16f;
     const bool zconst = prog && ds && s->rs[RS_ZENABLE] != 0 && !wbuf && c->zconst >= 0.0f &&
-                        !s->rs[RS_SOLIDOFFSETENABLE];
+                        (!s->rs[RS_SOLIDOFFSETENABLE] || zcint);
+    float zcv = c->zconst;
     if (prog) {
         k.vk.wbuf = wbuf;
         k.vk.zfree = !ds || s->rs[RS_ZENABLE] == 0 || zconst;
@@ -7261,6 +7363,14 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
     bool tri = c->prim >= VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     bool bias = zt && tri && !(dbgf & 4) && s->rs[RS_SOLIDOFFSETENABLE] && isfinite(zslope) &&
                 isfinite(zofs) && (zslope != 0.0f || zofs != 0.0f);
+    /* (zconst: the offset into the single depth, the slope nothing; the D24
+     * cut's pixel stage adds it itself, its depth's derivatives nothing) */
+    if (zconst && bias && !(s->psh && (k.pk.vol & HLE_PSH_ZCUT))) {
+        const double st = c->zscale == 0x1p-24f ? 1.0 / 16777215.0 : 1.0 / 65535.0;
+        zcv = (float)fmin(fmax((double)c->zconst + (double)zofs * st, 0.0), 1.0);
+        zslope = zofs = 0.0f;
+        bias = false;
+    }
     /* Passes that test without writing (LESSEQUAL / GREATEREQUAL) redraw
      * surfaces already in the depth buffer: the NV2A gives the same program
      * math the same depth on every pass, ours can come out a step off (the
@@ -7481,6 +7591,22 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
                          { x2 > x1 ? (uint32_t)(x2 - x1) * rs : 0,
                            y2 > y1 ? (uint32_t)(y2 - y1) * rs : 0 } };
     }
+    /* an exclusive window clip: the draw recorded once for each part of the
+     * scissor outside its rectangles (none left: an empty scissor) */
+    VkRect2D xs[HLE_XCLIP_MAX];
+    unsigned nx = 0;
+    if (vpc->xclip && !g_hle_gpucut) {
+        const int32_t r = (int32_t)rs;
+        for (unsigned i = 0; i < vpc->xn && i < HLE_XCLIP_MAX; i++) {
+            const int32_t x1 = MAX(vpc->xr[i][0] * r, sc.offset.x), y1 = MAX(vpc->xr[i][1] * r, sc.offset.y);
+            const int32_t x2 = MIN(vpc->xr[i][2] * r, sc.offset.x + (int32_t)sc.extent.width);
+            const int32_t y2 = MIN(vpc->xr[i][3] * r, sc.offset.y + (int32_t)sc.extent.height);
+            if (x2 > x1 && y2 > y1) {
+                xs[nx++] = (VkRect2D){ { x1, y1 }, { (uint32_t)(x2 - x1), (uint32_t)(y2 - y1) } };
+            }
+        }
+        sc = nx ? xs[0] : (VkRect2D){ { 0, 0 }, { 0, 0 } };
+    }
     if (g_hle_gpucut == 1 || g_hle_gpucut == 4) {
         sc = (VkRect2D){ { 0, 0 }, { 1, 1 } };  /* debug: next to no fragments */
     }
@@ -7490,7 +7616,7 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
         v.maxDepth = vpc->maxz;
     }
     if (zconst) {
-        v.minDepth = v.maxDepth = c->zconst;
+        v.minDepth = v.maxDepth = zcv;
     }
     if (!g_rec.valid || memcmp(&g_rec.vp, &v, sizeof(v))) {
         g_rec.vp = v;
@@ -7819,7 +7945,7 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
             /* debug: the state alone */
         } else if (g_hle_gpucut == 4) {
             T.vkCmdDraw(cb, MIN(c->count, 3u), 1, vfirst, 0);  /* debug: a draw's own cost */
-        } else if (q < 0 && (c->prim == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+        } else if (q < 0 && nx <= 1 && (c->prim == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
                       c->prim == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
                       c->prim == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) &&
             hle_batch_draw(cb, (VkPrimitiveTopology)c->prim, vfirst, c->count)) {
@@ -7831,23 +7957,25 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
             T.vkCmdEndQuery(cb, g_probe.pool, (uint32_t)q);
         }
     }
+    /* the exclusive window clip's other parts (each pixel in one of them) */
+    for (unsigned i = 1; i < nx; i++) {
+        T.vkCmdSetScissor(cb, 0, 1, &xs[i]);
+        g_rec.sc = xs[i];
+        g_dr.emits[EM_SC]++;
+        draw_again(cb, c, vfirst);
+    }
     if (p2 && !g_hle_gpucut) {
         /* the signed blend's second pass (sblend_two_pass): the same
          * triangles, the output's part that lowers the target */
         T.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p2);
         g_rec.pipe = p2;
         g_dr.emits[EM_PIPE]++;
-        if (c->ib_off != UINT32_MAX) {
-            const bool restart = c->restart && g_hvk.caps.eds2;
-            if (restart) {
-                T.vkCmdSetPrimitiveRestartEnable(cb, VK_TRUE);
-            }
-            T.vkCmdDrawIndexed(cb, c->count, 1, c->ib_off / 2, (int32_t)vfirst, 0);
-            if (restart) {
-                T.vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
-            }
-        } else {
-            T.vkCmdDraw(cb, c->count, 1, vfirst, 0);
+        draw_again(cb, c, vfirst);
+        for (unsigned i = nx - (nx > 0); i-- > 0;) {
+            T.vkCmdSetScissor(cb, 0, 1, &xs[i]);
+            g_rec.sc = xs[i];
+            g_dr.emits[EM_SC]++;
+            draw_again(cb, c, vfirst);
         }
     }
     g_rec.valid = true;
