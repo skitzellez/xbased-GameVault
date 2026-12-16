@@ -457,6 +457,7 @@ static void on_hangup(int sig)
 #ifdef XBASED_UWP
 /* ---- Game Vault (xbased for Game Vault) ----
  * Game Vault starts a game with the link xbased-gv:?disc=<path>&launchOnExit=<link>
+ * (disc=dash: the Xbox dashboard from the hard disk's C: drive, the tray empty, xbased's "none dash"; 12-15)
  * (our SDL3-uwp puts the link in the hint SDL_WINRT_ACTIVATION_URI). The game
  * runs as xbased's own runs do (the app started again with the disc); the
  * link back is kept in XBASED_GVRET, which the runs' notes carry, and opened
@@ -535,6 +536,12 @@ void gv_link_poll(void)
     nc_log("xbased-app", "Game Vault: %s", disc);
     SetEnvironmentVariableA("XBASED_GVRET", back[0] ? back : NULL);
     SetEnvironmentVariableA("XBASED_GVLINK", u);
+    if (!strcmp(disc, "dash")) {   /* the Xbox dashboard (Game Vault's Xbox Dashboard, 1.3.7.2) */
+        const char *dv[2] = {"none", "dash"};
+        uwp_restart(2, dv);
+        nc_log("xbased-app", "Game Vault: the restart was refused");
+        return;
+    }
     const char *av[1] = {disc};
     uwp_restart(1, av);
     nc_log("xbased-app", "Game Vault: the restart was refused");
@@ -580,6 +587,13 @@ static void gv_import_saves(const char *hdd, const char *disc)
     }
     /* a run Game Vault started (its link), with or without xemu's files */
     const DWORD ln = GetEnvironmentVariableA("XBASED_GVLINK", link, sizeof(link));
+    if (ln && tn && (!disc || !strcmp(disc, "none"))) {
+        /* Game Vault's Xbox Dashboard (disc=dash, 1.3.7.2): xemu's console, its Xbox Live accounts and its dashboard
+         * (when xbased has none), no game's saves */
+        nc_log("xbased-app", "Game Vault: the Xbox dashboard, xemu's console and dashboard brought in");
+        xi_gv_prepare(toml, hdd, NULL, 0, NULL);
+        return;
+    }
     if ((!ln && !tn) || !disc || !strcmp(disc, "none")) {
         return;
     }
