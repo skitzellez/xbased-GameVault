@@ -84,6 +84,9 @@ static const HleQuirk k_quirks[] = {
      * same cube decoded samples whole, and desktop Dozen on a GeForce
      * samples the DXT one right */
     { HLE_QUIRK_CUBE_DXT, "cube_dxt", dozen },
+    /* Dozen on the Xbox Series S (2026-12-16): Halo 2's ground dotted and
+     * dark, its player shadows speckled, until D24S8 was D32S8 with the cut */
+    { HLE_QUIRK_FLOAT_DEPTH, "float_depth", dozen },
 #endif
 };
 

@@ -67,6 +67,13 @@ enum {
      * faces hold the right blocks (read back after the copy, byte for
      * byte). */
     HLE_QUIRK_CUBE_DXT = 1u << 7,
+    /* D32S8 with the pixel stage's 24-bit cut (draw.c HLE_PSH_ZCUT) for
+     * D24S8, as on AMD's own drivers: the Xbox's GPU keeps a D24S8 image's
+     * depth as a float, unrounded to 24 bits, and two passes over the same
+     * surface (Halo 2's ground and its lighting, each player's shadow over
+     * it) came out a hair apart and failed their depth test in scattered
+     * pixels: dark, dotted ground and speckled shadows on Xbox Series. */
+    HLE_QUIRK_FLOAT_DEPTH = 1u << 8,
 #endif
 };
 

@@ -861,6 +861,18 @@ int hle_vk_init(void)
             c->dyn_render, c->sync2, c->eds1, c->eds2, c->bindless, c->depth_clamp);
 #endif
     hle_quirks_init(v->phys, c->legacy_vattr); /* what this driver needs worked around */
+#ifdef XBASED_DOZEN
+    if (hle_quirk(HLE_QUIRK_FLOAT_DEPTH) && c->d24s8) {
+        VkFormatProperties fp;
+        const VkFormatFeatureFlags ds = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        vkGetPhysicalDeviceFormatProperties(v->phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
+        if ((fp.optimalTilingFeatures & ds) == ds) {
+            c->d24s8 = false;           /* D24S8 as D32S8 with the 24-bit cut (quirks.h) */
+            hle_log("xbased-hle-back", "vk: depth D24S8 as D32S8 with the 24-bit cut (float_depth)");
+        }
+    }
+#endif
     hle_drvcrash_init(v->phys);         /* pipelines that crashed it before (drvcrash.h) */
     return 0;
 }
