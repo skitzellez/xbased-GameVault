@@ -3203,14 +3203,48 @@ static void gv_migrate_title(const char *hdd, const GvState *st, uint32_t id, co
 #define C_OFFSET 0x8CA80000ull      /* the C: partition (Partition2) on the disk */
 #define C_SIZE 0x1F400000ull
 
+/* The blank hard disk image xemu comes with has a stand-in there: an xboxdash.xbe with no signature, alone on C:. It
+ * starts nowhere else and has none of the dashboard's files, so a game's Xbox Live update found no font and closed
+ * (reports 12-20: Halo 2, and the dashboard itself, on 3 consoles). It was copied in and then kept for good, also
+ * after the player had put in a hard disk with the real dashboard. Now it counts as none. */
+#define GV_DASH_HEAD 0x200
+
+static bool gv_dash_unsigned(const uint8_t *head)
+{
+    for (int i = 4; i < 0x104; i++) {
+        if (head[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void gv_copy_dashboard(const char *hddp, const char *hdd, FILE *log)
 {
-    char dash[1200], part[1200];
+    char dash[1200], part[1200], from[1200];
     snprintf(part, sizeof(part), "%s/Partition2", hdd);
     snprintf(dash, sizeof(dash), "%s/xboxdash.xbe", part);
+    snprintf(from, sizeof(from), "%s/gv-dash-from.bin", hdd);   /* the start of xemu's, as it was last looked at */
     SDL_PathInfo pi;
-    if (SDL_GetPathInfo(dash, &pi)) {
-        return;     /* xbased has a dashboard: kept */
+    bool have = SDL_GetPathInfo(dash, &pi);
+    if (have) {
+        uint8_t head[GV_DASH_HEAD] = {0};
+        SDL_IOStream *io = SDL_IOFromFile(dash, "rb");
+        const bool read = io && SDL_ReadIO(io, head, sizeof(head)) == sizeof(head);
+        if (io) {
+            SDL_CloseIO(io);
+        }
+        int files = 0;
+        char **list = read && gv_dash_unsigned(head) ? SDL_GlobDirectory(part, NULL, 0, &files) : NULL;
+        const bool alone = list && files == 1;
+        SDL_free(list);
+        if (alone && SDL_RemovePath(dash)) {
+            have = false;
+            SDL_Log("Game Vault: the blank hard disk's stand-in dashboard taken out");
+            if (log) {
+                fprintf(log, "the blank hard disk's stand-in for the dashboard (no signature, alone on C:) taken out\n");
+            }
+        }
     }
     Run *r = calloc(1, sizeof(Run));
     if (!r) {
@@ -3222,13 +3256,27 @@ static void gv_copy_dashboard(const char *hddp, const char *hdd, FILE *log)
     if (disk_open(&d, hddp) && d.size >= C_OFFSET + C_SIZE && fatx_open(&r->fx, &d, C_OFFSET, C_SIZE, 512)) {
         int n = 0;
         FxEntry *e = fatx_list(&r->fx, r->fx.root, &n);
-        for (int i = 0; e && i < n; i++) {
+        uint8_t *head = calloc(1, r->fx.csize > GV_DASH_HEAD ? r->fx.csize : GV_DASH_HEAD);
+        for (int i = 0; e && head && i < n; i++) {
             if (!(e[i].attr & 0x10) && !SDL_strcasecmp(e[i].name, "xboxdash.xbe")) {
-                has = true;
+                has = e[i].size > GV_DASH_HEAD && fatx_cluster(&r->fx, e[i].first, head) &&
+                      !(n == 1 && gv_dash_unsigned(head));
             }
         }
         free(e);
-        if (has) {
+        /* one here already: xemu's only when its own has changed since (another hard disk put in, or updated there).
+         * One updated here by a game stays: xemu's is then as it was. */
+        size_t fn = 0;
+        uint8_t *was = has ? SDL_LoadFile(from, &fn) : NULL;
+        const bool changed = was && fn == GV_DASH_HEAD && memcmp(was, head, GV_DASH_HEAD);
+        if (has && (!was || changed)) {
+            SDL_SaveFile(from, head, GV_DASH_HEAD);
+        }
+        SDL_free(was);
+        free(head);
+        if (have && !changed) {
+            /* kept */
+        } else if (has) {
             copy_tree(r, r->fx.root, part, "C:", 0);
             if (r->failed) {
                 SDL_RemovePath(dash);
