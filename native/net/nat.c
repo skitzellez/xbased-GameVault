@@ -199,10 +199,157 @@ static bool xnet_in(uint8_t *frame, size_t size)
     return false;
 }
 
+/* ------------------------------------- the sign-in's steps, for the log */
+
+/*
+ * Where an Xbox Live sign-in stops: the names looked up and their answers, the sign-in servers' (Kerberos, UDP 88)
+ * message kinds and error codes, the first packet each way on 3074. Never a message's contents (accounts, keys),
+ * nor another player's address.
+ */
+static unsigned g_live_lines;
+static bool g_live_3074[2];
+
+/* a DER header at p: its contents' start, *len their length (cut at end); NULL when it isn't one */
+static const uint8_t *live_der(const uint8_t *p, const uint8_t *end, uint8_t *tag, size_t *len)
+{
+    if (end - p < 2) {
+        return NULL;
+    }
+    *tag = *p++;
+    size_t n = *p++;
+    if (n & 0x80) {
+        unsigned k = n & 0x7F;
+        if (!k || k > 3 || (size_t)(end - p) < k) {
+            return NULL;
+        }
+        for (n = 0; k; k--) {
+            n = n << 8 | *p++;
+        }
+    }
+    *len = n < (size_t)(end - p) ? n : (size_t)(end - p);
+    return p;
+}
+
+/* a KRB-ERROR's error-code ([6] INTEGER), -1: not found */
+static int live_krb_error(const uint8_t *p, const uint8_t *end)
+{
+    uint8_t tag;
+    size_t n;
+    if (!(p = live_der(p, end, &tag, &n)) || tag != 0x7E || !(p = live_der(p, p + n, &tag, &n)) || tag != 0x30) {
+        return -1;
+    }
+    end = p + n;
+    while (p < end && (p = live_der(p, end, &tag, &n))) {
+        if (tag == 0xA6) {
+            const uint8_t *q = live_der(p, p + n, &tag, &n);
+            int v = 0;
+            if (!q || tag != 0x02 || !n || n > 3) {
+                return -1;
+            }
+            for (size_t i = 0; i < n; i++) {
+                v = v << 8 | q[i];
+            }
+            return v;
+        }
+        p += n;
+    }
+    return -1;
+}
+
+static void live_dns(const uint8_t *d, size_t len, bool in)
+{
+    if (len < 17) {
+        return;
+    }
+    char name[256];
+    size_t at = 12, n = 0;
+    while (at < len && d[at]) {
+        const size_t l = d[at++];
+        if (l > 63 || at + l > len || n + l + 2 >= sizeof(name)) {
+            return;
+        }
+        if (n) {
+            name[n++] = '.';
+        }
+        for (size_t i = 0; i < l; i++) {
+            const uint8_t ch = d[at + i];
+            name[n++] = ch > 32 && ch < 127 ? (char)ch : '?';
+        }
+        at += l;
+    }
+    name[n] = 0;
+    if (!in) {
+        nc_log("xbased-native-net", "live: lookup %s", name);
+        return;
+    }
+    char ip[INET_ADDRSTRLEN] = "no address";
+    at += 5;
+    for (int a = d[6] << 8 | d[7]; a > 0 && at < len; a--) {
+        while (at < len && d[at] && (d[at] & 0xC0) != 0xC0) {
+            at += (size_t)d[at] + 1;
+        }
+        at += at < len && d[at] ? 2 : 1;
+        if (at + 10 > len) {
+            break;
+        }
+        const size_t rl = (size_t)d[at + 8] << 8 | d[at + 9];
+        if (d[at] == 0 && d[at + 1] == 1 && rl == 4 && at + 14 <= len) {
+            inet_ntop(AF_INET, d + at + 10, ip, sizeof(ip));
+            break;
+        }
+        at += 10 + rl;
+    }
+    nc_log("xbased-native-net", "live: answer %s: %s (code %d)", name, ip, d[3] & 15);
+}
+
+static void live_note(const uint8_t *f, size_t size, bool in)
+{
+    if (g_live_lines >= 160 || size < 14 + 20 + 8 || f[12] != 0x08 || f[13] != 0x00) {
+        return;
+    }
+    const uint8_t *ip = f + 14, *end = f + size;
+    const size_t ihl = (size_t)(ip[0] & 15) * 4;
+    if (ip[0] >> 4 != 4 || ihl < 20 || 14 + ihl + 8 > size || (ip[6] & 0x1F) || ip[7]) {
+        return;     /* not IPv4, or a later fragment */
+    }
+    const uint8_t *u = ip + ihl, *p = u + 8;
+    if (ip[9] == 1 && in && u[0] == 3) {
+        g_live_lines++;
+        nc_log("xbased-native-net", "live: a packet refused on the way (ICMP unreachable, code %d)", u[1]);
+        return;
+    }
+    if (ip[9] != 17) {
+        return;
+    }
+    const int port = in ? u[0] << 8 | u[1] : u[2] << 8 | u[3];
+    if (port == 53) {
+        g_live_lines++;
+        live_dns(p, (size_t)(end - p), in);
+    } else if (port == 88) {
+        char a[INET_ADDRSTRLEN] = "";
+        const uint8_t t = p < end ? *p : 0;
+        const char *k = t == 0x6A ? "AS request" : t == 0x6B ? "AS reply (accepted)" : t == 0x6C ? "TGS request"
+                      : t == 0x6D ? "TGS reply (accepted)" : t == 0x7E ? "ERROR" : "other";
+        inet_ntop(AF_INET, ip + (in ? 12 : 16), a, sizeof(a));
+        g_live_lines++;
+        if (t == 0x7E) {
+            nc_log("xbased-native-net", "live: sign-in %s %s: ERROR code %d", in ? "from" : "to", a, live_krb_error(p, end));
+        } else {
+            nc_log("xbased-native-net", "live: sign-in %s %s: %s, %d bytes", in ? "from" : "to", a, k,
+                   (u[4] << 8 | u[5]) - 8);
+        }
+    } else if (port == 3074 && !g_live_3074[in]) {
+        g_live_3074[in] = true;
+        g_live_lines++;
+        nc_log("xbased-native-net", "live: first packet %s on UDP 3074", in ? "received" : "sent");
+    }
+}
+
 /* ------------------------------------------------- libslirp's callbacks */
 
 static slirp_ssize_t cb_send_packet(const void *buf, size_t len, void *opaque)
 {
+    live_note(buf, len, true);
     if (g_xnet_dns && len <= 2048) {
         uint8_t copy[2048];
         memcpy(copy, buf, len);
@@ -324,6 +471,7 @@ static bool nat_init(void)
 
 static void nat_input(const uint8_t *frame, size_t len)
 {
+    live_note(frame, len, false);
     if (g_xnet_dns && len <= 2048) {
         uint8_t copy[2048];
         memcpy(copy, frame, len);

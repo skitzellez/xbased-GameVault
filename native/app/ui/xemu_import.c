@@ -26,6 +26,7 @@
 #include "native/app/ui/xemu_import.h"
 #include "native/app/ui/config.h"
 #include "native/app/ui/library.h"
+#include "native/core/nc.h"
 #include "native/kernel/save_mac.h"
 #include "native/kernel/xc_crypto.h"
 
@@ -3248,6 +3249,8 @@ static void gv_copy_dashboard(const char *hddp, const char *hdd, FILE *log)
     free(r);
 }
 
+static void xn_log_state(const char *hdd, const char *hddp, const uint8_t *xemu, const char *err, bool eeprom_ok);
+
 void xi_gv_prepare(const char *tomlp, const char *hdd, const uint32_t *ids, int n, const char *disc)
 {
     uint8_t cert[16];
@@ -3328,7 +3331,8 @@ void xi_gv_prepare(const char *tomlp, const char *hdd, const uint32_t *ids, int 
         Disk d;
         memset(&d, 0, sizeof(d));
         uint8_t *area = malloc(GV_CONFIG_AREA);
-        if (area && disk_open(&d, hddp) && disk_read(&d, 0, area, GV_CONFIG_AREA)) {
+        const bool area_ok = area && disk_open(&d, hddp) && disk_read(&d, 0, area, GV_CONFIG_AREA);
+        if (area_ok) {
             char last[1200], raw[1200];
             snprintf(last, sizeof(last), "%s/gv-xemu-config.bin", hdd);
             snprintf(raw, sizeof(raw), "%s/raw-partition0.bin", hdd);
@@ -3373,8 +3377,11 @@ void xi_gv_prepare(const char *tomlp, const char *hdd, const uint32_t *ids, int 
         } else if (log) {
             fprintf(log, "xemu's hard disk (%s) can't be read: the accounts not brought in\n", hddp);
         }
+        xn_log_state(hdd, hddp, area_ok ? area : NULL, d.err, true);
         disk_close(&d);
         free(area);
+    } else {
+        xn_log_state(hdd, hddp, NULL, hddp[0] ? "" : "Game Vault named no xemu hard disk", xemu_ok);
     }
     /* 2b. xemu's Xbox dashboard, when xbased has none */
     if (hddp[0]) {
@@ -3676,6 +3683,39 @@ static bool xn_has_accounts(const uint8_t *secs)
         }
     }
     return false;
+}
+
+static int xn_count(const uint8_t *secs)
+{
+    int n = 0;
+    for (int i = 1; i < XN_COUNT; i++) {
+        const uint8_t *s = secs + i * XN_SEC;
+        bool any = false;
+        for (int j = 12; xn_ld32(s) == 0x79132568 && j < 12 + XN_DATA; j++) {
+            any |= s[j] != 0;
+        }
+        n += any;
+    }
+    return n;
+}
+
+/* how the copy of xemu's accounts went, in the run's own log (the one players send): counts only, no names or keys */
+static void xn_log_state(const char *hdd, const char *hddp, const uint8_t *xemu, const char *err, bool eeprom_ok)
+{
+    char p[1200];
+    size_t n = 0;
+    snprintf(p, sizeof(p), "%s/raw-partition0.bin", hdd);
+    uint8_t *raw = SDL_LoadFile(p, &n);
+    const size_t need = (size_t)(XN_LBA + XN_COUNT) * XN_SEC;
+    const uint8_t *ours = raw && n >= need ? raw + XN_LBA * XN_SEC : NULL;
+    const uint8_t *theirs = xemu ? xemu + XN_LBA * XN_SEC : NULL;
+    nc_log("xbased-app", "Game Vault accounts: xemu's console %s; xemu's hard disk %s%s%s (%s)",
+           eeprom_ok ? "taken" : "NOT taken (its EEPROM can't be read)", theirs ? "read" : "NOT read",
+           !theirs && err && err[0] ? ": " : "", !theirs && err ? err : "", hddp);
+    nc_log("xbased-app", "Game Vault accounts: %d account records in xemu, %d here, %s", theirs ? xn_count(theirs) : -1,
+           ours ? xn_count(ours) : -1, !ours || !theirs ? "not compared"
+           : memcmp(ours + XN_SEC, theirs + XN_SEC, (XN_COUNT - 1) * XN_SEC) ? "DIFFERENT" : "the same");
+    SDL_free(raw);
 }
 
 /* 1 Insignia / 2 XB Online, from a network note ("insignia" / "xbl"); a disk from before: Insignia's */
