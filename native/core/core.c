@@ -80,6 +80,46 @@ static bool xbe_title(const uint8_t *h, size_t len, uint32_t *tid, uint32_t *ver
     return true;
 }
 
+/* Xbox Live refused the running version of a title that has an update (a sign-in answered with "refused by policy",
+ * nc_core_live_refused): the next start takes the other version, the disc's, as a console whose kernel knows no title
+ * updates runs it. Refused there too: the update again, for good. Noted beside the update (gv-live.txt), so a new
+ * update folder starts clean. */
+static char g_live_note[560];       /* the note's file; "" when this title has no update */
+static bool g_live_disc;            /* the disc's version runs though there is an update */
+
+static char live_note_read(void)
+{
+    char c = 0;
+    FILE *fp = g_live_note[0] ? fopen(g_live_note, "rb") : NULL;
+    if (fp) {
+        if (fread(&c, 1, 1, fp) != 1) {
+            c = 0;
+        }
+        fclose(fp);
+    }
+    return c;
+}
+
+void nc_core_live_refused(void)
+{
+    static bool done;
+    if (done || !g_live_note[0]) {
+        return;
+    }
+    done = true;
+    if (live_note_read() == 'u') {
+        return;     /* both versions were refused before */
+    }
+    FILE *fp = fopen(g_live_note, "wb");
+    if (!fp) {
+        return;
+    }
+    fputs(g_live_disc ? "update" : "disc", fp);
+    fclose(fp);
+    nc_log("xbased-native", "title update: Xbox Live refused %s version: the next start takes the %s",
+           g_live_disc ? "the disc's" : "the updated", g_live_disc ? "update again" : "disc's");
+}
+
 /* An Xbox Live title update of a disc XBE (path "\default.xbe" or
  * "\Device\CdRom0\default.xbe"): as the Xbox kernel does, the file of that
  * name in E:\TDATA\<title ID>\$u boots instead when it is the same title's
@@ -121,6 +161,19 @@ static bool title_update(const NcDisc *disc, const char *path, char *out, size_t
     if (!read || !xbe_title(u, sizeof(u), &utid, &uver) || utid != tid || uver < ver) {
         nc_log("xbased-native", "title update %s: not this title's newer version (title %08x version %x, "
                "the disc's %08x %x): the disc's boots", out, read ? utid : 0, read ? uver : 0, tid, ver);
+        return false;
+    }
+    if (!strcasecmp(rel, "default.xbe")) {
+        char *cut = strrchr(host, '/'), *cut2 = strrchr(host, '\\');
+        cut = cut2 > cut ? cut2 : cut;
+        if (cut) {
+            snprintf(g_live_note, sizeof(g_live_note), "%.*s/gv-live.txt", (int)(cut - host), host);
+        }
+    }
+    g_live_disc = live_note_read() == 'd';
+    if (g_live_disc) {
+        nc_log("xbased-native", "title update: version %x left out, the disc's %x boots: Xbox Live refused the update", uver,
+               ver);
         return false;
     }
     nc_log("xbased-native", "title update: %s (version %x, the disc's %x) boots for %s", out, uver, ver, path);

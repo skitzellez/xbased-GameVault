@@ -208,6 +208,7 @@ static bool xnet_in(uint8_t *frame, size_t size)
  */
 static unsigned g_live_lines;
 static bool g_live_3074[2];
+static bool g_live_player;          /* the last sign-in asked for was a player's, not the console's */
 
 /* a DER header at p: its contents' start, *len their length (cut at end); NULL when it isn't one */
 static const uint8_t *live_der(const uint8_t *p, const uint8_t *end, uint8_t *tag, size_t *len)
@@ -391,6 +392,8 @@ static void live_dns(const uint8_t *d, size_t len, bool in)
     nc_log("xbased-native-net", "live: answer %s: %s (code %d)", name, ip, d[3] & 15);
 }
 
+void nc_core_live_refused(void);    /* core/core.c */
+
 static void live_note(const uint8_t *f, size_t size, bool in)
 {
     if (g_live_lines >= 160 || size < 14 + 20 + 8 || f[12] != 0x08 || f[13] != 0x00) {
@@ -424,11 +427,15 @@ static void live_note(const uint8_t *f, size_t size, bool in)
         char more[288] = "";
         if (t == 0x7E) {
             live_krb_reason(p, end, more, sizeof(more));
-            nc_log("xbased-native-net", "live: sign-in %s %s: ERROR code %d%s", in ? "from" : "to", a,
-                   live_krb_error(p, end), more);
+            const int code = live_krb_error(p, end);
+            nc_log("xbased-native-net", "live: sign-in %s %s: ERROR code %d%s", in ? "from" : "to", a, code, more);
+            if (in && code == 12 && g_live_player) {   /* KDC_ERR_POLICY, to a player's sign-in */
+                nc_core_live_refused();
+            }
         } else {
             if (t == 0x6A) {
                 live_as_shape(p, end, more, sizeof(more));
+                g_live_player = strstr(more, "as a player") != NULL;
             }
             nc_log("xbased-native-net", "live: sign-in %s %s: %s, %d bytes%s", in ? "from" : "to", a, k,
                    (u[4] << 8 | u[5]) - 8, more);
