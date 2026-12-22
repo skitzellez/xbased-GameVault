@@ -284,6 +284,24 @@ static void live_krb_reason(const uint8_t *p, const uint8_t *end, char *out, siz
     }
 }
 
+/* part 206's plain line, "Xbox Version=... Title=0x... TitleVersion=...": which game and version the server is told of.
+ * Printed from "Xbox Version=" on, so never the signature before it. */
+static int live_client_version(const uint8_t *v, size_t n, char *out, size_t size)
+{
+    static const char key[] = "Xbox Version=";
+    const size_t kn = sizeof(key) - 1;
+    for (size_t i = 0; i + kn <= n; i++) {
+        if (!memcmp(v + i, key, kn)) {
+            size_t e = i;
+            while (e < n && e - i < 96 && v[e] >= 32 && v[e] < 127) {
+                e++;
+            }
+            return snprintf(out, size, " [%.*s]", (int)(e - i), (const char *)v + i);
+        }
+    }
+    return 0;
+}
+
 /* an AS request's shape: signing in as the console or as a player (never which), and its pre-authentication parts'
  * kinds and sizes (never what is in them) */
 static void live_as_shape(const uint8_t *p, const uint8_t *end, char *out, size_t size)
@@ -320,6 +338,9 @@ static void live_as_shape(const uint8_t *p, const uint8_t *end, char *out, size_
             v = live_field(v, v + vn, 0x04, &vn);
         }
         at += snprintf(out + at, size - (size_t)at, ", part %d (%u)", kind, v ? (unsigned)vn : 0u);
+        if (kind == 206 && v && at >= 0 && (size_t)at < size) {
+            at += live_client_version(v, vn, out + at, size - (size_t)at);
+        }
         q += m;
     }
 }
@@ -400,7 +421,7 @@ static void live_note(const uint8_t *f, size_t size, bool in)
                       : t == 0x6D ? "TGS reply (accepted)" : t == 0x7E ? "ERROR" : "other";
         inet_ntop(AF_INET, ip + (in ? 12 : 16), a, sizeof(a));
         g_live_lines++;
-        char more[160] = "";
+        char more[288] = "";
         if (t == 0x7E) {
             live_krb_reason(p, end, more, sizeof(more));
             nc_log("xbased-native-net", "live: sign-in %s %s: ERROR code %d%s", in ? "from" : "to", a,
