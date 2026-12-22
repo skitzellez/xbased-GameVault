@@ -20,6 +20,7 @@ void (*nc_crash_hook)(void);
 #include <strings.h>
 #include <sys/prctl.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #define MAIN_STACK_SIZE (256u * 1024u)
 
@@ -104,6 +105,16 @@ static bool title_update(const NcDisc *disc, const char *path, char *out, size_t
     }
     FILE *fp = fopen(host, "rb");
     const bool read = fp && fread(u, 1, sizeof(u), fp) == sizeof(u);
+    /* the whole file's CRC-32, for the log: is it the update as published, or a changed one (an HD patch...)? */
+    uLong crc = crc32(0, NULL, 0);
+    unsigned bytes = 0;
+    if (read) {
+        uint8_t buf[0x4000];
+        rewind(fp);
+        for (size_t got; (got = fread(buf, 1, sizeof(buf), fp)) > 0; bytes += (unsigned)got) {
+            crc = crc32(crc, buf, (uInt)got);
+        }
+    }
     if (fp) {
         fclose(fp);
     }
@@ -113,6 +124,7 @@ static bool title_update(const NcDisc *disc, const char *path, char *out, size_t
         return false;
     }
     nc_log("xbased-native", "title update: %s (version %x, the disc's %x) boots for %s", out, uver, ver, path);
+    nc_log("xbased-native", "title update: %u bytes, CRC-32 %08lX", bytes, (unsigned long)crc);
     return true;
 }
 

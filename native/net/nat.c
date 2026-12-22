@@ -256,6 +256,74 @@ static int live_krb_error(const uint8_t *p, const uint8_t *end)
     return -1;
 }
 
+/* the contents of field tag among p..end's, NULL when it isn't there */
+static const uint8_t *live_field(const uint8_t *p, const uint8_t *end, uint8_t want, size_t *len)
+{
+    uint8_t tag;
+    while (p && p < end && (p = live_der(p, end, &tag, len))) {
+        if (tag == want) {
+            return p;
+        }
+        p += *len;
+    }
+    return NULL;
+}
+
+/* a KRB-ERROR's e-data ([12]), the server's own reason: its size and first bytes. The error's names are other fields. */
+static void live_krb_reason(const uint8_t *p, const uint8_t *end, char *out, size_t size)
+{
+    size_t n;
+    out[0] = 0;
+    if (!(p = live_field(p, end, 0x7E, &n)) || !(p = live_field(p, p + n, 0x30, &n)) ||
+        !(p = live_field(p, p + n, 0xAC, &n)) || !(p = live_field(p, p + n, 0x04, &n))) {
+        return;
+    }
+    int at = snprintf(out, size, ", reason (%u bytes)", (unsigned)n);
+    for (size_t i = 0; i < n && i < 32 && at > 0 && (size_t)at + 4 < size; i++) {
+        at += snprintf(out + at, size - (size_t)at, "%s%02x", i % 4 ? "" : " ", p[i]);
+    }
+}
+
+/* an AS request's shape: signing in as the console or as a player (never which), and its pre-authentication parts'
+ * kinds and sizes (never what is in them) */
+static void live_as_shape(const uint8_t *p, const uint8_t *end, char *out, size_t size)
+{
+    size_t n, m;
+    out[0] = 0;
+    if (!(p = live_field(p, end, 0x6A, &n)) || !(p = live_field(p, p + n, 0x30, &n))) {
+        return;
+    }
+    end = p + n;
+    int at = 0;
+    const uint8_t *q = live_field(p, end, 0xA4, &m);
+    if (q && (q = live_field(q, q + m, 0x30, &m)) && (q = live_field(q, q + m, 0xA1, &m)) &&
+        (q = live_field(q, q + m, 0x30, &m)) && (q = live_field(q, q + m, 0xA1, &m)) &&
+        (q = live_field(q, q + m, 0x30, &m)) && (q = live_field(q, q + m, 0x1B, &m))) {
+        at = snprintf(out, size, ", as %s", m > 3 && !memcmp(q, "SN.", 3) ? "the console" : "a player");
+    }
+    q = live_field(p, end, 0xA3, &m);
+    if (!q || !(q = live_field(q, q + m, 0x30, &m))) {
+        return;
+    }
+    const uint8_t *stop = q + m;
+    uint8_t tag;
+    while (q < stop && (q = live_der(q, stop, &tag, &m)) && at >= 0 && (size_t)at + 24 < size) {
+        size_t tn, vn;
+        int kind = 0;
+        const uint8_t *t = live_field(q, q + m, 0xA1, &tn), *v = live_field(q, q + m, 0xA2, &vn);
+        if (t && (t = live_field(t, t + tn, 0x02, &tn))) {
+            for (size_t i = 0; i < tn && i < 3; i++) {
+                kind = kind << 8 | t[i];
+            }
+        }
+        if (v) {
+            v = live_field(v, v + vn, 0x04, &vn);
+        }
+        at += snprintf(out + at, size - (size_t)at, ", part %d (%u)", kind, v ? (unsigned)vn : 0u);
+        q += m;
+    }
+}
+
 static void live_dns(const uint8_t *d, size_t len, bool in)
 {
     if (len < 17) {
@@ -332,11 +400,17 @@ static void live_note(const uint8_t *f, size_t size, bool in)
                       : t == 0x6D ? "TGS reply (accepted)" : t == 0x7E ? "ERROR" : "other";
         inet_ntop(AF_INET, ip + (in ? 12 : 16), a, sizeof(a));
         g_live_lines++;
+        char more[160] = "";
         if (t == 0x7E) {
-            nc_log("xbased-native-net", "live: sign-in %s %s: ERROR code %d", in ? "from" : "to", a, live_krb_error(p, end));
+            live_krb_reason(p, end, more, sizeof(more));
+            nc_log("xbased-native-net", "live: sign-in %s %s: ERROR code %d%s", in ? "from" : "to", a,
+                   live_krb_error(p, end), more);
         } else {
-            nc_log("xbased-native-net", "live: sign-in %s %s: %s, %d bytes", in ? "from" : "to", a, k,
-                   (u[4] << 8 | u[5]) - 8);
+            if (t == 0x6A) {
+                live_as_shape(p, end, more, sizeof(more));
+            }
+            nc_log("xbased-native-net", "live: sign-in %s %s: %s, %d bytes%s", in ? "from" : "to", a, k,
+                   (u[4] << 8 | u[5]) - 8, more);
         }
     } else if (port == 3074 && !g_live_3074[in]) {
         g_live_3074[in] = true;
