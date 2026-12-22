@@ -345,11 +345,86 @@ static void live_note(const uint8_t *f, size_t size, bool in)
     }
 }
 
+/* ------------------------------------------------- a port forward that keeps the answers away */
+
+/*
+ * A forwarded port is this machine's own port of that number, and the game's packets leave from it. Where the
+ * answers to it don't come back (the console's system or the home's router has the port), Xbox Live accepts the
+ * sign-in and then never answers. The game sends its first packet to a server five times, two seconds apart: after
+ * two with nothing back on the port the forward goes, and the rest leave from a port of their own, as with no fwd=.
+ * One answer from the server asked, and the forward stays for good.
+ */
+#define FWD_TRIES 2
+static struct {
+    unsigned tries;
+    uint32_t to;
+    bool settled;           /* an answer came, or the forward is gone */
+} g_fwd_try[sizeof(((NcNetConfig *)0)->fwd_host) / sizeof(uint16_t)];
+
+/* the UDP ports and the far address (src: the sender's, else the receiver's) of an Ethernet frame's IPv4 packet;
+ * false when it is none */
+static bool fwd_udp(const uint8_t *f, size_t size, bool src, uint16_t *from, uint16_t *port, uint32_t *far_ip)
+{
+    size_t ihl, total;
+    if (!xnet_udp(f, size, &ihl, &total)) {
+        return false;
+    }
+    const uint8_t *u = f + 14 + ihl;
+    *from = (uint16_t)(u[0] << 8 | u[1]);
+    *port = (uint16_t)(u[2] << 8 | u[3]);
+    memcpy(far_ip, f + 14 + (src ? 12 : 16), 4);
+    return true;
+}
+
+static void fwd_in(const uint8_t *f, size_t size)
+{
+    const NcNetConfig *c = nc_net_config();
+    uint16_t from, port;
+    uint32_t who;
+    if (!fwd_udp(f, size, true, &from, &port, &who)) {
+        return;
+    }
+    for (unsigned i = 0; i < c->nfwd; i++) {
+        if (c->fwd_udp[i] && c->fwd_guest[i] == port && g_fwd_try[i].tries && g_fwd_try[i].to == who) {
+            g_fwd_try[i].settled = true;
+        }
+    }
+}
+
+/* before the packet goes to libslirp (on the network thread, as all of it) */
+static void fwd_out(const uint8_t *f, size_t size)
+{
+    const NcNetConfig *c = nc_net_config();
+    uint16_t from, port;
+    uint32_t to;
+    if ((f[0] & 1) || !fwd_udp(f, size, false, &from, &port, &to) || (ntohl(to) & 0xFFFFFF00u) == 0x0A000200u) {
+        return;     /* every console's (a system link search), or the NAT's own */
+    }
+    for (unsigned i = 0; i < c->nfwd; i++) {
+        if (!c->fwd_udp[i] || c->fwd_guest[i] != from || g_fwd_try[i].settled) {
+            continue;
+        }
+        if (g_fwd_try[i].to != to) {
+            g_fwd_try[i].to = to;
+            g_fwd_try[i].tries = 0;
+        }
+        if (g_fwd_try[i].tries++ < FWD_TRIES) {
+            continue;
+        }
+        const struct in_addr any = { .s_addr = 0 };
+        g_fwd_try[i].settled = true;
+        const int r = slirp_remove_hostfwd(g_nat.slirp, 1, any, c->fwd_host[i]);
+        nc_log("xbased-native-net", "nat: no answer on the forwarded UDP %u: the forward %s", c->fwd_host[i],
+               r < 0 ? "could not be taken out" : "taken out, trying without");
+    }
+}
+
 /* ------------------------------------------------- libslirp's callbacks */
 
 static slirp_ssize_t cb_send_packet(const void *buf, size_t len, void *opaque)
 {
     live_note(buf, len, true);
+    fwd_in(buf, len);
     if (g_xnet_dns && len <= 2048) {
         uint8_t copy[2048];
         memcpy(copy, buf, len);
@@ -426,6 +501,7 @@ static const SlirpCb g_cb = {
 static bool nat_init(void)
 {
     const NcNetConfig *c = nc_net_config();
+    memset(g_fwd_try, 0, sizeof(g_fwd_try));
     struct in_addr dns = { .s_addr = c->dns[0] };
     if (!dns.s_addr) {
         inet_pton(AF_INET, INSIGNIA_DNS, &dns);
@@ -472,6 +548,7 @@ static bool nat_init(void)
 static void nat_input(const uint8_t *frame, size_t len)
 {
     live_note(frame, len, false);
+    fwd_out(frame, len);
     if (g_xnet_dns && len <= 2048) {
         uint8_t copy[2048];
         memcpy(copy, frame, len);
