@@ -1,6 +1,6 @@
 /*
  * xbased on Windows: mmap for the core's own anonymous and file-backed
- * memory (guest memory itself is core/vm_win.c's). compat/win/win.c.
+ * memory (guest memory itself is core/vm_win.cpp's). compat/win/win.c.
  */
 #ifndef NC_WIN_MMAN_H
 #define NC_WIN_MMAN_H

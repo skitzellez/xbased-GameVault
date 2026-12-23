@@ -17,7 +17,9 @@
 #include "hw/xbox/hle/host.h"
 #include "hw/xbox/hle/mem/barrier.h"
 #include "hw/xbox/hle/vk/back.h"
+#include "native/core/devenv.h"
 #include "native/core/mmio.h"
+#include "native/core/irq.h"
 
 #include <dlfcn.h>
 #include <sys/mman.h>
@@ -198,6 +200,17 @@ static void make_dirty(uint32_t pa)
  * another view faults once more and opens that one. */
 static void open_view(uint32_t pa, void *at)
 {
+#if defined(__aarch64__)
+    if (g_nc_grp > 1) {
+        /* (its host page opens once its neighbours allow it: vm.c) */
+        const uint64_t va = nc_vm_guest_of(g_vm, at);
+        if (va != UINT64_MAX) {
+            nc_vm_grp_open(g_vm, (uint32_t)va);
+            __atomic_store_n(&g_vm->wp[pa / NC_PAGE], NC_WP_WRITTEN, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+#endif
     void *page = (void *)((uintptr_t)at & ~(uintptr_t)(NC_PAGE - 1));
     if (mprotect(page, NC_PAGE, PROT_READ | PROT_WRITE)) {
         nc_vm_protect_page(g_vm, pa & ~(NC_PAGE - 1), false);   /* every view, as before */
@@ -217,21 +230,23 @@ static uint32_t g_watch_lo, g_watch_hi;
 static bool dev_watch_on(void)
 {
     if (g_watch_on < 0) {
-        const char *s = getenv("NC_DEVWATCH");
+        const char *s = nc_devenv("NC_DEVWATCH");
         g_watch_on = s && sscanf(s, "%x:%x", &g_watch_lo, &g_watch_hi) == 2 && g_watch_hi;
         g_watch_hi += g_watch_lo;
     }
     return g_watch_on;
 }
 
+static unsigned g_dev_logged;
+
 static void dev_watch(uint32_t start, uint32_t length, void *ra0, void *ra1)
 {
-    static unsigned logged;
+    unsigned logged = g_dev_logged;
     const uint32_t lo = g_watch_lo, hi = g_watch_hi;
     if (start >= hi || start + length <= lo || logged >= 200) {
         return;
     }
-    logged++;
+    g_dev_logged = logged + 1;
     Dl_info di;
     const uintptr_t base = dladdr((void *)dev_watch, &di) ? (uintptr_t)di.dli_fbase : 0;
     nc_log("xbased-native-watch", "device write to pa %08x, %u bytes, from +%lx +%lx",
@@ -250,6 +265,7 @@ void hle_host_mem_set_dirty(uint32_t pa, uint32_t len)
     hle_mem_host_wrote(pa, len);        /* counted as its pages' writes */
     unguard_written(pa, len);
     protect_runs(pa, len, false);
+    nc_irq_ram_written(pa, len);        /* (a spin-wait reading it ends its wait) */
 }
 
 /* Dirty to the trackers through g_hdirty, each page's protection left as it
@@ -261,6 +277,7 @@ void hle_host_mem_landed(uint32_t pa, uint32_t len)
         return;
     }
     hle_mem_host_wrote(pa, len);
+    nc_irq_ram_written(pa, len);
     const uint64_t end = ram_end(pa, len);
     for (uint64_t a = pa & ~(uint64_t)(NC_PAGE - 1); a < end; a += NC_PAGE) {
         if (__atomic_load_n(&g_vm->wp[a / NC_PAGE], __ATOMIC_ACQUIRE) == NC_WP_CLEAN) {
@@ -295,18 +312,34 @@ static void guest_stored(uint32_t pa, uint32_t len)
     }
 }
 
+#if defined(__aarch64__)
+void nc_hle_guest_stored(uint32_t pa, uint32_t len)
+{
+    guest_stored(pa, len);
+}
+#endif
+
 static uint32_t g_wlo, g_whi, g_wdelay; /* NC_WATCHPA="pa:len[:seconds]" */
+/* its state (a run's: nc_hle_dirty_end) */
+static int g_wwatch_on = -1;
+static bool g_warmed;
+static uint64_t g_wt0;
+static unsigned g_wcalls, g_wlogged;
+static uint32_t g_warmed_va[16];
+static unsigned g_open_logged;
+static int g_all_views = -1;
 
 static bool watch_on(void)
 {
-    static int on = -1;
+    int on = g_wwatch_on;
     if (on < 0) {
-        const char *s = getenv("NC_WATCHPA");
+        const char *s = nc_devenv("NC_WATCHPA");
         on = s && sscanf(s, "%x:%x:%u", &g_wlo, &g_whi, &g_wdelay) >= 2 && g_whi;
         g_whi += g_wlo;
         if (on) {
             nc_log("xbased-native-watch", "stores to pa %08x..%08x, from %u s", g_wlo, g_whi, g_wdelay);
         }
+        g_wwatch_on = on;
     }
     return on;
 }
@@ -314,26 +347,23 @@ static bool watch_on(void)
 /* Armed once g_wdelay seconds have passed (the clock read every 4096 calls). */
 static bool watch_armed(void)
 {
-    static bool armed;
-    static uint64_t t0;
-    static unsigned calls;
-    if (armed) {
+    if (g_warmed) {
         return true;
     }
-    if (calls++ & 4095) {
+    if (g_wcalls++ & 4095) {
         return false;
     }
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     const uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-    if (!t0) {
-        t0 = now;
+    if (!g_wt0) {
+        g_wt0 = now;
     }
-    if (now - t0 >= (uint64_t)g_wdelay * 1000000000ull) {
-        armed = true;
+    if (now - g_wt0 >= (uint64_t)g_wdelay * 1000000000ull) {
+        g_warmed = true;
         nc_log("xbased-native-watch", "armed");
     }
-    return armed;
+    return g_warmed;
 }
 
 bool nc_hle_watch_pa(uint32_t pa)
@@ -343,8 +373,7 @@ bool nc_hle_watch_pa(uint32_t pa)
 
 void nc_hle_watch_store(uint32_t va, uint32_t pa, uint32_t eip, uint32_t len)
 {
-    static unsigned logged;
-    if (logged++ < 300) {
+    if (g_wlogged++ < 300) {
         if (len) {
             nc_log("xbased-native-watch", "host store to %08x (pa %08x), %u bytes", va, pa, len);
         } else {
@@ -360,7 +389,7 @@ void nc_hle_watch_rearm(void)
     }
     /* Protected again when written, or when a new mapping of the page came
      * up writable (a page protected before it was mapped). */
-    static uint32_t armed[16];
+    uint32_t *armed = g_warmed_va;
     unsigned i = 0;
     for (uint32_t a = g_wlo & ~(NC_PAGE - 1); a < g_whi && a < g_vm->phys_end && i < 16; a += NC_PAGE, i++) {
         const uint32_t va = g_vm->rmap[a / NC_PAGE];
@@ -498,8 +527,7 @@ bool nc_hle_dirty_fault(const siginfo_t *info, void *ucontext)
         if (t_open_again++ < 4) {
             return true;
         }
-        static unsigned s_logged;
-        if (s_logged++ < 8) {
+        if (g_open_logged++ < 8) {
             nc_log("xbased-native-watch", "write fault at guest %08x (pa %08x), a page tracking "
                    "doesn't hold protected", (uint32_t)guest, pa);
         }
@@ -512,15 +540,67 @@ bool nc_hle_dirty_fault(const siginfo_t *info, void *ucontext)
     }
     dirty_sample(pa);
     nc_core_code_written(pa);           /* code over which a store came: translated again */
-    static int all_views = -1;          /* NC_WP_ALL_VIEWS: every view opened, as before (A/B) */
-    if (all_views < 0) {
-        all_views = getenv("NC_WP_ALL_VIEWS") != NULL;
+    if (g_all_views < 0) {              /* NC_WP_ALL_VIEWS: every view opened, as before (A/B) */
+        g_all_views = nc_devenv("NC_WP_ALL_VIEWS") != NULL;
     }
-    if (all_views) {
+    if (g_all_views) {
         first_write(pa, 4);
         return true;
     }
     hle_mem_first_write(pa, 4);
     open_view(pa, info->si_addr);
     return true;
+}
+
+/* The run's end, phase 1 (nc_hle_stop: the vCPU gone, the decoder too):
+ * every page the tracking protected or the barrier closed opened again, so
+ * that no access to guest RAM from here on (a device's till nc_dev_stop,
+ * the host's) faults on anything of ours. */
+void nc_hle_dirty_open(void)
+{
+    if (!g_vm) {
+        return;
+    }
+    const uint32_t pages = (uint32_t)(g_vm->phys_end / NC_PAGE);
+    for (uint32_t p = 0; p < pages;) {
+        if (!nc_vm_noaccess_has(g_vm, p * NC_PAGE)) {
+            p++;
+            continue;
+        }
+        uint32_t k = 1;
+        while (p + k < pages && nc_vm_noaccess_has(g_vm, (p + k) * NC_PAGE)) {
+            k++;
+        }
+        nc_vm_noaccess(g_vm, p * NC_PAGE, k, false);
+        p += k;
+    }
+    protect_runs(0, pages * NC_PAGE, false);
+}
+
+/* The run's end, phase 2 (nc_hle_end, before nc_vm_end): the VM's hooks
+ * back to none, the tracking's memory freed, the debug watches as at the
+ * start */
+void nc_hle_dirty_end(void)
+{
+    nc_hle_dirty_open();
+    nc_vm_write_hook = NULL;
+    nc_vm_read_hook = NULL;
+    nc_vm_free_hook = NULL;
+    nc_vm_dma = (NcVmDma){0};
+    g_vm = NULL;
+    free(g_hdirty);
+    g_hdirty = NULL;
+    g_watch_on = -1;
+    g_watch_lo = g_watch_hi = 0;
+    g_dev_logged = 0;
+    g_wlo = g_whi = g_wdelay = 0;
+    g_wwatch_on = -1;
+    g_warmed = false;
+    g_wt0 = 0;
+    g_wcalls = g_wlogged = 0;
+    memset(g_warmed_va, 0, sizeof(g_warmed_va));
+    g_open_logged = 0;
+    g_all_views = -1;
+    memset(g_dtop, 0, sizeof(g_dtop));
+    g_dfaults = 0;
 }

@@ -15,10 +15,21 @@ typedef struct HleWindow HleWindow;
 
 /* present.c — on the window's thread. */
 bool nc_present_init(void);
+/* A game's run starting: the picture's settings back to their defaults
+ * (each run sets its own), no frame of it shown yet, its counts afresh */
+void nc_present_run_reset(void);
+/* A game's run over: the overlay's changes no longer held for its next frame
+ * (none comes: the way back to the dashboard stood still 50 ms) */
+void nc_present_run_end(void);
 /* Once per display refresh: the newest frame (or the last one) letterboxed
  * into win, waiting for the panel; false when nothing could be presented
  * (the HLE GPU not up yet, no window). */
 bool nc_present_frame(HleWindow *win);
+/* The presenter set up for win and its swapchain made on a thread of its
+ * own, ahead of the first frame, which waits for it (the driver took 190
+ * ms for the swapchain, #831); _wait: done (the process ending) */
+void nc_present_prepare_start(HleWindow *win);
+void nc_present_prepare_wait(void);
 /* The picture's shape on screen: the frame's own (auto: 4:3 for 640x480),
  * 4:3, 16:9 (a widescreen title's anamorphic 640x480), or the whole window. */
 enum { NC_ASPECT_AUTO, NC_ASPECT_4_3, NC_ASPECT_16_9, NC_ASPECT_STRETCH };
@@ -32,14 +43,13 @@ void nc_present_set_widescreen_patch(bool on);
  * frame grown about its middle to do it; pct < 0 underscan, the frame
  * shrunk to leave that much border. Any shape (4:3, 16:9, ...). */
 void nc_present_set_overscan(int pct);
-/* The frame's borders cut off, h console pixels off each side and v off the
- * top and bottom (of 640x480; 0 none): a game's black edges hidden, the
- * rest filling the frame's place. */
-void nc_present_set_crop(int h, int v);
+/* The frame's borders cut off, console pixels off its left, right, top and
+ * bottom edges (of 640x480; 0 none, each side on its own, #756): a game's
+ * black edges hidden, the rest filling the frame's place. */
+void nc_present_set_crop(int l, int r, int t, int b);
 /* FXAA over each frame before it's scaled to the window. */
 void nc_present_set_fxaa(bool on);
 /* the 2D smoothing of the picture at a render scale (#582, #657) */
-void nc_present_set_smooth2d(bool on);
 /* The frame rate's counter (osd.c, #690 #699), the window's thread's: its
  * level (0 off; 1 the number in the window's corner, the presenter's; 2 the
  * frame times too; 3 their graph; 4 everything, the lows and the CPU's,

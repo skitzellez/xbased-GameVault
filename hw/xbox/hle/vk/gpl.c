@@ -22,6 +22,7 @@
 #include "hw/xbox/hle/vk/pcache.h"
 #include "hw/xbox/hle/vk/quirks.h"
 #include "hw/xbox/hle/vk/vkdev.h"
+#include "native/core/devenv.h"
 
 #define T (g_hvk.t)
 #define PART_CAP 16384          /* per kind, a power of two; past it the pipeline is built whole */
@@ -31,6 +32,7 @@ enum { PART_VI, PART_PRE, PART_FS, PART_OUT, PART_N };
 typedef struct Part {
     uint64_t key;
     VkPipeline lib;
+    bool own;                   /* the interpreters' (HleGplDesc.own) */
 } Part;
 
 static struct {
@@ -57,7 +59,7 @@ static const VkGraphicsPipelineLibraryFlagsEXT k_part_flag[PART_N] = {
 bool hle_gpl_on(void)
 {
     if (g_gl.on < 0) {
-        const char *e = getenv("XBASED_HLE_GPL");
+        const char *e = nc_devenv("XBASED_HLE_GPL");
         bool on = g_hvk.caps.gpl && g_hvk.caps.vids && g_hvk.caps.eds1 && g_hvk.caps.eds2 &&
                   !(e && *e && atoi(e) == 0);
         char why[200];
@@ -138,6 +140,7 @@ static HlePbResult part_get(unsigned kind, uint64_t key, const VkGraphicsPipelin
         }
         if (!p && slot >= 0 && !cache_only) {
             g_gl.tab[kind][slot].key = key ? key : 1;   /* claimed: built here */
+            g_gl.tab[kind][slot].own = d->own;
             g_gl.tab[kind][slot].lib = PART_BUILDING;
             g_gl.n[kind]++;
             own = true;
@@ -186,6 +189,7 @@ static HlePbResult part_get(unsigned kind, uint64_t key, const VkGraphicsPipelin
         if (!had && at >= 0) {
             g_gl.tab[kind][at].key = key ? key : 1;
             g_gl.tab[kind][at].lib = p;
+            g_gl.tab[kind][at].own = d->own;
             g_gl.n[kind]++;
             own = true;
         }
@@ -234,6 +238,7 @@ static void *side_main(void *opaque)
         hle_sem_wait(&g_side.go);
         g_side.ms = 0;
         g_side.out = VK_NULL_HANDLE;
+        hle_pcache_own(g_side.d->own);
         g_side.r = part_get(PART_FS, g_side.key, g_side.ci, g_side.d, 1, g_side.stages, false, &g_side.out,
                             &g_side.ms);
         hle_sem_post(&g_side.done);
@@ -271,6 +276,45 @@ static bool side_start(uint64_t key, const VkGraphicsPipelineCreateInfo *ci, con
     g_side.stages = stages;
     hle_sem_post(&g_side.go);
     return true;
+}
+
+/* The run's end (render thread, the device idle, no builder at work): the
+ * parts let go of, the table as at the start (the next title's are its own,
+ * out of its pipeline cache) but for the interpreters', every title's. */
+void hle_gpl_run_end(void)
+{
+    if (g_gl.on <= 0) {
+        return;
+    }
+    hle_mutex_lock(&g_gl.mu);
+    for (unsigned k = 0; k < PART_N; k++) {
+        unsigned nown = 0;
+        for (unsigned i = 0; g_gl.tab[k] && i < PART_CAP; i++) {
+            const Part e = g_gl.tab[k][i];
+            if (!e.lib || e.lib == PART_BUILDING || e.lib == PART_FAILED) {
+                continue;
+            }
+            if (e.own) {
+                g_gl.tab[k][nown++] = e;        /* (packed at the front: at most i) */
+            } else {
+                T.vkDestroyPipeline(g_hvk.dev, e.lib, NULL);
+            }
+        }
+        g_gl.n[k] = 0;
+        if (!g_gl.tab[k]) {
+            continue;
+        }
+        g_autofree Part *own = nown ? g_memdup2(g_gl.tab[k], sizeof(Part) * nown) : NULL;
+        memset(g_gl.tab[k], 0, sizeof(Part) * PART_CAP);
+        for (unsigned i = 0; i < nown; i++) {
+            int at;
+            if (!part_find(k, own[i].key, &at) && at >= 0) {
+                g_gl.tab[k][at] = own[i];
+                g_gl.n[k]++;
+            }
+        }
+    }
+    hle_mutex_unlock(&g_gl.mu);
 }
 
 HlePbResult hle_gpl_build(const HleGplDesc *d, bool cache_only, bool side, VkPipeline *out, double *built_ms)

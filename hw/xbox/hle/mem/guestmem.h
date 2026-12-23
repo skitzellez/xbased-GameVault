@@ -7,6 +7,7 @@
 #include "hw/xbox/hle/hle_pure.h"
 
 void hle_guestmem_init(uint8_t *ram, uint64_t size, uint64_t ram_addr_base);
+void hle_guestmem_end(void);
 uint64_t hle_ram_size(void);
 void hle_guestmem_reserve(uint64_t size);
 uint64_t hle_ram_reserve(void);

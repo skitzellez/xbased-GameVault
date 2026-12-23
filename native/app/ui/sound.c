@@ -50,7 +50,9 @@ static void echo(float *o, int n, float delay, float g)
 
 static float *make(int which, int *frames)
 {
-    static const float k_len[SND_COUNT] = {0.16f, 0.42f, 0.30f, 0.20f, 0.36f, 1.1f};
+    /* a launch's as long as its picture breaking (GO_OUT, dash.c): all of it
+     * heard before the game starts; the way back's as long, the same backwards */
+    static const float k_len[SND_COUNT] = {0.16f, 0.42f, 0.30f, 0.20f, 0.36f, 1.1f, 1.1f};
     const int n = (int)(k_len[which] * RATE);
     float *o = calloc((size_t)n * 2, sizeof(float));
     switch (which) {
@@ -78,7 +80,8 @@ static float *make(int which, int *frames)
         tone(o, n, 0.12f, 180, 170, 0.14f, 8);
         break;
     case SND_LAUNCH: {
-        /* a rising whoosh: noise through a sweeping one-pole low-pass, and a chord */
+        /* a rising whoosh: noise through a sweeping one-pole low-pass, and a
+         * chord */
         uint32_t r = 12345;
         float lp = 0;
         for (int i = 0; i < n; i++) {
@@ -94,6 +97,25 @@ static float *make(int which, int *frames)
         tone(o, n, 0.25f, 440, 880, 0.08f, 3);
         tone(o, n, 0.35f, 660, 1320, 0.07f, 3);
         echo(o, n, 0.11f, 0.35f);
+        /* faded out over its last 60 ms: nothing cut off as the game starts */
+        const int fade = (int)(0.06f * RATE);
+        for (int i = n - fade; i < n; i++) {
+            const float g = (float)(n - i) / fade;
+            o[i * 2] *= g;
+            o[i * 2 + 1] *= g;
+        }
+        break;
+    }
+    case SND_RETURN: {
+        /* back from a game: the launch's sound backwards, as its picture
+         * comes together again */
+        int m = 0;
+        float *l = make(SND_LAUNCH, &m);
+        for (int i = 0; l && i < n && i < m; i++) {
+            o[i * 2] = l[(m - 1 - i) * 2];
+            o[i * 2 + 1] = l[(m - 1 - i) * 2 + 1];
+        }
+        free(l);
         break;
     }
     }
@@ -175,6 +197,23 @@ void snd_play(int which)
     SDL_ClearAudioStream(S.st);
     SDL_PutAudioStreamData(S.st, S.buf[which], S.len[which] * 2 * (int)sizeof(float));
 #endif
+}
+
+void snd_finish(int max_ms)
+{
+#ifdef XBASED_UWP
+    SDL_AudioStream *st = (SDL_AudioStream *)SDL_GetAtomicPointer((void **)&S.st);
+#else
+    SDL_AudioStream *st = S.st;
+#endif
+    if (!st || SDL_GetAudioStreamQueued(st) <= 0) {
+        return;
+    }
+    const Uint64 end = SDL_GetTicks() + (Uint64)max_ms;
+    while (SDL_GetAudioStreamQueued(st) > 0 && SDL_GetTicks() < end) {
+        SDL_Delay(4);
+    }
+    SDL_Delay(20);      /* its last piece, in the device's buffer */
 }
 
 void snd_shutdown(void)

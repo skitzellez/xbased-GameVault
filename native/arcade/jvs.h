@@ -18,6 +18,8 @@ struct NcArcGame;
 /* The board as the machine starts: no address, no coins. game: the
  * cabinet's (its controls), NULL unknown. */
 void nc_jvs_start(const struct NcArcGame *game);
+/* the run ended: no game's I/O (chihiro.c nc_arc_end) */
+void nc_jvs_end(void);
 /* Every board on the bus has its address (the sense line). */
 bool nc_jvs_addressed(void);
 /* One packet the host sent to dest (0xFF: all), its commands (n bytes,

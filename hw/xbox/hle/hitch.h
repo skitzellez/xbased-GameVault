@@ -110,6 +110,8 @@ void hle_hitch_pb_swap(uint32_t id);
 /* The emulation paused (the host's): no hang while it is, and the window it
  * falls in isn't measured (its next swap closes it). */
 void hle_hitch_pause(void);
+/* The run's end (nc_hle_end): the monitor as at its start */
+void hle_hitch_end(void);
 /* a frame's stages (any thread): the display slot written, GPU done, made
  * the front image at a vblank, picked up by the UI; the guest flipped to
  * it (its vblank handler, or a display start) */

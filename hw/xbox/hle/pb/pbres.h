@@ -15,6 +15,8 @@ uint32_t hle_draw_arena_alloc16(uint32_t len, uint8_t **ptr);
 /* A draw's arena space from its first block to its command (on), then (off)
  * that space tagged with the submission the draw went out in */
 void hle_draw_arena_hold(bool on);
+/* The run's end: no draw held */
+void hle_res_end(void);
 /* The texels of header words h5 (P8: palette pal, npal entries) defined as
  * object id's image (HLE_OP_TEX); id, or 0 if they can't be. *bytes: the
  * span of guest memory they came from. */
@@ -34,11 +36,9 @@ uint32_t hle_draw_overlay_upload(const uint32_t h5[5], uint32_t *w, uint32_t *h)
 #define HLE_PT_QUADLIST_EDGES  11u
 #define HLE_PT_QUADSTRIP_EDGES 12u
 uint32_t hle_draw_prim_topology(uint32_t pt);
-#ifdef XBASED_DOZEN
 /* pt's indices are made anew (hle_draw_prim_indices): quads, line loops,
  * outlines, and fans as lists under HLE_QUIRK_FAN_LISTS */
 bool hle_draw_prim_converted(uint32_t pt);
-#endif
 uint32_t hle_draw_prim_count(uint32_t pt, uint32_t n);
 void hle_draw_prim_indices(uint32_t pt, const uint16_t *in, uint32_t n, uint32_t base,
                            uint16_t *out);

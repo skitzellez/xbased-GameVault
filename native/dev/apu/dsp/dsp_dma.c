@@ -23,46 +23,6 @@
 #include "dsp_dma_regs.h"
 #include "dsp_state.h"
 
-#ifdef DEBUG
-
-const char *buffer_names[] = {
-    "fifo0",            /* 0x0 */
-    "fifo1",            /* 0x1 */
-    "fifo2",            /* 0x2 */
-    "fifo3",            /* 0x3 */
-    "<unknown-0x4>",    /* 0x4 */
-    "<unknown-0x5>",    /* 0x5 */
-    "<unknown-0x6>",    /* 0x6 */
-    "<unknown-0x7>",    /* 0x7 */
-    "<unknown-0x8>",    /* 0x8 */
-    "<unknown-0x9>",    /* 0x9 */
-    "<unknown-0xa>",    /* 0xA */
-    "<unknown-0xb>",    /* 0xB */
-    "<unknown-0xc>",    /* 0xC */
-    "<unknown-0xd>",    /* 0xD */
-    "scratch-circular", /* 0xE */
-    "scratch"           /* 0xF */
-};
-
-const char *format_names[] = {
-    "8 bit",         /* 0x0 */
-    "16 bit",        /* 0x1 */
-    "24 bit msb",    /* 0x2 */
-    "32 bit",        /* 0x3 */
-    "<invalid-0x4>", /* 0x4 */
-    "<invalid-0x5>", /* 0x5 */
-    "24 bit lsb",    /* 0x6 */
-    "<invalid-0x7>"  /* 0x7 */
-};
-
-const char *space_names[] = {
-    "x", /* DSP_SPACE_X, 0x0 */
-    "y", /* DSP_SPACE_Y, 0x1 */
-    "p"  /* DSP_SPACE_P, 0x2 */
-};
-
-#endif
-
 /* xbased: a run of words a transfer reads or writes, when it lies whole in
  * X RAM, the mix buffer (or its alias at X:0xc00) or Y RAM: the words
  * themselves, as dsp56k_read_memory/write_memory reach them; NULL, the word
@@ -103,7 +63,6 @@ static void scratch_circular_copy(
     int          direction)
 {
     if (*scratch_offset >= scratch_size) {
-        // fprintf(stderr, "Initial scratch offset exceeds scratch size! Wrapping\n");
         *scratch_offset = 0;
     }
 

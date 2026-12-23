@@ -8,6 +8,10 @@
 
 #define HLE_RING_BYTES (16u << 20)
 
+/* The ring and the submission count are the process's, kept on purpose:
+ * the back end's render thread reads the ring for the process's life, and
+ * the values go on from run to run (the timeline semaphore they name only
+ * moves forward). Empty between runs. */
 static HleRing g_ring;
 static uint8_t *g_ring_mem;
 static uint64_t g_value;

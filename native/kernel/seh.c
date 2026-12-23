@@ -36,6 +36,15 @@
 
 enum { CONTINUE_EXECUTION, CONTINUE_SEARCH, NESTED_EXCEPTION, COLLIDED_UNWIND };
 
+/* The exceptions logged, the first 32 of each kind: raised by the title
+ * (RtlRaiseException), and the faults it takes to its handlers. */
+static unsigned g_raise_logged, g_fault_logged;
+
+void nc_seh_end(void)
+{
+    g_raise_logged = g_fault_logged = 0;
+}
+
 /* CONTEXT, the Xbox's: FloatSave is the FXSAVE image plus Cr0NpxState; no
  * debug registers and no data segment registers. */
 #define CX_FLAGS  0x000
@@ -278,8 +287,7 @@ static uint64_t RtlRaiseException(NcKernel *k, NcFrame *f, const uint32_t *a)
     wr(k, l->rec + ER_ADDRESS, ret);
     l->reg = chain_head(k);
     k->redirected = true;
-    static unsigned s_logged;
-    if (s_logged++ < 32) {
+    if (g_raise_logged++ < 32) {
         char type[96];
         char calls[96];
         nc_kernel_frame_chain(k, f, calls, sizeof(calls));
@@ -331,8 +339,7 @@ bool nc_seh_fault(NcKernel *k, NcFrame *f, uint32_t code, uint32_t next_eip, uns
     wr(k, l->rec + ER_INFO + 4, p1);
     capture(k, f, l->ctx, next_eip, esp);
     l->reg = chain_head(k);
-    static unsigned s_logged;
-    if (s_logged++ < 32) {
+    if (g_fault_logged++ < 32) {
         char calls[96];
         nc_kernel_frame_chain(k, f, calls, sizeof(calls));
         nc_log("xbased-native", "seh: t%u takes exception %08x at %08x (%08x %08x): to its handlers | frames%s"

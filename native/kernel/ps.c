@@ -19,6 +19,7 @@
  *     PRCB at 0x28 starting with CurrentThread
  */
 #include <stdlib.h>
+#include "native/core/devenv.h"
 #include "native/kernel/kernel.h"
 
 #include <stdio.h>
@@ -293,6 +294,8 @@ void nc_ps_old_stacks(NcKernel *k)
  * 16 KiB over each of its ten threads' stacks, the stack of its last loader
  * thread (the .big archives' reader) found no page, and the loading screen
  * stayed up with every thread waiting for it (#505). */
+static unsigned g_over_logged;         /* nc_ps_over_give_back's, the first 8 */
+
 /* the bytes nc_ps_over_give_back could give back */
 uint32_t nc_ps_over_bytes(NcKernel *k)
 {
@@ -328,8 +331,7 @@ uint32_t nc_ps_over_give_back(NcKernel *k, uint32_t want)
             }
         }
     }
-    static unsigned s_logged;
-    if (freed && s_logged++ < 8) {
+    if (freed && g_over_logged++ < 8) {
         nc_log("xbased-native", "ps: no page of RAM free: the %u KiB over the threads' stacks given back (first 8 "
                "logged)", freed >> 10);
     }
@@ -386,15 +388,16 @@ NcThread *nc_ps_kernel_thread(NcKernel *k, uint32_t stack_size, int priority)
 
 /* The process quantum: KPROCESS ThreadQuantum, in thirds of a millisecond
  * (60: 20 ms; XSetProcessQuantumLength writes it). */
+static int g_quantum_over = -1;     /* debug: NC_QUANTUM_US=<us> for every thread */
+
 static uint64_t quantum_ns(NcKernel *k)
 {
-    static int over = -1;   /* debug: NC_QUANTUM_US=<us> for every thread */
-    if (over < 0) {
-        const char *e = getenv("NC_QUANTUM_US");
-        over = e ? atoi(e) : 0;
+    if (g_quantum_over < 0) {
+        const char *e = nc_devenv("NC_QUANTUM_US");
+        g_quantum_over = e ? atoi(e) : 0;
     }
-    if (over > 0) {
-        return (uint64_t)over * 1000u;
+    if (g_quantum_over > 0) {
+        return (uint64_t)g_quantum_over * 1000u;
     }
     const uint32_t q = k->kprocess ? nc_vm_rd32(k->vm, k->kprocess + KP_QUANTUM) : 0;
     return (uint64_t)(q ? q : 60) * 1000000u / 3;
@@ -610,6 +613,9 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
          * give up after a while without one. Paused meanwhile, here it
          * waits (the pause's wake brings it round). */
         nc_kernel_pause_point(k, f, true);
+        if (nc_kernel_host_stop_take(k)) {
+            return;                     /* the host ends the run (nc_kernel_stop_guest) */
+        }
         const uint64_t now = nc_ke_now_ns();
         if (!idle_since) {
             idle_since = now;
@@ -826,6 +832,12 @@ static uint64_t PsTerminateSystemThread(NcKernel *k, NcFrame *f, const uint32_t 
     nc_log("xbased-native", "ps: thread %u exits (%08x)", k->current ? k->current->id : 0, a[0]);
     nc_ps_terminate_current(k, a[0]);
     return 0;
+}
+
+void nc_ps_end(void)
+{
+    g_over_logged = 0;
+    g_quantum_over = -1;
 }
 
 void nc_ps_register(NcKernel *k)

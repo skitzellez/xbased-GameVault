@@ -1,6 +1,7 @@
 # Building xbased
 
-xbased builds with clang and CMake on Windows (MSYS2) and Linux. The third-party
+xbased builds with clang and CMake on Windows (MSYS2), Linux and macOS, and for
+Android with the NDK. The third-party
 sources are fetched at pinned versions by `tools/fetch_deps.sh` into a `deps`
 folder beside the repository:
 
@@ -14,9 +15,10 @@ folder beside the repository:
 The shader presets (the CRT filter's and the video signal's, `shaders/`) run
 through librashader, a library loaded at run time from beside the executable;
 the build copies it there from `deps/librashader`. On Windows
-`tools/fetch_deps.sh` downloads its release's DLL. No Linux build of it is
-published: `tools/fetch_deps.sh` builds it from source when Rust's `cargo` is
+`tools/fetch_deps.sh` downloads its release's DLL. No Linux or macOS build of it
+is published: `tools/fetch_deps.sh` builds it from source when Rust's `cargo` is
 installed (https://rustup.rs), and without it the build simply has no presets.
+Android's is built separately (see Android below).
 
 The executable is built from the `xbased` target and named `xbased`.
 
@@ -87,6 +89,114 @@ tools/release/package_linux.sh ../build/linux
 
 The release AppImage is built on Ubuntu 22.04, so it runs on that and newer
 distributions.
+
+## Linux (ARM64)
+
+On a 64-bit ARM Linux system the packages and commands are the same as for
+x86-64 above. The Xbox's code runs through the ARM translator
+(`native/cpu/a64`) there, and `cargo` builds librashader for it the same way.
+
+The release is cross-compiled from an x86-64 Linux with clang and lld, against
+an arm64 system's root that has the development packages above (the release
+uses Ubuntu 22.04's, made with `debootstrap --arch=arm64` and
+`qemu-user-static`):
+
+```bash
+cmake -S native -B ../build/linux-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE=native/cmake/aarch64-linux.cmake -DCMAKE_SYSROOT=/path/to/arm64-root
+cmake --build ../build/linux-arm64 --target xbased
+```
+
+librashader for it, in the source `tools/fetch_deps.sh` fetches into
+`deps/librashader-src`, with Rust's `aarch64-unknown-linux-gnu` target added
+(`rustup target add`):
+
+```bash
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--target=aarch64-linux-gnu \
+  -C link-arg=--sysroot=/path/to/arm64-root -C link-arg=-fuse-ld=lld"
+cargo run -p librashader-build-script -- --profile optimized --target aarch64-unknown-linux-gnu
+```
+
+The `librashader.so` it makes goes in `deps/librashader` before the build. With
+qemu-user and binfmt the arm64 programs run on the x86-64 machine too, slowly:
+`a64diff` (a target of its own) compares the translator with the interpreter
+on random code. The AppImage:
+
+```bash
+STRIP=llvm-strip tools/release/package_linux.sh ../build/linux-arm64 ../dist "" aarch64
+```
+
+## Mac (Apple Silicon)
+
+The Xcode command line tools (`xcode-select --install`), and CMake and Ninja
+(`brew install cmake ninja` with Homebrew). On macOS `tools/fetch_deps.sh` also
+fetches MoltenVK's release (Vulkan over Metal), checked against its SHA-256, and
+builds librashader when `cargo` is installed.
+
+```bash
+git clone https://github.com/crazyriddler/xbased
+cd xbased
+tools/fetch_deps.sh
+cmake -S native -B ../build/mac -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build ../build/mac --target xbased
+```
+
+The build is `../build/mac/xbased.app`, with MoltenVK in its Frameworks, signed ad
+hoc. It runs on macOS 13 or newer (`CMAKE_OSX_DEPLOYMENT_TARGET`). Settings, saves
+and states go to `~/Library/Application Support/xbased`. The Xbox's code runs
+through the ARM translator, as on Linux ARM64. To make the zip in `../dist`:
+
+```bash
+tools/release/package_macos.sh ../build/mac
+```
+
+## Android
+
+The app is the Gradle project in `android/`: a small Java activity over SDL3's,
+around `libmain.so`, which is the same program built with the NDK. It needs a JDK 17
+or newer, Gradle 8.14, and the Android SDK with platform `android-36`, build-tools
+36.1.0 and NDK 29.0.14206865. `tools/fetch_deps.sh` gives SDL3, whose Java side
+the app uses. Only arm64 is built: the x86-64 translator needs the guest's memory
+at address 0, which Android doesn't give an app.
+
+```bash
+ANDROID_HOME=/path/to/sdk JAVA_HOME=/path/to/jdk GRADLE=/path/to/gradle \
+  tools/release/package_android.sh
+```
+
+It builds `libmain.so` for arm64-v8a, then `../dist/xbased-<version>-android-arm64.apk`,
+and checks that its libraries are aligned for phones with 16 KB pages. The APK is
+signed with the key in `XBASED_SIGNING`, a properties file kept outside the
+repository with `storeFile`, `storePassword`, `keyAlias` and `keyPassword`.
+Without it the APK gets the debug key, which is only for tests.
+
+To keep the password out of any file, build with the debug key and sign the APK
+afterwards with apksigner, which asks for the password and replaces the debug
+signature. The libraries keep their 16 KB alignment, and `zipalign -c -P 16 4`
+confirms it.
+
+```bash
+java -jar $ANDROID_HOME/build-tools/36.1.0/lib/apksigner.jar sign --ks release.p12 \
+  --ks-key-alias xbased --v1-signing-enabled false ../dist/xbased-<version>-android-arm64.apk
+```
+
+librashader goes in the APK when `deps/librashader-android/librashader.so` is
+there. It's built from the source in `deps/librashader-src` with Rust's
+`aarch64-linux-android` target added, the NDK's clang and libc++ linked in:
+
+```bash
+TC=$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin
+export CC_aarch64_linux_android=$TC/aarch64-linux-android29-clang
+export CXX_aarch64_linux_android=$TC/aarch64-linux-android29-clang++
+export AR_aarch64_linux_android=$TC/llvm-ar CXXSTDLIB_aarch64_linux_android=c++_static
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TC/aarch64-linux-android29-clang
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-lc++abi \
+  -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-soname,librashader.so"
+cargo run -p librashader-build-script -- --profile optimized --target aarch64-linux-android
+```
+
+The `librashader.so` it makes, stripped, goes in `deps/librashader-android`.
 
 ## Xbox Series X|S (Developer Mode)
 

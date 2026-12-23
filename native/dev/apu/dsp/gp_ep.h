@@ -51,6 +51,8 @@ uint64_t mcpx_apu_ep_read(void *opaque, uint32_t addr, unsigned int size);
 void mcpx_apu_ep_write(void *opaque, uint32_t addr, uint64_t val, unsigned int size);
 
 void mcpx_apu_dsp_init(MCPXAPUState *d);
+/* the run's end: the DSPs freed, the statics as before the first run */
+void mcpx_apu_dsp_end(MCPXAPUState *d);
 void mcpx_apu_update_dsp_preference(MCPXAPUState *d);
 /* xbased: the GP's output choice back to its start (an APU reset) */
 void mcpx_apu_dsp_reset_output(void);

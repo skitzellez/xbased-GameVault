@@ -30,6 +30,10 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
 #if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
 #endif
@@ -103,6 +107,7 @@ int nc_osd_level(void)
 void nc_osd_set_vcpu(pthread_t t)
 {
 #ifdef _WIN32
+    nc_thread_cpu_clock_close(g_vcpu_clk);     /* (the last run's vCPU's) */
     g_vcpu_clk = nc_thread_cpu_clock(t);
 #else
     g_vcpu_clk_ok = pthread_getcpuclockid(t, &g_vcpu_clk) == 0;
@@ -170,6 +175,13 @@ static void lows(void)
 
 void nc_osd_tick(uint64_t presented)
 {
+    /* a run's display counts its frames from 0 (hle_disp_run_end): the last
+     * run's count kept here, the next game's frames weren't counted until
+     * they passed it, 0 shown for minutes (one process since 1.4.0, #823) */
+    if (presented < g_seen) {
+        g_seen = presented;
+        g_last_ns = 0;
+    }
     if (!g_level) {
         g_seen = presented;
         return;
@@ -309,6 +321,45 @@ static void cpu_name(char *out, size_t n)
         }
         snprintf(out, n, "%s", s);
     }
+#elif defined(__APPLE__)
+    size_t len = n;
+    if (sysctlbyname("machdep.cpu.brand_string", out, &len, NULL, 0) != 0) {
+        out[0] = 0;     /* ("Apple M2 Pro") */
+    }
+#elif defined(__aarch64__) && defined(__linux__)
+    /* /proc/cpuinfo has Arm's part numbers, no names: its cores' kinds, in order */
+    static const struct {
+        unsigned part;
+        const char *name;
+    } k_parts[] = {
+        {0xd03, "Cortex-A53"}, {0xd04, "Cortex-A35"}, {0xd05, "Cortex-A55"}, {0xd07, "Cortex-A57"},
+        {0xd08, "Cortex-A72"}, {0xd09, "Cortex-A73"}, {0xd0a, "Cortex-A75"}, {0xd0b, "Cortex-A76"},
+        {0xd0d, "Cortex-A77"}, {0xd41, "Cortex-A78"}, {0xd44, "Cortex-X1"},  {0xd46, "Cortex-A510"},
+        {0xd47, "Cortex-A710"}, {0xd48, "Cortex-X2"}, {0xd4d, "Cortex-A715"}, {0xd4e, "Cortex-X3"},
+        {0xd80, "Cortex-A520"}, {0xd81, "Cortex-A720"}, {0xd82, "Cortex-X4"}, {0xd85, "Cortex-X925"},
+        {0xd87, "Cortex-A725"},
+    };
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (!f) {
+        return;
+    }
+    char line[256];
+    unsigned impl = 0, seen = 0;
+    size_t len = 0;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned v;
+        if (sscanf(line, "CPU implementer : %x", &v) == 1) {
+            impl = v;
+        } else if (sscanf(line, "CPU part : %x", &v) == 1 && impl == 0x41) {
+            for (unsigned i = 0; i < sizeof(k_parts) / sizeof(k_parts[0]); i++) {
+                if (k_parts[i].part == v && !(seen & (1u << i)) && len < n) {
+                    seen |= 1u << i;
+                    len += (size_t)snprintf(out + len, n - len, "%s%s", len ? " + " : "", k_parts[i].name);
+                }
+            }
+        }
+    }
+    fclose(f);
 #endif
 }
 
@@ -344,6 +395,13 @@ static void memory(double *used_gb, double *total_gb)
     if (GlobalMemoryStatusEx(&ms)) {
         *total_gb = (double)ms.ullTotalPhys / 1073741824.0;
     }
+#elif defined(__APPLE__)
+    mach_task_basic_info_data_t ti;
+    mach_msg_type_number_t cnt = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&ti, &cnt) == KERN_SUCCESS) {
+        *used_gb = (double)ti.resident_size / 1073741824.0;
+    }
+    *total_gb = (double)nc_mem_total() / 1073741824.0;
 #else
     FILE *f = fopen("/proc/self/statm", "r");
     if (f) {

@@ -38,6 +38,13 @@ int64_t hle_present_subframes_at(void);
  * goes or changes size), waiting for one: the panel's pace. *w, *h: the
  * window's size. false: nothing to draw into (the HLE GPU not up yet, no
  * window): skip this refresh, no frame or end. */
+/* What hle_present_begin does before the frame (the presenter set up, the
+ * window's surface and swapchain made), ahead of the first one: on a thread
+ * of its own while the caller makes that frame (#831: the driver took 190 ms
+ * for the swapchain). Nothing else presents meanwhile. */
+bool hle_present_prepare(HleWindow *win);
+/* Its shaders compiled ahead, beside the device's making (any thread, once) */
+void hle_present_warm(void);
 bool hle_present_begin(HleWindow *win, uint32_t *w, uint32_t *h);
 /* frame: the front frame, held until a newer one is taken; its size, false
  * when there is none yet. */
@@ -50,9 +57,13 @@ bool hle_present_frame(uint32_t *w, uint32_t *h);
  * resolution times it first (1, 2, 4; 0 none). key: what
  * hle_present_unchanged compares next. */
 void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, int down, uint64_t key);
-/* The 2D smoothing (#582) on or off (the setting, on unless set; #657): it
- * costs the GPU most at high render scales. */
-void hle_present_set_smooth2d(bool on);
+/* Whether the presents go by the display's vsyncs (a fixed rate the vblank is
+ * locked to), not as the frames come: what hle_present_end waits for. */
+void hle_present_by_vsync(bool on);
+/* Whether the 2D draws smooth (#582, shader/ff.h HLE_TEX_SMOOTH2D): always,
+ * where the picture is scaled up bilinearly or by FSR, as of the last
+ * present (no setting: it costs next to nothing). */
+bool hle_present_smooth2d(void);
 
 /* A picture of the next refresh that goes through, as the window shows it,
  * written to path (a BMP) on the window's thread. */
@@ -66,6 +77,9 @@ int hle_present_shot_end(const char *path, char *why, size_t n);
 /* The CRT filter on the window's picture: 0 none, 1 soft scanlines, 2 a
  * TV, 3 an arcade monitor (any thread; the next refresh). */
 void hle_present_set_crt(int kind);
+/* Its look (#805): scanlines and the mask's strength (0-1), the tube's
+ * curvature (0-0.1) and its darker corners (0-1). */
+void hle_present_set_crt_look(const float look[4]);
 /* RetroArch slang presets (.slangp paths, NULL or "" none) on the window's
  * picture (vk/slang.h): sig the video signal's (a composite, S-Video or RF
  * look, at the console's lines), crt the tube's, which scales the picture
@@ -73,6 +87,10 @@ void hle_present_set_crt(int kind);
  * filter then aren't used). Any thread: built on a thread of their own,
  * the picture as before until they're ready. */
 void hle_present_set_presets(const char *sig, const char *crt);
+/* Their parameters set apart from the presets' own values (#805):
+ * "name=value;..." each (NULL or "" none), at the next refresh, the
+ * parameters left out back at the presets' own. */
+void hle_present_set_preset_params(const char *sig, const char *crt);
 /* The presets' state: 1 every one asked for running, 0 still being built
  * (or none asked for), -1 one couldn't be (why: its reason; the picture
  * without it). seq: bumped at each new outcome, for whoever tells it. */
@@ -98,33 +116,22 @@ struct HleCalib;
 void hle_present_set_calib(const struct HleCalib *c);
 /* Fast forward on (#404): a >> in the picture's top right corner. */
 void hle_present_set_ff(bool on);
-/* Windows: the pictures drawn for the game's frame (vk/share.h, token: its
- * block's) instead of the window's own swapchain, from the next refresh;
- * hle_present_remote, once they are. */
-void hle_present_set_remote(const char *token);
-bool hle_present_remote(void);
-/* 1 drawing for the frame, -1 it can't (the window's own swapchain), 0 not known yet */
-int hle_present_remote_state(void);
-/* the frame's word on why it can't present (empty: none) */
-const char *hle_present_remote_why(void);
-/* the frame's client area (pixels), its pointer shown or not, its mouse's
- * events since *at (HleShareMouse each, n at most) */
-void hle_present_remote_size(uint32_t *w, uint32_t *h);
-void hle_present_remote_cursor(bool shown);
-/* the run holds the mouse (the frame hides it, keeps it in the window and
- * sends its moves raw), or lets it go */
-void hle_present_remote_grab(bool on);
-uint32_t hle_present_remote_mouse(void *out, uint32_t n, int64_t *at);
 /* The picture's pass cut to its middle cx by cy (clip space half sizes, 1:
  * the whole window): the frame grown past its place shows no more of it. */
 void hle_present_set_clip(float cx, float cy);
 /* ... and how much overscan and the crop grow it, each axis (integer scaling
  * sizes the part in sight) */
 void hle_present_set_growth(float kx, float ky);
+/* ... and how far it moves over for a crop more on one side than the other:
+ * dx (dy) of its half width (height) to the left (up), its place staying
+ * where it is */
+void hle_present_set_shift(float dx, float dy);
 /* Where the last refresh put the whole frame: x0, y0, x1, y1 in clip space
  * (-1 the window's left and top edges, 1 its right and bottom), the parts
  * overscan or the crop hide past its place included. The window's thread. */
 void hle_present_frame_rect(float r[4]);
+/* The half of it in sight each way (overscan and the crop hide the rest) */
+void hle_present_frame_clip(float *x, float *y);
 
 /* The overlay: the front end's interface composited over the picture by the
  * presenter itself (the in-game menu, the transitions, notices), so the
@@ -141,6 +148,12 @@ typedef struct HleOvCmd {
     uint32_t blend;             /* HLE_OV_BLEND, _ADD, _PREMUL */
     int32_t clip[4];            /* x, y, w, h in window pixels; w 0: none */
     uint32_t first, count;      /* vertices (three a triangle) */
+    /* drawn into: 0 the window, else a texture of hle_ov_tex_new's (a layer
+     * of the interface's), in its own pixels. A target's commands are drawn
+     * before the window's, the target cleared to transparent at its first
+     * (one of count 0 only clears it), targets in the order their commands
+     * first come; one no command names keeps what it had. */
+    uint32_t target;
 } HleOvCmd;
 enum { HLE_OV_BLEND, HLE_OV_ADD, HLE_OV_PREMUL };
 /* the picture as the window would show it this refresh (letterboxed, its
@@ -157,12 +170,14 @@ uint32_t hle_ov_tex_new(uint32_t w, uint32_t h);
  * uploaded with the next refresh. */
 void hle_ov_tex_put(uint32_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void *rgba, uint32_t stride);
 void hle_ov_tex_free(uint32_t id);
+/* A copy of the picture the window shows now (the game's frame as last
+ * presented, without the overlay) in a new texture of the overlay's, *w x
+ * *h, freed with hle_ov_tex_free; 0 with none (no presenter, nothing shown
+ * yet). The app's thread, between presents. */
+uint32_t hle_ov_tex_from_screen(uint32_t *w, uint32_t *h);
 /* The overlay of the refreshes from the next one (copied), flags HLE_OV_*;
  * nc 0: none. While one is set every refresh is drawn. */
 void hle_present_set_overlay(const HleOvVert *v, uint32_t nv, const HleOvCmd *c, uint32_t nc, uint32_t flags);
-/* Refreshes presented since the start (one went through: the window shows
- * the presenter's). */
-uint64_t hle_present_count(void);
 /* The overlay can be drawn (the presenter and its window up, its pipelines
  * made): on the window's thread. */
 bool hle_ov_ready(void);

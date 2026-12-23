@@ -46,11 +46,16 @@ typedef struct HleGplDesc {
     bool have_only;                 /* the two shader parts as the tables hold them, built:
                                        HLE_PB_COMPILE when either is not (vk/draw.c's
                                        interpreter pipelines, linked at a draw) */
+    bool own;                       /* the interpreters': their parts kept from run to run, built
+                                       by their own caches (pcache.h hle_pcache_own) */
 } HleGplDesc;
 
 /* The device links libraries (caps.gpl with dynamic vertex input and extended
  * dynamic state) and XBASED_HLE_GPL is not 0. */
 bool hle_gpl_on(void);
+/* The run's end (the device idle, no builds but the interpreters'): every
+ * part let go of but theirs */
+void hle_gpl_run_end(void);
 /* The pipeline from its parts, those missing built (cache_only: from the
  * caches only, HLE_PB_COMPILE when one would compile); *built_ms: the time
  * spent building parts. Any thread; side (the render thread's builds only,

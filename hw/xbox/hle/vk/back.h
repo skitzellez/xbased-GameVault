@@ -8,15 +8,28 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Vulkan device (floor), arena, ring, timeline, threads. 0 = ok; negative:
- * no usable device (the title can't run). */
+/* Once a process: Vulkan device (floor), arena, ring, timeline, threads,
+ * the presenter's readiness. 0 = ok; negative: no usable device (the title
+ * can't run, g_hle_unavailable says why), the same answer each time. */
+int hle_back_init(void);
+/* A run's title (once a run, before its decoder): hle_back_init if not yet,
+ * the options read again, the title's caches and prebuild. */
 int hle_back_start(void);
+/* The app's first screen up, no run: what every title draws by (the
+ * interpreters of new shaders) built in the background. */
+void hle_back_warm(void);
+/* The run's end, the app's thread once the decoder is gone (nc_hle_stop):
+ * what the run recorded submitted and waited for, its landings and reports
+ * written to guest memory; nothing of it runs on the GPU after. */
+void hle_back_run_stop(void);
+/* ... then (nc_hle_end): the run's objects let go of on the render thread,
+ * the title's caches written, the front picture kept on screen. */
+void hle_back_run_end(void);
 /* Whether a draw may join strips with primitive restart (HleCmdDraw.restart). */
 bool hle_back_restart_ok(void);
 /* A brief low-power wait (~20 us at most) for a store that changes *p from
  * seen: MONITORX/MWAITX, UMONITOR/UMWAIT or PAUSE. */
 void hle_wait_line(const volatile uint32_t *p, uint32_t seen);
-bool hle_back_running(void);
 /* The process about to end: the pipeline record and cache written (any thread). */
 void hle_back_save_caches(void);
 void hle_back_kick(void);
@@ -67,14 +80,12 @@ bool hle_tl_land_note(uint64_t value, HleLandDone done, uint32_t token);
 void hle_tl_land_freed(uint32_t pa, uint32_t len);
 
 typedef struct HleBackStats {
-    uint64_t cmds, clears, passes, submits, swaps, readbacks, draws;
-    uint64_t ring_hw;
+    uint64_t cmds, clears, submits, swaps, draws;
     uint64_t readback_skips;        /* READBACKs not performed (format/zero-copy) */
-    uint64_t copies, copy_skips;    /* CopyRects performed / not (vk/back.c cmd_copy) */
-    uint64_t uploads, upload_skips; /* guest texels into surfaces / not (cmd_upload) */
-    uint64_t zreads, zread_skips;   /* depth buffers read as colour / not (vk/zread.c) */
+    uint64_t copy_skips;            /* CopyRects not performed (vk/back.c cmd_copy) */
+    uint64_t upload_skips;          /* guest texels into surfaces not (cmd_upload) */
+    uint64_t zread_skips;           /* depth buffers read as colour not (vk/zread.c) */
     uint64_t nopass;                /* draws dropped: neither target nor depth buffer usable */
-    uint32_t last_color, last_rt;   /* last colour clear of the presented surface (M2) */
 } HleBackStats;
 void hle_back_draw_diag(void);      /* logs the draw-feature counters */
 

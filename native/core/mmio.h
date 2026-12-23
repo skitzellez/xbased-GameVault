@@ -50,6 +50,15 @@ bool nc_ram_fault_reads(const siginfo_t *info, void *ucontext);
  * lets the access run on its own). */
 bool nc_ram_emulate(NcVm *vm, const siginfo_t *info, void *ucontext,
                     void (*stored)(uint32_t pa, uint32_t n));
+#if defined(__aarch64__)
+/* Host pages larger than the guest's (vm.c): a fault a neighbouring guest
+ * page's protection made, the access made by the host. 1 made; 2 the fault
+ * is the guest page at *real's own, handled as if there; 0 neither. And how
+ * many so far. */
+int nc_vm_grp_fault(NcVm *vm, const siginfo_t *info, void *ucontext, void (*stored)(uint32_t pa, uint32_t n),
+                    uint32_t *real);
+extern uint64_t g_nc_grp_faults;
+#endif
 
 /* Writes the busiest MMIO sites to fd. */
 void nc_mmio_dump_stats(int fd);
@@ -65,6 +74,8 @@ bool nc_mmio_retry(void);
 bool nc_mmio_take_retry(void);
 /* Accesses emulated so far. */
 uint64_t nc_mmio_total(void);
+/* The run ended (nc_dev_end): no device registered, the counts at 0. */
+void nc_mmio_end(void);
 /* Host faults the core handled, by kind (core.c nc_core_fault; each costs an
  * exception): guest stores to pages write tracking cleaned, device registers
  * reached by a fault (not yet hooked sites). */

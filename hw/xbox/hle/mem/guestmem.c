@@ -15,6 +15,12 @@ void hle_guestmem_init(uint8_t *ram, uint64_t size, uint64_t ram_addr_base)
     g_ram_addr_base = ram_addr_base;
 }
 
+/* The run's end: no guest memory (the core's goes after, nc_vm_end) */
+void hle_guestmem_end(void)
+{
+    hle_guestmem_init(NULL, 0, 0);
+}
+
 /* The memory backed past what is reachable (the core's hidden memory): what
  * the tracking tables are made for; reachable once hle_guestmem_grow says */
 void hle_guestmem_reserve(uint64_t size)

@@ -21,6 +21,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -426,6 +427,12 @@ static bool fd_path_os(int fd, char *out, size_t cap)
         s += 4;
     }
     snprintf(out, cap, "%s", s);
+#elif defined(__APPLE__)
+    char p[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, p) != 0) {
+        return false;
+    }
+    snprintf(out, cap, "%s", p);
 #else
     char link[64];
     snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
@@ -807,13 +814,7 @@ bool nc_fold_xbe_path(const char *path, char *out, size_t cap)
     NcChihiroBootId id;
     if (S_ISDIR(st.st_mode) && nc_chihiro_bootid_file(path, &id)) {
         /* a Chihiro game's folder: the program its boot.id names */
-        const size_t n = strlen(path);
-        const bool sep = n && (path[n - 1] == '/' || path[n - 1] == '\\');
-        snprintf(p, sizeof(p), "%s%s%s", path, sep ? "" : "/", id.exe[0] == '\\' ? id.exe + 1 : id.exe);
-        for (char *c = p + n; *c; c++) {
-            *c = *c == '\\' ? '/' : *c;
-        }
-        if (stat(p, &st) || S_ISDIR(st.st_mode)) {
+        if (!nc_arc_path(path, id.exe, p, sizeof(p)) || stat(p, &st) || S_ISDIR(st.st_mode)) {
             return false;
         }
     } else if (S_ISDIR(st.st_mode)) {

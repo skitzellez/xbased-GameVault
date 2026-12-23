@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef O_BINARY
@@ -133,11 +134,14 @@ static void free_play(Board *b)
  * mode's data clear) in the game's own copy too, found by its bytes. */
 #define WHEEL_REST 0x8000
 
-static void wheel_rest(Board *b, bool made)
+/* The game's settings file in the 8051 memory, whole (its byte sum right):
+ * the settings, their offset in the memory in *at and their size in *size;
+ * NULL with none, or one not whole yet. */
+static uint8_t *game_settings(Board *b, uint32_t *at, uint32_t *size)
 {
     const NcChihiroBootId *id = nc_chihiro_game();
-    if (!b->wheel_rest || !id) {
-        return;
+    if (!id) {
+        return NULL;
     }
     char name[8];
     memcpy(name, id->game_id, 4);
@@ -147,38 +151,96 @@ static void wheel_rest(Board *b, bool made)
         if (memcmp(m + a, name, 8)) {
             continue;
         }
-        const uint32_t size = (nc_rd32(m + a + 8) & 0xFFFF) * 4u;
+        const uint32_t n = (nc_rd32(m + a + 8) & 0xFFFF) * 4u;
         uint8_t *s = m + a + 12;
-        if (size < 10 || size > 0x10000 - (a + 12)) {
-            return;
+        if (n < 10 || n > 0x10000 - (a + 12)) {
+            return NULL;
         }
         uint32_t sum = 0;
-        for (uint32_t i = 4; i < size; i++) {
+        for (uint32_t i = 4; i < n; i++) {
             sum += s[i];
         }
-        if (nc_rd32(s) != sum || nc_rd16(s + 4) != 0) {
-            return;     /* not whole yet, or calibrated */
+        if (nc_rd32(s) != sum) {
+            return NULL;
         }
-        const uint32_t now = sum + (WHEEL_REST & 0xFF) + (WHEEL_REST >> 8);
-        int copies = 0;
-        if (made && b->vm) {
-            /* the game's copy, and any other the library kept, as written */
-            uint8_t *r = b->vm->phys;
-            for (uint32_t pa = 0; pa + size <= b->vm->ram_size; pa += 4) {
-                if (nc_rd32(r + pa) == sum && !memcmp(r + pa, s, size)) {
-                    nc_wr16(r + pa + 4, WHEEL_REST);
-                    nc_wr32(r + pa, now);
-                    hle_host_mem_set_dirty(pa, 6);
-                    copies++;
-                }
+        *at = a + 12;
+        *size = n;
+        return s;
+    }
+    return NULL;
+}
+
+static void wheel_rest(Board *b, bool made)
+{
+    uint32_t at, size;
+    uint8_t *s = b->wheel_rest ? game_settings(b, &at, &size) : NULL;
+    if (!s || nc_rd16(s + 4) != 0) {
+        return;         /* not whole yet, or calibrated */
+    }
+    const uint32_t sum = nc_rd32(s);
+    const uint32_t now = sum + (WHEEL_REST & 0xFF) + (WHEEL_REST >> 8);
+    int copies = 0;
+    if (made && b->vm) {
+        /* the game's copy, and any other the library kept, as written */
+        uint8_t *r = b->vm->phys;
+        for (uint32_t pa = 0; pa + size <= b->vm->ram_size; pa += 4) {
+            if (nc_rd32(r + pa) == sum && !memcmp(r + pa, s, size)) {
+                nc_wr16(r + pa + 4, WHEEL_REST);
+                nc_wr32(r + pa, now);
+                hle_host_mem_set_dirty(pa, 6);
+                copies++;
             }
         }
-        nc_wr16(s + 4, WHEEL_REST);
-        nc_wr32(s, now);
-        nv_wrote(b, NV_MEM + a + 12, 6);
-        nc_log("xbased-arcade", "base board: the wheel's rest kept as its center (%d copies in memory)", copies);
+    }
+    nc_wr16(s + 4, WHEEL_REST);
+    nc_wr32(s, now);
+    nv_wrote(b, NV_MEM + at, 6);
+    nc_log("xbased-arcade", "base board: the wheel's rest kept as its center (%d copies in memory)", copies);
+}
+
+/* The Maximum Tunes want their card reader's heads cleaned a few days after
+ * the last time: past that, every boot stops at "Please clean the card R/W"
+ * until the operator runs the cleaning in the test mode (Card Test, a
+ * cleaning card through the slot). Their settings keep the day the count
+ * began (16 bits each: the year, the month, the day; then a 0 and a 1):
+ * Maximum Tune's at 0x90, Maximum Tune 2's at 0xF4. Nine days after their
+ * first boot Maximum Tune 1 and 2 Export stopped there; with that day moved
+ * to today they started past it, as after a cleaning. Our reader has no
+ * heads to get dirty: the day is the console clock's today as the game
+ * starts. */
+static void card_day(Board *b)
+{
+    const NcChihiroBootId *id = nc_chihiro_game();
+    const uint32_t off = !b->wheel_rest || !id ? 0 : !memcmp(id->game_id, "SBHQ", 4) ? 0x90
+                                                   : !memcmp(id->game_id, "SBKD", 4) ? 0xF4 : 0;
+    uint32_t at, size;
+    uint8_t *s = off ? game_settings(b, &at, &size) : NULL;
+    if (!s || off + 8 > size) {
         return;
     }
+    uint8_t *d = s + off;
+    const unsigned y = nc_rd16(d), mo = nc_rd16(d + 2), dy = nc_rd16(d + 4);
+    if (y < 2000 || y > 2199 || mo < 1 || mo > 12 || dy < 1 || dy > 31 || d[6] != 0 || d[7] != 1) {
+        return;         /* not one: the game makes it as it starts */
+    }
+    const time_t t = (time_t)(nc_ke_system_time() / 10000000u) - (time_t)11644473600ll;
+    struct tm tm;
+    if (!gmtime_r(&t, &tm) || tm.tm_year + 1900 < 2001 ||
+        (tm.tm_year + 1900 == (int)y && tm.tm_mon + 1 == (int)mo && tm.tm_mday == (int)dy)) {
+        return;
+    }
+    nc_wr16(d, (uint16_t)(tm.tm_year + 1900));
+    nc_wr16(d + 2, (uint16_t)(tm.tm_mon + 1));
+    nc_wr16(d + 4, (uint16_t)tm.tm_mday);
+    uint32_t sum = 0;
+    for (uint32_t i = 4; i < size; i++) {
+        sum += s[i];
+    }
+    nc_wr32(s, sum);
+    nv_wrote(b, NV_MEM + at, 4);
+    nv_wrote(b, NV_MEM + at + off, 6);
+    nc_log("xbased-arcade", "base board: the card reader's cleaning count from %04u-%02u-%02u now from today", y, mo,
+           dy);
 }
 
 /* The board's identity in its first EEPROM, as the factory left it (MAME's
@@ -191,14 +253,26 @@ static void wheel_rest(Board *b, bool made)
 static void board_id(Board *b)
 {
     uint8_t *e = b->nv + NV_EEPROM1 + BOARD_ID;
-    for (int i = 0; i < 0x20; i++) {
-        if (e[i]) {
-            return;
-        }
+    bool empty = true;
+    for (int i = 0; i < 0x20 && empty; i++) {
+        empty = !e[i];
     }
-    memset(e, 0xFF, 0x20);
-    e[0] = 0x01, e[1] = 0xFE;
-    memcpy(e + 0x10, "AAEE-01A21000416", 16);
+    if (empty) {
+        memset(e, 0xFF, 0x20);
+        memcpy(e + 0x10, "AAEE-01A21000416", 16);
+    }
+    /* its first byte the board's region and the next its complement: 1
+     * Japan, 2 USA, 3 Export, kept in the board and set by no game's test menu.
+     * A disc's boot.id allows the regions by their bit (1 << region): Sega
+     * Golf 2006 and OutRun 2 SP, both only for Japan, 0x02. The games take
+     * their language from it: Ghost Squad's texts in English on an Export
+     * board, Japanese on a Japanese one (#750), and The House of the Dead 3
+     * offers its five languages in its game assignments only at 3; 4, as it
+     * was, it took for a USA board (#771) */
+    const char *r = getenv("NC_ARC_REGION");
+    e[0] = r && !strcmp(r, "us") ? 0x02 : r && !strcmp(r, "export") ? 0x03 : 0x01;
+    e[1] = (uint8_t)~e[0];
+    nc_log("xbased-arcade", "board region: %s", e[0] == 3 ? "Export" : e[0] == 2 ? "USA" : "Japan");
 }
 
 /* The game's settings from its file, none (zeros) the first time */
@@ -221,6 +295,7 @@ static void nv_load(Board *b)
     }
     free_play(b);
     wheel_rest(b, false);
+    card_day(b);
 }
 
 /* n bytes the game wrote at off: to the file too */
@@ -765,6 +840,19 @@ NcUsbDev *nc_baseboard_serial_new(void)
         g_serial_board = d->opaque;
     }
     return d;
+}
+
+/* The run ended (chihiro.c nc_arc_end, OHCI's devices let go of): both
+ * boards freed (their settings written as the game wrote them), the motor
+ * board's and the wheel's last values as before the first run. */
+void nc_baseboard_end(void)
+{
+    free(g_jvs_board);
+    g_jvs_board = NULL;
+    free(g_serial_board);
+    g_serial_board = NULL;
+    g_drive_spring = g_drive_center = 0;
+    g_wheel_torque = INT_MIN;
 }
 
 NcBoard *nc_baseboard_state(int which)

@@ -10,6 +10,7 @@
  * gives each track's first sector.
  */
 #include "native/arcade/gdrom.h"
+#include "native/arcade/chihiro.h"
 #include "native/core/chd_image.h"
 #include "native/core/nc.h"
 
@@ -113,11 +114,10 @@ bool nc_gdrom_read(NcGdrom *g, uint32_t lba, uint32_t count, void *buf)
 
 static int open_beside(const char *list, const char *name)
 {
-    char p[1200];
+    char dir[1200], p[1200];
     const char *s1 = strrchr(list, '/'), *s2 = strrchr(list, '\\'), *sl = s1 > s2 ? s1 : s2;
-    const int dl = sl ? (int)(sl - list + 1) : 0;
-    snprintf(p, sizeof(p), "%.*s%s", dl, list, name);
-    return open(p, O_RDONLY | O_BINARY);
+    snprintf(dir, sizeof(dir), "%.*s", sl ? (int)(sl - list + 1) : 1, sl ? list : ".");
+    return nc_arc_path(dir, name, p, sizeof(p)) ? open(p, O_RDONLY | O_BINARY) : -1;
 }
 
 static uint64_t file_size(int fd)
@@ -269,7 +269,11 @@ static void field(char *out, size_t n, const uint8_t *p, size_t len)
         out[k++] = p[i] >= 32 && p[i] < 127 ? (char)p[i] : ' ';
     }
     out[k] = 0;
-    snprintf(out, n, "%s", trim(out));
+    /* moved, not printed: an snprintf from inside its own buffer is
+     * undefined, and glibc's left it empty, so on Linux every GD-ROM had
+     * no serial and the library took it for another machine's disc (#792) */
+    const char *t = trim(out);
+    memmove(out, t, strlen(t) + 1);
 }
 
 /* the area's header (a Dreamcast's IP.BIN's) and its ISO 9660 root */

@@ -14,10 +14,17 @@
  */
 #include <stdlib.h>
 #include "native/kernel/kernel.h"
+#include "native/core/devenv.h"
+#include "native/core/waitline.h"
+#include "native/cpu/spin.h"
 #include "hw/xbox/hle/host.h"
 
 #include <pthread.h>
 #include <time.h>
+
+#ifdef __APPLE__
+#define wait(...) ke_wait(__VA_ARGS__)  /* (Darwin's stdlib.h declares a wait() of its own) */
+#endif
 
 enum {
     OBJ_NOTIFICATION_EVENT = 0,
@@ -63,15 +70,19 @@ static int64_t g_clock_ms;      /* nc_kernel_set_clock */
  * (nc_ke_update_time follows each), and so does a tick of the coarse clock,
  * which bounds a blocking wait this misses to one tick (4 ms). Other threads
  * read the clock. */
-static pthread_t g_entry_thread;
+static uintptr_t g_entry_thread;     /* nc_thread_token's */
 static bool g_entry;
 static uint64_t g_entry_ns, g_entry_coarse;
 
 static uint64_t coarse_ns(void)
 {
+#ifdef _WIN32
+    return nc_coarse_ns();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 /* The emulation paused (nc_kernel_pause_point), or the guest's CPU held by
@@ -85,9 +96,13 @@ static uint64_t g_tstill_raw, g_off;
 
 static uint64_t raw_ns(void)
 {
+#ifdef _WIN32
+    return nc_monotonic_ns();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 /* The time's state, read whole with the host's time: whether it stands
@@ -226,7 +241,7 @@ uint64_t nc_ke_host_ns(uint64_t guest_ns)
 uint64_t nc_ke_now_ns(void)
 {
     const bool mine = __atomic_load_n(&g_entry, __ATOMIC_RELAXED) &&
-                      pthread_equal(pthread_self(), g_entry_thread);
+                      nc_thread_token() == g_entry_thread;
     if (mine && g_entry_ns && coarse_ns() == g_entry_coarse) {
         return g_entry_ns;
     }
@@ -240,7 +255,7 @@ uint64_t nc_ke_now_ns(void)
 
 void nc_ke_time_enter(void)
 {
-    g_entry_thread = pthread_self();
+    g_entry_thread = nc_thread_token();
     g_entry_ns = 0;
     __atomic_store_n(&g_entry, true, __ATOMIC_RELAXED);
 }
@@ -314,23 +329,24 @@ uint64_t nc_ke_published_ns(void)
 /* KeTickCount, KeInterruptTime and KeSystemTime at t (100 ns since boot):
  * only ever forward, whichever clock they came from. */
 static uint64_t g_times_t;
+/* where they are (the kernel's data exports), looked up at the run's first write */
+static uint32_t g_tick_va, g_interrupt_va, g_system_va;
 
 static void write_times(NcKernel *k, uint64_t t)
 {
-    static uint32_t tick, interrupt, system;
-    if (!tick) {
-        tick = data_va(k, "KeTickCount");
-        interrupt = data_va(k, "KeInterruptTime");
-        system = data_va(k, "KeSystemTime");
+    if (!g_tick_va) {
+        g_tick_va = data_va(k, "KeTickCount");
+        g_interrupt_va = data_va(k, "KeInterruptTime");
+        g_system_va = data_va(k, "KeSystemTime");
     }
     if (t < g_times_t) {
         t = g_times_t;
     }
     g_times_t = t;
     __atomic_store_n(&g_refreshes, g_refreshes + 1, __ATOMIC_RELAXED);  /* the guest's thread */
-    nc_vm_wr32(k->vm, tick, (uint32_t)(t / 10000u));
-    wr_ksystem_time(k->vm, interrupt, t);
-    wr_ksystem_time(k->vm, system, BOOT_FILETIME + g_time_offset + t);
+    nc_vm_wr32(k->vm, g_tick_va, (uint32_t)(t / 10000u));
+    wr_ksystem_time(k->vm, g_interrupt_va, t);
+    wr_ksystem_time(k->vm, g_system_va, BOOT_FILETIME + g_time_offset + t);
 }
 
 void nc_ke_update_time(NcKernel *k)
@@ -454,14 +470,15 @@ static void take(NcKernel *k, const NcThread *t, const NcWait *w, int idx)
  * than it has. Without it a thread woken at the priority of one spinning
  * waited out the spinner's quantum: Nightfire's main loop polls a counter
  * its worker advances, and the worker ran 20 ms late every few frames. */
+static int g_boost_on = -1;     /* debug: NC_BOOST=0, none (comparisons) */
+
 static void boost(NcThread *t, int inc)
 {
-    static int on = -1;     /* debug: NC_BOOST=0, none (comparisons) */
-    if (on < 0) {
-        const char *e = getenv("NC_BOOST");
-        on = !e || atoi(e) != 0;
+    if (g_boost_on < 0) {
+        const char *e = nc_devenv("NC_BOOST");
+        g_boost_on = !e || atoi(e) != 0;
     }
-    if (!on || inc <= 0 || t->no_boost || t->priority >= 16) {
+    if (!g_boost_on || inc <= 0 || t->no_boost || t->priority >= 16) {
         return;
     }
     const int b = (t->priority + inc > 15 ? 15 : t->priority + inc) - t->priority;
@@ -641,19 +658,23 @@ static void signaled(NcKernel *k, int inc)
  * its priority or above, as if it had slept, and the thread it waits for
  * runs sooner. With nothing else to run, after a millisecond it waits for
  * the next interrupt on the host, 20 us at a time. */
+/* poll_spin's: the thread polling, when it last did and since when, its polls */
+static struct {
+    const NcThread *last;
+    uint64_t last_ns, spin_since;
+    unsigned polls;
+} g_poll;
+
 static void poll_spin(NcKernel *k)
 {
     const NcThread *cur = k->current;
-    static const NcThread *s_last;
-    static uint64_t s_last_ns, s_spin_since;
-    static unsigned s_polls;
     const uint64_t now = nc_ke_now_ns();
-    if (s_last != cur || now - s_last_ns > 20000) {
-        s_polls = 0;
-        s_spin_since = now;
+    if (g_poll.last != cur || now - g_poll.last_ns > 20000) {
+        g_poll.polls = 0;
+        g_poll.spin_since = now;
     }
-    s_last = cur;
-    if (++s_polls >= 64) {
+    g_poll.last = cur;
+    if (++g_poll.polls >= 64) {
         for (unsigned i = 0; i < k->threads_hi; i++) {
             const NcThread *t = &k->threads[i];
             if (t != cur && t->state == NC_T_READY && !t->suspend && nc_thread_prio(t) >= nc_thread_prio(cur)) {
@@ -661,29 +682,218 @@ static void poll_spin(NcKernel *k)
                 break;
             }
         }
-        if (!k->resched && now - s_spin_since > 1000000) {
+        if (!k->resched && now - g_poll.spin_since > 1000000) {
             nc_irq_idle_wait(0, 20000);
             nc_ke_update_time(k);
         }
     }
-    s_last_ns = nc_ke_now_ns();
+    g_poll.last_ns = nc_ke_now_ns();
+}
+
+/* A pass of a spin-wait (cpu/spin.h: a loop that only reads memory and
+ * compares, NC_SYSOP_SPIN). Halo 2 waits for its vblank count so for ~25 ms
+ * of every frame: the console's CPU spins there, and here a host core ran
+ * flat out for it, its clock at the top. After 100 us of passes, with
+ * nothing else of a higher priority to run (nor of the same past the end of
+ * the thread's quantum, which it spins out on the console: Unreal II's main
+ * thread waits for the GPU so, another ready beside it, 60 % of a core),
+ * interrupts on, and
+ * every address the loop reads in RAM (a device's registers change without
+ * an interrupt), the host's thread waits for the next interrupt line or the
+ * next guest timer, 1 ms at most (a value a device thread writes), and the
+ * pass runs after it.
+ * A pass counts only with the registers of the one before: a spin-wait
+ * changes none of them while what it reads stays. The loop's start can be
+ * entered from elsewhere too: Wallace & Gromit's command interpreter reads
+ * each command there and loops while it is over 14, and every command's
+ * code goes back to it with the next one, a few hundred times a frame.
+ * Taken for passes, its commands waited a millisecond each (20 fps of 60). */
+/* nc_ke_spin's: the pass before (its EIP, registers, time), the wait's start,
+ * and the logs (each spin-wait's EIP once, 16 of them; the refused) */
+static struct {
+    uint32_t eip, gpr[8];
+    uint64_t last_ns, since;
+    unsigned logged, refused_logged;
+    uint32_t logged_at[16];
+} g_spin;
+
+/* A delay loop's passes (cpu/spin.h nc_spin_counter) take the console's
+ * time: the host's thread sleeps, a millisecond at most and up to the next
+ * interrupt or timer, and the counter moves on by the passes the console's
+ * CPU would have made meanwhile. The last pass runs in the title's code and
+ * leaves the loop, its flags with it. A pass is the add to memory waiting
+ * for the store of the one before: 6 cycles at 733.33 MHz, 90/11 ns. False:
+ * no delay loop at eip. */
+static bool delay_pass(NcKernel *k, NcFrame *f, uint32_t eip, const uint32_t gpr[8])
+{
+    uint32_t ea;
+    if (!nc_spin_counter(eip, gpr, &ea)) {
+        return false;
+    }
+    const uint32_t pa = nc_vm_phys(k->vm, ea);
+    if (pa == UINT32_MAX || pa >= k->vm->phys_end) {
+        return true;                    /* the pass faults by itself */
+    }
+    int32_t step;
+    const uint32_t count = nc_vm_rd32(k->vm, ea), passes = nc_spin_passes(eip, gpr, count, &step);
+    if (!passes) {
+        nc_spin_refuse(eip);
+        nc_cpu_invalidate(k->cpu, eip, 1);
+        return true;
+    }
+    const uint64_t t0 = guest_now(), need = (uint64_t)(passes - 1) * 90 / 11;
+    if (need > 10000000) {
+        bool seen = false;
+        for (unsigned i = 0; i < g_spin.logged && i < 16; i++) {
+            seen |= g_spin.logged_at[i] == eip;
+        }
+        if (!seen && g_spin.logged < 16) {
+            g_spin.logged_at[g_spin.logged++] = eip;
+            nc_log("xbased-native", "kernel: the delay loop at %08x lasts the console's %llu ms (%u passes)", eip,
+                   (unsigned long long)(need / 1000000), passes);
+        }
+    }
+    const NcThread *cur = k->current;
+    if (need > 50000 && cur && cur->state == NC_T_RUNNING && !k->in_isr && !k->redirected && nc_frame_if(f)) {
+        uint64_t due = k->timer_due_ns;
+        if (k->wait_due_ns && (!due || k->wait_due_ns < due)) {
+            due = k->wait_due_ns;
+        }
+        nc_irq_idle_wait(due ? nc_ke_host_ns(due) : 0, need < 1000000 ? need : 1000000);
+        nc_ke_update_time(k);
+    } else {
+        const uint32_t none = 0;
+        while (guest_now() - t0 < (need < 50000 ? need : 50000)) {
+            nc_wait_line(&none, 0);
+        }
+    }
+    const uint64_t done = (guest_now() - t0) * 11 / 90;
+    nc_vm_wr32(k->vm, ea, count + (uint32_t)(done < passes - 1 ? done : passes - 1) * (uint32_t)step);
+    return true;
+}
+
+/* The spin-wait at eip ended with what it reads changed, its writer's note
+ * (nc_irq_ram_written) come or not: true once ODD_WAITS in a row had none. A
+ * wait that times out between the GPU's write and its note is one of those
+ * too, and thousands of waits a second meet that sooner or later: refused at
+ * the first, Unreal II's burned a core again after a few seconds. */
+#define ODD_WAITS 8
+static struct {
+    uint32_t eip;
+    unsigned n;
+} g_odd[16];
+
+static bool odd_wait(uint32_t eip, bool noted)
+{
+    const unsigned i = (eip ^ eip >> 7) & 15;
+    if (g_odd[i].eip != eip) {
+        g_odd[i].eip = eip;
+        g_odd[i].n = 0;
+    }
+    g_odd[i].n = noted ? 0 : g_odd[i].n + 1;
+    return g_odd[i].n >= ODD_WAITS;
+}
+
+void nc_ke_spin(NcKernel *k, NcFrame *f, uint32_t eip)
+{
+    const uint64_t now = nc_ke_now_ns();
+    uint32_t gpr[8];
+    bool same = true;
+    for (int r = 0; r < 8; r++) {
+        gpr[r] = nc_frame_gpr(f, r);
+        same &= gpr[r] == g_spin.gpr[r];
+    }
+    if (delay_pass(k, f, eip, gpr)) {
+        return;
+    }
+    memcpy(g_spin.gpr, gpr, sizeof(gpr));
+    if (g_spin.eip != eip || !same || now - g_spin.last_ns > 50000) {
+        g_spin.eip = eip;               /* a new wait (a gap: the loop was left meanwhile) */
+        g_spin.since = now;
+    } else if (now - g_spin.since > 100000) {
+        const NcThread *cur = k->current;
+        bool wait = cur && cur->state == NC_T_RUNNING && !k->in_isr && !k->redirected && nc_frame_if(f);
+        uint64_t slice = 0;
+        for (unsigned i = 0; wait && i < k->threads_hi; i++) {
+            const NcThread *t = &k->threads[i];
+            if (t != cur && t->state == NC_T_READY && !t->suspend && nc_thread_prio(t) >= nc_thread_prio(cur)) {
+                /* one of its own priority: it spins till its quantum's end,
+                 * and the wait lasts no longer */
+                slice = nc_thread_prio(t) == nc_thread_prio(cur) && cur == k->slice_thread ? k->slice_due_ns : 0;
+                wait = slice != 0;
+            }
+        }
+        uint32_t ea[4], pa[4];
+        const int n = wait ? nc_spin_reads(eip, gpr, ea, 4) : -1;
+        wait = n >= 0;
+        for (int i = 0; wait && i < n; i++) {
+            pa[i] = nc_vm_phys(k->vm, ea[i]);
+            wait = pa[i] != UINT32_MAX && pa[i] < k->vm->phys_end;
+        }
+        if (wait) {
+            bool seen = false;
+            for (unsigned i = 0; i < g_spin.logged && i < 16; i++) {
+                seen |= g_spin.logged_at[i] == eip;
+            }
+            if (!seen && g_spin.logged < 16) {
+                g_spin.logged_at[g_spin.logged++] = eip;
+                nc_log("xbased-native", "kernel: the spin-wait at %08x (reading %08x) waits for interrupts", eip,
+                       n ? ea[0] : 0);
+            }
+            uint64_t due = k->timer_due_ns;
+            if (k->wait_due_ns && (!due || k->wait_due_ns < due)) {
+                due = k->wait_due_ns;
+            }
+            if (slice && (!due || slice < due)) {
+                due = slice;
+            }
+            const uint32_t writes = nc_irq_spin_enter(pa, n);
+            uint32_t before[4];
+            for (int i = 0; i < n; i++) {
+                before[i] = nc_vm_rd32(k->vm, ea[i]);
+            }
+            k->spin_waits++;
+            bool written = false;
+            const uint32_t lines = nc_irq_spin_wait(due ? nc_ke_host_ns(due) : 0, 1000000, writes, &written);
+            nc_ke_update_time(k);
+            /* The GPU's semaphores and reports (the one Fable waits for many
+             * times a frame, LOTR3's every draw batch) end the wait as they
+             * land: no interrupt follows them, and each wait lasted to the
+             * end of the millisecond. What it reads changed with neither: a
+             * writer that doesn't say so, the loop spins again as it was
+             * (its block translated anew). */
+            bool changed = false;
+            for (int i = 0; !lines && !written && i < n; i++) {
+                changed |= nc_vm_rd32(k->vm, ea[i]) != before[i];
+            }
+            if (written) {
+                odd_wait(eip, true);
+            } else if (changed && odd_wait(eip, false)) {
+                if (g_spin.refused_logged++ < 16) {
+                    nc_log("xbased-native", "kernel: the spin-wait at %08x reads what a device writes (%08x): it spins",
+                           eip, ea[0]);
+                }
+                nc_spin_refuse(eip);
+                nc_cpu_invalidate(k->cpu, eip, 1);
+            }
+        }
+    }
+    g_spin.last_ns = nc_ke_now_ns();
 }
 
 /* Waits on objects with an NT timeout (PLARGE_INTEGER in 100 ns: NULL forever,
  * negative relative, positive absolute system time, zero a poll). An
- * alertable wait runs the thread's queued APCs instead and returns
- * STATUS_USER_APC (apc.c). */
+ * alertable wait that can't be satisfied at once runs the thread's queued
+ * APCs instead and returns STATUS_USER_APC (apc.c). The objects come first,
+ * as in the console's KeWaitForSingleObject and KeWaitForMultipleObjects:
+ * a signalled one ends the wait and the APCs stay queued. WrestleMania 21
+ * reads and writes its cache with ReadFileEx and WriteFileEx and no
+ * completion routine, then polls the cache file alertably. Run there, the
+ * read's APC called address 0 and the match froze at its end (#474). */
 static uint32_t wait(NcKernel *k, const uint32_t *objs, unsigned count, bool wait_all, uint32_t timeout_va,
                      uint32_t cs, bool alertable)
 {
     NcThread *t = k->current;
-    if (alertable && nc_apc_pending(t) && k->frame) {
-        const uint32_t esp = nc_frame_gpr(k->frame, NC_ESP);
-        if (nc_apc_begin_frame(k, k->frame, t, esp + k->call_pop, nc_vm_rd32(k->vm, esp))) {
-            k->redirected = true;
-            return 0;
-        }
-    }
     NcWait w = {.count = count, .wait_all = wait_all, .cs = cs, .alertable = alertable};
     memcpy(w.objects, objs, count * sizeof(uint32_t));
 
@@ -691,6 +901,13 @@ static uint32_t wait(NcKernel *k, const uint32_t *objs, unsigned count, bool wai
     if (idx >= 0) {
         take(k, t, &w, idx);
         return (uint32_t)idx;
+    }
+    if (alertable && nc_apc_pending(t) && k->frame) {
+        const uint32_t esp = nc_frame_gpr(k->frame, NC_ESP);
+        if (nc_apc_begin_frame(k, k->frame, t, esp + k->call_pop, nc_vm_rd32(k->vm, esp))) {
+            k->redirected = true;
+            return 0;
+        }
     }
     const int64_t to = timeout_va ? (int64_t)((uint64_t)nc_vm_rd32(k->vm, timeout_va) |
                                               ((uint64_t)nc_vm_rd32(k->vm, timeout_va + 4) << 32))
@@ -942,13 +1159,14 @@ static uint32_t release_semaphore(NcKernel *k, uint32_t sem, int32_t count, uint
 /* KeReleaseSemaphore(Semaphore, Increment, Adjustment, Wait) -> previous count.
  * Past its limit the Xbox kernel raises STATUS_SEMAPHORE_LIMIT_EXCEEDED (an
  * unhandled one ends the title); here it isn't released, and told once. */
+static bool g_semaphore_told;    /* KeReleaseSemaphore past a limit, once */
+
 static uint64_t KeReleaseSemaphore(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    static bool told;
     uint32_t status;
     const uint32_t old = release_semaphore(k, a[0], (int32_t)a[2], &status, (int32_t)a[1]);
-    if (status != NC_STATUS_SUCCESS && !told) {
-        told = true;
+    if (status != NC_STATUS_SUCCESS && !g_semaphore_told) {
+        g_semaphore_told = true;
         nc_log("xbased-native", "ke: KeReleaseSemaphore %08x by %d past its limit %d (count %d): not released",
                a[0], (int32_t)a[2], (int32_t)nc_vm_rd32(k->vm, a[0] + SEMAPHORE_LIMIT), (int32_t)old);
     }
@@ -1097,6 +1315,7 @@ static unsigned g_nports;
  * ApcContext, IoStatusBlock). Not in the thread's state: a savestate taken
  * while a thread waits on a port wakes it with nothing written. */
 static uint32_t g_port_out[NC_MAX_THREADS][3];
+static unsigned g_port_dropped;     /* packets dropped, the first 8 logged */
 
 static Port *port_of(uint32_t obj)
 {
@@ -1112,8 +1331,7 @@ void nc_ke_port_queue(NcKernel *k, uint32_t obj, uint32_t key, uint32_t ctx, uin
 {
     Port *p = port_of(obj);
     if (!p || p->n == PORT_PACKETS) {
-        static unsigned s_warned;
-        if (s_warned++ < 8) {
+        if (g_port_dropped++ < 8) {
             nc_log("xbased-native", "ke: completion port %08x %s: packet dropped", obj, p ? "full" : "unknown");
         }
         return;
@@ -1290,6 +1508,13 @@ static uint64_t NtWaitForMultipleObjectsEx(NcKernel *k, NcFrame *f, const uint32
 }
 
 /* KeDelayExecutionThread(WaitMode, Alertable, Interval) */
+/* KeDelayExecutionThread's zero delays (Sleep(0)): the thread polling, when
+ * it last did and since when */
+static struct {
+    const NcThread *last;
+    uint64_t last_ns, spin_since;
+} g_delay;
+
 static uint64_t KeDelayExecutionThread(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     const uint32_t st = wait(k, NULL, 0, false, a[2], 0, a[1] & 0xff);
@@ -1312,19 +1537,25 @@ static uint64_t KeDelayExecutionThread(NcKernel *k, NcFrame *f, const uint32_t *
          * D3D waiting on a busy GPU) waits for the next interrupt on the
          * host, 20 us at a time. Sleeping from the first call made every
          * short GPU wait 100 us or more. */
-        static const NcThread *s_last;
-        static uint64_t s_last_ns, s_spin_since;
         const uint64_t now = nc_ke_now_ns();
-        const bool spinning = !k->resched && s_last == cur && now - s_last_ns < 20000;
+        const bool spinning = !k->resched && g_delay.last == cur && now - g_delay.last_ns < 20000;
         if (!spinning) {
-            s_spin_since = now;
-        } else if (now - s_spin_since > 1000000) {
+            g_delay.spin_since = now;
+        } else if (now - g_delay.spin_since > 1000000) {
             nc_irq_idle_wait(0, 20000);
             nc_ke_update_time(k);
         } else {
+#if defined(__aarch64__)
+            /* Polling: a pause of a few ISBs (a fraction of a microsecond)
+             * before the guest looks again, as a spin-wait hint, instead of
+             * re-entering the kernel back to back. */
+            for (int i = 0; i < 8; i++) {
+                __asm__ __volatile__("isb" ::: "memory");
+            }
+#endif
         }
-        s_last = cur;
-        s_last_ns = nc_ke_now_ns();
+        g_delay.last = cur;
+        g_delay.last_ns = nc_ke_now_ns();
     }
     return st;
 }
@@ -1770,6 +2001,41 @@ static uint64_t KeBoostPriorityThread(NcKernel *k, NcFrame *f, const uint32_t *a
         boost(t, (int32_t)a[1]);
     }
     return 0;
+}
+
+void nc_ke_end(void)
+{
+    g_boot_ns = 0;
+    g_time_offset = 0;
+    g_clock_ms = 0;                 /* the app's setting, given again before the next boot */
+    g_entry = false;
+    g_entry_ns = g_entry_coarse = 0;
+    g_tseq = 0;
+    g_tstill = false;
+    g_tstill_raw = g_off = 0;
+    g_hold_raw = g_held_out_ns = g_held_max_ns = 0;
+    g_holds = 0;
+    g_refreshes = 0;
+    g_pub_ns = g_pub_coarse = 0;
+    g_times_t = 0;                  /* (only ever forward: the next run's start under it stood still) */
+    g_tick_va = g_interrupt_va = g_system_va = 0;
+    g_boost_on = -1;
+    g_frame_flips = g_frame_req = 0;
+    g_frame_flip_ns = 0;
+    g_flip_hold_thread = NULL;
+    g_frame_timeouts = 0;
+    memset(&g_poll, 0, sizeof(g_poll));
+    memset(&g_spin, 0, sizeof(g_spin));
+    memset(g_odd, 0, sizeof(g_odd));
+    memset(&g_delay, 0, sizeof(g_delay));
+    g_semaphore_told = false;
+    for (unsigned i = 0; i < g_nports; i++) {
+        free(g_ports[i]);
+        g_ports[i] = NULL;
+    }
+    g_nports = 0;
+    memset(g_port_out, 0, sizeof(g_port_out));
+    g_port_dropped = 0;
 }
 
 void nc_ke_register(NcKernel *k)

@@ -55,6 +55,17 @@ void nc_irq_take(unsigned line);
  * time reaches deadline_ns (0: wait for a line only, up to max_ns). Returns
  * the lines. */
 uint32_t nc_irq_idle_wait(uint64_t deadline_ns, uint64_t max_ns);
+/* A spin-wait's idle wait (kernel/ke.c nc_ke_spin), which a device's write
+ * to a word the loop reads also ends (nc_irq_ram_written): the GPU's
+ * semaphores and reports, which no interrupt follows. Entered with the
+ * words' physical addresses (at most 4) before they are read (its count of
+ * such writes back), then waited with that count; *written whether one
+ * ended it. */
+uint32_t nc_irq_spin_enter(const uint32_t *pa, int n);
+uint32_t nc_irq_spin_wait(uint64_t deadline_ns, uint64_t max_ns, uint32_t writes, bool *written);
+/* A device wrote guest RAM at physical [pa, pa + len) (hle dirty tracking):
+ * ends a spin-wait's wait on a word there */
+void nc_irq_ram_written(uint32_t pa, uint32_t len);
 /* Work for the kernel from a host thread (a disc read done): rings the
  * doorbell and wakes an idle wait as a line does, but delivers no interrupt.
  * nc_irq_take_work says whether any was posted since it last asked. */
@@ -65,6 +76,9 @@ bool nc_irq_take_work(void);
  * device thread that runs on its own checks nc_paused and waits in
  * nc_pause_wait (until resumed). */
 void nc_pause_set(bool on);
+/* A savestate's load holds the machine while it replaces it, whatever the
+ * front end asks meanwhile. */
+void nc_pause_load(bool on);
 bool nc_paused(void);
 void nc_pause_wait(void);
 /* Savestates: a device thread that waits in nc_pause_wait registers once
@@ -86,6 +100,15 @@ void nc_irq_state(uint32_t *enabled, uint32_t *lines);
 void nc_irq_state_set(uint32_t enabled, uint32_t lines);
 /* set while the guest CPU's thread waits in nc_irq_idle_wait (the samplers' idle) */
 extern volatile int g_nc_idle_waiting;
+/* The run ending (native/dev nc_dev_stop): the registered device threads'
+ * nc_pause_wait returns at once from now on, paused or not, so each sees
+ * its stop and ends. Undone by nc_irq_end. */
+void nc_pause_release(void);
+/* The run ended (nc_dev_end, every device thread joined, the guest CPU's
+ * thread gone): lines, mask, the CPU attached, the pause (not paused) and
+ * its registered threads as before the first run. The next run's
+ * nc_irq_attach attaches its CPU. */
+void nc_irq_end(void);
 
 #ifdef __cplusplus
 }

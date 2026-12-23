@@ -42,6 +42,7 @@ static struct {
     struct pollfd *fds;                 /* this round's, while fill and poll run */
     int nfds, maxfds;
     uint64_t overflow;                  /* descriptors that didn't fit */
+    unsigned overflow_logged;
 } g_nat;
 
 static int64_t now_ns(void)
@@ -629,6 +630,9 @@ static bool nat_init(void)
     inet_ntop(AF_INET, &dns, b, sizeof(b));
     nc_log("xbased-native-net", "nat: libslirp %s, 10.0.2.0/24, DNS %s", slirp_version_string(), b);
     /* XB Online (Game Vault's link xnet=xbl, its accounts on the disk): Live lookups to its resolver */
+    g_live_lines = 0;       /* (a new run's sign-in, for the log) */
+    g_live_3074[0] = g_live_3074[1] = g_live_player = false;
+    memset(g_xnet_asks, 0, sizeof(g_xnet_asks));
     const char *xd = nc_net_xnet_dns;
     struct in_addr xa;
     g_xnet_dns = xd && xd[0] && inet_pton(AF_INET, xd, &xa) == 1 ? xa.s_addr : 0;
@@ -726,12 +730,20 @@ static void nat_poll(struct pollfd *fds, int n)
             slirp_handle_timer(g_nat.slirp, t->id, t->cb_opaque);
         }
     }
-    static unsigned s_logged;
-    if (g_nat.overflow && s_logged++ < 8) {
+    if (g_nat.overflow && g_nat.overflow_logged++ < 8) {
         nc_log("xbased-native-net", "nat: %llu descriptors over the poll's %d", (unsigned long long)g_nat.overflow,
                g_nat.maxfds);
     }
     g_nat.overflow = 0;
+}
+
+/* libslirp's sockets and memory freed (its timers through cb_timer_free) */
+static void nat_end(void)
+{
+    if (g_nat.slirp) {
+        slirp_cleanup(g_nat.slirp);
+    }
+    memset(&g_nat, 0, sizeof(g_nat));
 }
 
 const NcNetBackend nc_net_nat = {
@@ -740,4 +752,5 @@ const NcNetBackend nc_net_nat = {
     .input = nat_input,
     .fill = nat_fill,
     .poll = nat_poll,
+    .end = nat_end,
 };

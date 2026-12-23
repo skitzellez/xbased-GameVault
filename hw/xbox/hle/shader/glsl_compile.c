@@ -8,7 +8,11 @@
 #include <glslang/Include/glslang_c_interface.h>
 #define GLSL_LOG(...) fprintf(stderr, __VA_ARGS__)
 
+#ifdef XBASED_DOZEN
+bool g_hle_glsl_vk11 = true;            /* (until the device says: Dozen's is 1.2) */
+#else
 bool g_hle_glsl_vk11;
+#endif
 
 /* Resource limits: glslang's defaults, as xemu's renderer passes them
  * (hw/xbox/nv2a/pgraph/vk/glsl.c resource_limits). */
@@ -123,6 +127,18 @@ void hle_glsl_init(void)
     glslang_initialize_process();
 }
 
+/* glslang builds its built-in tables of a stage at its first shader, 60 ms the
+ * two here, with a lock of its own that any other one waits for */
+void hle_glsl_warm(void)
+{
+    static const char k_vs[] = "#version 450\nvoid main() { gl_Position = vec4(0.0); }\n";
+    static const char k_fs[] = "#version 450\nlayout(location = 0) out vec4 o;\nvoid main() { o = vec4(1.0); }\n";
+    size_t n;
+    hle_glsl_init();
+    g_free(hle_glsl_compile(HLE_SHADER_VERTEX, k_vs, &n));
+    g_free(hle_glsl_compile(HLE_SHADER_FRAGMENT, k_fs, &n));
+}
+
 static void log_failure(const char *phase, const char *info,
                         const char *debug, const char *src)
 {
@@ -136,6 +152,28 @@ static void log_failure(const char *phase, const char *info,
     if (src) {
         GLSL_LOG("[SOURCE]\n%s", src);
     }
+}
+
+/* Input attachment index HLE_IA_DEPTH (shader/ff.h) out of the module: a
+ * subpassInput without one reads the depth attachment (local read's default
+ * mapping), which GLSL cannot declare. */
+static size_t strip_ia_depth(uint32_t *w, size_t n)
+{
+    size_t o = 5;
+    for (size_t i = 5; i < n;) {
+        uint32_t len = w[i] >> 16;
+        if (!len || i + len > n) {
+            return n;                   /* malformed: as is */
+        }
+        bool drop = (w[i] & 0xFFFF) == 71 /* OpDecorate */ && len == 4 &&
+                    w[i + 2] == 43 /* InputAttachmentIndex */ && w[i + 3] == HLE_IA_DEPTH;
+        if (!drop) {
+            memmove(&w[o], &w[i], len * sizeof(*w));
+            o += len;
+        }
+        i += len;
+    }
+    return o;
 }
 
 uint32_t *hle_glsl_compile(HleShaderStage stage, const char *src,
@@ -198,6 +236,9 @@ uint32_t *hle_glsl_compile(HleShaderStage stage, const char *src,
     glslang_program_SPIRV_get(pr, words);
     glslang_program_delete(pr);
     glslang_shader_delete(sh);
+    if (stage == HLE_SHADER_FRAGMENT && strstr(src, "uniform subpassInput uZ;")) {
+        n = strip_ia_depth(words, n);
+    }
     *nwords = n;
     return words;
 }

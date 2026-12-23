@@ -36,6 +36,9 @@ typedef struct Wheel {
     SDL_HapticEffect e[WF_N];
 } Wheel;
 static Wheel g_wh[WH_MAX];
+/* the other controllers a wheel's inputs can come from: neither a gamepad
+ * nor a wheel, with an axis (pedals on a cable of their own, #801) */
+static Wheel g_ex[WH_MAX];
 
 /* The axes read for their rest this long after the wheel opens: a backend
  * whose first report is still on its way reads 0 for all of them before.
@@ -146,11 +149,83 @@ static void rest_read(Wheel *w)
     }
     w->rested = true;
     char line[160];
-    int o = snprintf(line, sizeof(line), "wheel \"%s\": axes at rest", SDL_GetJoystickName(w->j));
+    int o = snprintf(line, sizeof(line), "%s \"%s\": axes at rest", w >= g_ex && w < g_ex + WH_MAX ? "controller" : "wheel",
+                     SDL_GetJoystickName(w->j));
     for (int a = 0; a < na && a < WH_AXES && o < (int)sizeof(line) - 8; a++) {
         o += snprintf(line + o, sizeof(line) - (size_t)o, " %d", w->rest[a]);
     }
     nc_log("xbased-app", "%s", line);
+}
+
+/* The devices that aren't opened again: the ones looked at and not wanted,
+ * and those that failed three times. The dashboard looks for new ones once a
+ * second, and an open and close can take 60 ms: a gamepad on USB with a
+ * second device of buttons alone had it stop for a moment every second
+ * (#864). SDL gives a device plugged in again another id. */
+#define NO_OPEN 32
+static struct {
+    SDL_JoystickID id;
+    int left;
+} g_no[NO_OPEN];
+static unsigned g_no_next;
+
+bool wh_may_open(SDL_JoystickID id)
+{
+    for (int i = 0; i < NO_OPEN; i++) {
+        if (g_no[i].id == id) {
+            return g_no[i].left > 0;
+        }
+    }
+    return true;
+}
+
+void wh_not_opened(SDL_JoystickID id, bool unwanted)
+{
+    int i = 0;
+    while (i < NO_OPEN && g_no[i].id != id) {
+        i++;
+    }
+    if (i == NO_OPEN) {
+        i = (int)(g_no_next++ % NO_OPEN);
+        g_no[i].id = id;
+        g_no[i].left = 3;
+    }
+    g_no[i].left = unwanted ? 0 : g_no[i].left - 1;
+}
+
+/* id opened among the other controllers if it is one and isn't yet */
+static void extra_open(SDL_JoystickID id)
+{
+    if (SDL_IsGamepad(id) || !wh_may_open(id)) {
+        return;
+    }
+    for (int k = 0; k < WH_MAX; k++) {
+        if (g_ex[k].j && g_ex[k].id == id) {
+            return;
+        }
+    }
+    for (int k = 0; k < WH_MAX; k++) {
+        Wheel *w = &g_ex[k];
+        if (w->j) {
+            continue;
+        }
+        w->j = SDL_OpenJoystick(id);
+        if (!w->j) {
+            wh_not_opened(id, false);
+        } else if (SDL_GetNumJoystickAxes(w->j) < 1) {
+            SDL_CloseJoystick(w->j);    /* (buttons alone: no pedals) */
+            w->j = NULL;
+            wh_not_opened(id, true);
+        }
+        if (w->j) {
+            w->id = id;
+            w->opened_ns = SDL_GetTicksNS();
+            nc_log("xbased-app", "controller for wheels %d: \"%s\" (%04x:%04x, %d axes, %d buttons)", k + 1,
+                   SDL_GetJoystickName(w->j), SDL_GetJoystickVendor(w->j), SDL_GetJoystickProduct(w->j),
+                   SDL_GetNumJoystickAxes(w->j), SDL_GetNumJoystickButtons(w->j));
+        }
+        return;
+    }
 }
 
 bool wh_sync(void)
@@ -168,13 +243,23 @@ bool wh_sync(void)
             changed = true;
         }
     }
+    for (int k = 0; k < WH_MAX; k++) {
+        Wheel *w = &g_ex[k];
+        if (w->j && !SDL_JoystickConnected(w->j)) {
+            nc_log("xbased-app", "controller \"%s\" unplugged", SDL_GetJoystickName(w->j));
+            SDL_CloseJoystick(w->j);
+            memset(w, 0, sizeof(*w));
+            changed = true;
+        }
+    }
     int n = 0;
     SDL_JoystickID *ids = SDL_GetJoysticks(&n);
     for (int i = 0; ids && i < n; i++) {
         if (!wh_is_wheel(ids[i])) {
+            extra_open(ids[i]);
             continue;
         }
-        bool open = false;
+        bool open = !wh_may_open(ids[i]);
         for (int k = 0; k < WH_MAX && !open; k++) {
             open = g_wh[k].j && g_wh[k].id == ids[i];
         }
@@ -183,6 +268,7 @@ bool wh_sync(void)
             if (!w->j) {
                 w->j = SDL_OpenJoystick(ids[i]);
                 if (!w->j) {
+                    wh_not_opened(ids[i], false);
                     break;
                 }
                 w->id = ids[i];
@@ -201,6 +287,9 @@ bool wh_sync(void)
         if (g_wh[k].j) {
             rest_read(&g_wh[k]);
         }
+        if (g_ex[k].j) {
+            rest_read(&g_ex[k]);
+        }
     }
     return changed;
 }
@@ -211,6 +300,17 @@ static Wheel *at(int k)
     for (int i = 0; i < WH_MAX; i++) {
         if (g_wh[i].j && k-- == 0) {
             return &g_wh[i];
+        }
+    }
+    return NULL;
+}
+
+/* the k-th open other controller's entry */
+static Wheel *at_ex(int k)
+{
+    for (int i = 0; i < WH_MAX; i++) {
+        if (g_ex[i].j && k-- == 0) {
+            return &g_ex[i];
         }
     }
     return NULL;
@@ -286,9 +386,8 @@ int wh_default(int k, int input)
     return w && input >= 0 && input < IW_INPUTS ? w->def[input] : 0;
 }
 
-float wh_value(int k, int code)
+static float value_of(Wheel *w, int code)
 {
-    Wheel *w = at(k);
     if (!w || code <= 0) {
         return 0;
     }
@@ -320,9 +419,16 @@ float wh_value(int k, int code)
     return SDL_GetJoystickHat(w->j, h) & k_bit[d] ? 1.0f : 0.0f;
 }
 
-int wh_moved(int k)
+float wh_value(int k, int code)
 {
-    Wheel *w = at(k);
+    if (code >= WH_EXT) {
+        return at(k) ? value_of(at_ex((code - WH_EXT) / WH_EXT_DEV), (code - WH_EXT) % WH_EXT_DEV) : 0;
+    }
+    return value_of(at(k), code);
+}
+
+static int moved_of(Wheel *w)
+{
     if (!w) {
         return 0;
     }
@@ -369,9 +475,32 @@ int wh_moved(int k)
     return got;
 }
 
+int wh_moved(int k)
+{
+    if (!at(k)) {
+        return 0;
+    }
+    int got = moved_of(at(k));
+    for (int i = 0; at_ex(i); i++) {
+        const int c = moved_of(at_ex(i));    /* (each one's state kept up: a held one isn't taken) */
+        if (c && !got) {
+            got = WH_EXT + i * WH_EXT_DEV + c;
+        }
+    }
+    return got;
+}
+
 void wh_code_name(int code, char *out, size_t n)
 {
     static const enum UiStr k_dir[4] = {S_DIR_UP, S_DIR_RIGHT, S_DIR_DOWN, S_DIR_LEFT};
+    if (code >= WH_EXT) {
+        const Wheel *x = at_ex((code - WH_EXT) / WH_EXT_DEV);
+        const char *dn = x ? SDL_GetJoystickName(x->j) : NULL;
+        char el[64];
+        wh_code_name((code - WH_EXT) % WH_EXT_DEV, el, sizeof(el));
+        snprintf(out, n, "%s %s", dn ? dn : "-", el);
+        return;
+    }
     if (code <= 0) {
         snprintf(out, n, "-");
     } else if (code < WH_AXIS) {
@@ -392,6 +521,12 @@ void wh_code_name(int code, char *out, size_t n)
 void wh_code_str(int code, char *out, size_t n)
 {
     static const char k_d[4] = {'u', 'r', 'd', 'l'};
+    if (code >= WH_EXT) {
+        char el[16];
+        wh_code_str((code - WH_EXT) % WH_EXT_DEV, el, sizeof(el));
+        snprintf(out, n, "x%d%s", (code - WH_EXT) / WH_EXT_DEV, el);
+        return;
+    }
     if (code <= 0) {
         snprintf(out, n, "-");
     } else if (code < WH_AXIS) {
@@ -411,6 +546,10 @@ int wh_code_parse(const char *s)
     }
     if (!strcmp(s, "-")) {
         return 0;
+    }
+    if (s[0] == 'x' && s[1] >= '0' && s[1] < '0' + WH_MAX) {
+        const int c = wh_code_parse(s + 2);
+        return c > 0 ? WH_EXT + (s[1] - '0') * WH_EXT_DEV + c : -1;
     }
     char *e = NULL;
     const long v = strtol(s + 1, &e, 10);

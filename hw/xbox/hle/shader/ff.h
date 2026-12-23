@@ -1,11 +1,10 @@
 /*
- * xbased HLE GPU — fixed-function shader generators (pure).
- * Keys are built by the back end from the draw state (render/texture-state
- * arrays + FVF); the generators emit GLSL 4.50 for glslang.
+ * xbased HLE GPU — what every shader generator shares, the push constants
+ * and the GLSL below, and the pixel stage of a draw without combiners (pure).
+ * The key is built by the back end from the draw state; the generator emits
+ * GLSL 4.50 for glslang. (The fixed-function vertex stage: ffhw.h.)
  *
  * Interface shared with vk/draw.c:
- * - vertex inputs: location 0 position, 1 normal, 2 diffuse, 3 specular,
- *   4..7 texcoord 0..3 (VIDS supplies the formats from the FVF);
  * - set 0: binding 0 sampled images[], binding 1 samplers[] (bindless);
  * - push constants: HleFfPush.
  */
@@ -16,128 +15,23 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Xbox FVF bits (D3DFVF_*) */
-#define HLE_FVF_POSITION_MASK 0x00E
-#define HLE_FVF_XYZ           0x002
-#define HLE_FVF_XYZRHW        0x004
-#define HLE_FVF_NORMAL        0x010
-#define HLE_FVF_PSIZE         0x020
-#define HLE_FVF_DIFFUSE       0x040
-#define HLE_FVF_SPECULAR      0x080
-#define HLE_FVF_TEXCOUNT_MASK 0xF00
-#define HLE_FVF_TEXCOUNT_SHIFT 8
-
-/* Texture coordinate components for coordinate set i of an FVF (1-4). */
-static inline unsigned hle_fvf_tex_size(uint32_t fvf, unsigned i)
-{
-    static const unsigned k_size[4] = { 2, 3, 4, 1 };
-    return k_size[(fvf >> (16 + 2 * i)) & 3];
-}
-
 #define HLE_FF_STAGES 4
-/* With POINTSPRITEENABLE the runtime builds the FF cascade from texture
- * stage 3 alone (4134 0x1e95e0 starts its stage loop at 3): the NV2A gives
- * unit 3 the point-sprite coordinates. The FF keys then describe that one
- * stage as their stage 0. */
-#define HLE_FF_SPRITE_STAGE 3
 
-/* Texture-coordinate generation (TEXCOORDINDEX >> 16) */
-enum { HLE_TCI_PASSTHRU = 0, HLE_TCI_CAMERANORMAL, HLE_TCI_CAMERAPOSITION,
-       HLE_TCI_CAMERAREFLECTION, HLE_TCI_SPHEREMAP };
-/* Fog distance source (HleFfVsKey.fog_src), as D3D programs the NV2A fog
- * generator: FOGTABLEMODE NONE takes the vertex specular alpha as the fog
- * factor, RANGEFOGENABLE the eye distance, otherwise the eye depth. */
-enum { HLE_FOG_SRC_OFF = 0, HLE_FOG_SRC_PLANAR, HLE_FOG_SRC_RADIAL, HLE_FOG_SRC_SPEC_ALPHA };
-/* Light types (D3DLIGHTTYPE) */
-enum { HLE_LIGHT_POINT = 1, HLE_LIGHT_SPOT = 2, HLE_LIGHT_DIRECTIONAL = 3 };
-#define HLE_FF_LIGHTS 8
-
-typedef struct HleFfVsKey {
-    uint32_t fvf;
-    uint8_t texcoord[HLE_FF_STAGES];  /* TSS TEXCOORDINDEX (low 3 bits) per stage */
-    uint8_t texgen[HLE_FF_STAGES];    /* HLE_TCI_* per stage */
-    uint8_t texxform[HLE_FF_STAGES];  /* texture transform: element count (0 off) |
-                                         0x10 projected */
-    uint8_t ntex;                     /* stages with a texture coordinate output */
-    uint8_t flat;                     /* SHADEMODE FLAT */
-    uint8_t lighting;                 /* LIGHTING (without a vertex normal N.L is 0) */
-    uint8_t nlights;                  /* enabled lights */
-    uint8_t light_type[HLE_FF_LIGHTS];
-    uint8_t specular;                 /* SPECULARENABLE */
-    uint8_t local_viewer;             /* LOCALVIEWER */
-    uint8_t normalize;                /* NORMALIZENORMALS */
-    uint8_t colorvertex;              /* COLORVERTEX */
-    uint8_t src[4];                   /* diffuse, ambient, specular, emissive material
-                                         source: 0 material, 1 color1, 2 color2 */
-    uint8_t blend;                    /* vertex blending: matrices (0 = off, 2..4) */
-    uint8_t blend_mix;                /* the last weight is 1 - the vertex's others
-                                         (D3DRS_VERTEXBLEND 1 / 3 / 5); else every
-                                         weight is the vertex's (2 / 4 / 6) */
-    uint8_t fog_src;                  /* HLE_FOG_SRC_* (OFF: eye depth, no block) */
-    uint8_t points;                   /* point lists: 1 POINTSIZE (or the vertex PSIZE),
-                                         2 scaled by eye distance (POINTSCALEENABLE) */
-    uint8_t wbuf;                     /* W-buffering (XYZRHW): vW = 1 / rhw */
-    uint8_t cmp_normal;               /* the normal is NV2A CMP (11:11:10 signed), fetched
-                                         as two 16-bit halves (a declaration's) */
-    uint8_t zclamp;                   /* depth clamped, not clipped (the pipeline's: in
-                                         the padding, as HleVshKey's) */
-} HleFfVsKey;
-
-/* The FF uniform block (set 1, binding 0: the dynamic window the vertex
- * programs use for their constants), vec4 slots: */
-enum {
-    HLE_FFU_WV = 0,                   /* world0 * view, column-major mat4 */
-    HLE_FFU_PROJ = 4,                 /* projection, column-major mat4 */
-    HLE_FFU_NORMAL = 8,               /* inverse transpose of WV (3 columns) */
-    HLE_FFU_AMBIENT = 11,             /* AMBIENT render state */
-    HLE_FFU_MATERIAL = 12,            /* diffuse, ambient, specular, emissive, (power) */
-    HLE_FFU_LIGHTS = 20,              /* per light 7 vec4: diffuse, specular, ambient,
-                                         position (eye), direction (eye),
-                                         (range, falloff, att0, att1),
-                                         (att2, cos theta/2, cos phi/2, 0) */
-    HLE_FFU_TEXMAT = 76,              /* 4 texture matrices (column-major mat4) */
-    HLE_FFU_BLEND = 92,               /* worldN * view for N = 1..3 (column-major) */
-    HLE_FFU_POINT = 104,              /* (POINTSIZE, _MIN, _MAX, viewport height),
-                                         (POINTSCALE_A, _B, _C, target pixel scale) */
-    HLE_FFU_COUNT = 106,
-};
-#define HLE_FFU_LIGHT_VEC4 7
-
-/* The FF VS reads the uniform block (lighting, texgen, texture transforms,
- * vertex blending or fog by eye distance); otherwise it only needs the push
- * constants. */
-static inline int hle_ff_vs_needs_ubo(const HleFfVsKey *k)
-{
-    int n = k->lighting || k->blend || k->points || k->fog_src == HLE_FOG_SRC_PLANAR ||
-            k->fog_src == HLE_FOG_SRC_RADIAL;
-    for (unsigned s = 0; s < HLE_FF_STAGES; s++) {
-        n |= k->texgen[s] || k->texxform[s];
-    }
-    return n;
-}
-
-typedef struct HleFfStage {
-    uint32_t colorop, colorarg0, colorarg1, colorarg2;
-    uint32_t alphaop, alphaarg0, alphaarg1, alphaarg2;
-    uint32_t resultarg;
-    uint8_t texture;                  /* a texture is bound to this stage */
-    uint8_t tex_dim;                  /* 2 = 2D, 3 = cube, 4 = volume */
-    uint8_t alpha_kill;               /* D3DTSS_ALPHAKILL: texel alpha 0 discards */
-    uint8_t unset;                    /* no texture set (D3D's Textures[stage] NULL): an
-                                         op reading the texture passes CURRENT through */
-} HleFfStage;
-
+/* The pixel stage of a draw made before the title pushes any register
+ * combiners (psh.h's): the vertices' colour, the specular one added, fog and
+ * the alpha test. */
 typedef struct HleFfPsKey {
-    HleFfStage st[HLE_FF_STAGES];
-    uint8_t nstages;                  /* stages up to the first COLOROP DISABLE */
+    uint32_t was_st[40];              /* 0 always, and the byte after them: texture stages'
+                                         states there once, their place kept for the
+                                         records made with the key */
+    uint8_t was_nstages;
     uint8_t alpha_test;               /* ALPHATESTENABLE */
     uint8_t alpha_func;               /* D3DCMP_* - 0x200 (0..7) */
     uint8_t specular;                 /* SPECULARENABLE (add specular) */
     uint8_t flat;
     uint8_t fog;                      /* 0 off; FOGTABLEMODE + 1 (NONE 1 .. LINEAR 4) */
-    uint8_t point_sprite;             /* POINTSPRITEENABLE on a point list: stage 0
-                                         (texture stage 3, see HLE_FF_SPRITE_STAGE)
-                                         samples at the point's coordinates */
+    uint8_t point_sprite;             /* POINTSPRITEENABLE on a point list (the same
+                                         shader; in the keys recorded) */
     uint8_t out_bgra;                 /* 8-bit (B8) target: it stores blue */
     uint8_t wbuf;                     /* W-buffering: depth = vW (HLE_WBUF_*_GLSL) */
     uint8_t sblend;                   /* the NV2A's signed blend equations, any factors
@@ -149,26 +43,24 @@ typedef struct HleFfPsKey {
                                          the two passes the GPU blends, no uFb: the
                                          output's positive part 3, its negative part's
                                          size 4 (draw.c sblend_two_pass) */
-    uint8_t fbfetch;                  /* stages (bits) whose texture is the colour target:
-                                         its pixel as the earlier draws left it (uFb),
-                                         as the NV2A's texture unit reads the memory
-                                         the draw renders */
-    uint8_t two_d;                    /* a 2D draw at a resolution scale (HleCmdDraw
-                                         flat2d): its stages read where the console reads
-                                         (HLE_UNSNAP_GLSL); 0: as interpolated, no code */
+    uint8_t fbfetch;                  /* HLE_FB_ZEQ's bits: the stored depth read (uZb) */
+    uint8_t two_d;                    /* a 2D draw at a resolution scale (HleCmdDraw flat2d) */
 } HleFfPsKey;
 
 /* Push constants (std430 layout, <= 256 bytes: 256 used); HLE_PUSH_GLSL
  * declares the same block for every generator. */
 typedef struct HleFfPush {
-    float mvp[16];                    /* world * view * projection, column-major */
+    float mvp[16];                    /* 0-5 the fog left (vsh.c tail), 8 and 9
+                                         HLE_ZRANGE_GLSL's, 6 a wide line's half width
+                                         (vk/draw.c line_quads); once a matrix */
     float vp[2];                      /* D3D screen pixels -> NDC: 2 aa / target w,
                                          -2 aa / target h, then + (-1, 1) (aa: the
                                          NV2A's antialiasing scale, else 1) */
     uint32_t bump3[2];                /* stage 3's BUMPENVMAT (as bump) */
-    uint32_t tex[HLE_FF_STAGES];      /* image index | sampler index << 16, bit 31:
-                                         HLE_TEX_NEAREST */
-    uint32_t tfactor;                 /* TEXTUREFACTOR (D3DCOLOR) */
+    uint32_t tex[HLE_FF_STAGES];      /* image index | sampler index << 16, bits
+                                         28: HLE_TEX_SMOOTH2D, 29-30: HLE_TEX_CONV,
+                                         31: HLE_TEX_NEAREST */
+    uint32_t tfactor;                 /* 0 (the texture stages' factor once) */
     uint32_t bumpl[3];                /* stages 1..3: BUMPENVLSCALE, LOFFSET (half
                                          pair) */
     float alpha_ref;                  /* ALPHAREF / 255 */
@@ -186,15 +78,12 @@ typedef struct HleFfPush {
     float zscale;                     /* vertex programs: 1 / depth maximum (2^-n for
                                          the integer formats: HLE_ZNORM_GLSL) */
     uint32_t fog_color;               /* FOGCOLOR (D3DCOLOR) */
-    float fog[4];                     /* FOGSTART, FOGEND, FOGDENSITY, then (bits) the
-                                         stage, size and address modes a linear
-                                         texture is kept inside (HLE_NVRECT_GLSL) */
+    float fog[4];                     /* FOGSTART, FOGEND, FOGDENSITY; [3] HLE_PSH_RECT's
+                                         (no draw asks for it now) */
     uint32_t psc[20];                 /* pixel shaders: C0[8], C1[8], final C0, C1
                                          (D3DCOLOR), W-buffer offset and slope */
-    float scr[4];                     /* fixed function: D3D screen pixels = xy *
-                                         scr.xy + scr.zw (XYZRHW: the vertex's;
-                                         transformed: NDC), the screen-space offset
-                                         included */
+    float scr[4];                     /* (bits) a linear texture's size and address modes
+                                         a stage (HLE_NVRECT_GLSL, HLE_PSH_RECT4) */
     uint32_t bump[4];                 /* pixel shaders: BUMPENVMAT 00, 01 | 10, 11
                                          (half-float pairs) of stage 1 (xy) and
                                          stage 2 (zw); each stage has its own
@@ -262,6 +151,12 @@ extern bool g_hle_push_ssbo;
     "}\n" \
     "vec2 nvrect(vec2 uv, float e) { return nvrectr(uv, floatBitsToUint(pc.fog.w), e); }\n"
 
+/* Mali (vk/quirks.h HLE_QUIRK_Z_EQ_W, set with g_hle_push_ssbo): a clip-space
+ * z equal to w corrupts the depth buffer (PPSSPP's EQUAL_WZ_CORRUPTS_DEPTH,
+ * ARMSX2): the vertex shaders end by moving such a vertex a hair inside. */
+extern bool g_hle_glsl_zw;
+#define HLE_ZW_NUDGE_GLSL "  if (gl_Position.z == gl_Position.w) gl_Position.z *= 0.999999;\n"
+
 /* No depthClamp (vk/vkdev.h HleCaps.depth_clamp off): a
  * z-clamped draw's vertices (the key's zclamp) are clamped to the depth range
  * instead, so the near and far planes don't clip them; depth across a
@@ -277,6 +172,23 @@ extern bool g_hle_glsl_zclamp;
  * generated text; its new length, 0 if it doesn't fit in cap. */
 extern bool g_hle_glsl_fixed;
 size_t hle_glsl_fixed_slots(char *src, size_t cap);
+
+/* No LOD bias in samplers (HleCaps.lod_bias off, only with bindless off
+ * too): the shader adds it. Its sampler index carries it, in 1/16 of a level
+ * (at HLE_LODB_SHIFT, over the draw set's own places, vk/draw.c fixed_bind).
+ * hle_glsl_lod_bias rewrites the text hle_glsl_fixed_slots made; its new
+ * length, 0 if it doesn't fit in cap. */
+#define HLE_LODB_SHIFT 3                /* in the index's 12 bits: 9, two's complement */
+#define HLE_LODB_MAX   255
+extern bool g_hle_glsl_lodb;
+size_t hle_glsl_lod_bias(char *src, size_t cap);
+
+/* No NaN or infinity kept between the stages (HLE_QUIRK_FOG_NAN): the vertex
+ * shaders end by writing a fog value of NaN, which the pixel stage reads as no
+ * fog, as one no title has, and an infinite one as a large one. */
+extern bool g_hle_glsl_fognan;
+#define HLE_FOGNAN_VS_GLSL "  vFog = isnan(vFog) ? 1e30 : clamp(vFog, -1e18, 1e18);\n"
+#define HLE_FOGNAN_PS_GLSL "(isnan(fogf) || vFog > 1e20)"
 
 static inline const char *hle_push_glsl(void)
 {
@@ -302,6 +214,17 @@ static inline const char *hle_push_glsl(void)
 #define HLE_ZNORM_GLSL(z, out) \
     "  precise float " out " = " z " * pc.zscale + " z " * (pc.zscale == uintBitsToFloat(0x33800000u) ||\n" \
     "      pc.zscale == uintBitsToFloat(0x37800000u) ? pc.zscale * pc.zscale : 0.0);\n"
+/* The draw's depth clip range (NV2A SET_CLIP_MIN and _MAX, D3D's viewport MinZ
+ * and MaxZ): the rasterizer culls the samples outside it, whatever the
+ * projection does. IndyCar Series draws the whole circuit's simple model with
+ * a CLIP_MIN some hundreds of metres away and the detailed road nearer than
+ * that; clipped at the near plane alone, the simple one's long triangles ran
+ * over the road under the car (#803). pc.mvp[2] of a vertex program's draw:
+ * x the range's start, y 1 / its length (0: the whole depth, nothing to do);
+ * the range becomes the clip volume's and the host viewport's depth range
+ * puts the depth back (vk/draw.c). */
+#define HLE_ZRANGE_GLSL(zn) \
+    "  if (pc.mvp[2].y != 0.0) " zn " = (" zn " - pc.mvp[2].x) * pc.mvp[2].y;\n"
 /* A 24-bit depth step `d` (a float holding an integer 0..2^24 - 1) as the
  * float the buffer holds for it, d / (2^24 - 1) rounded once, as the CPU
  * converts a clear (pb/pbdraw.c clear). A shader's division may be 2.5 ulp
@@ -322,7 +245,12 @@ static inline const char *hle_push_glsl(void)
  * two off. Jet Set Radio Future draws each Graffiti menu icon, then the
  * tile's face a step or two behind it under LESSEQUAL: the face came out
  * level with the icon or in front of it, and the icons were gone (#572).
- * Moved one float step at a time toward zn, twice at most. */
+ * Moved one float step at a time toward zn, twice at most.
+ * Never past w for a depth the buffer holds: a shader's division may be
+ * off by a step, w / w too (seen on the Xbox Series' GPU), and a
+ * vertex at the far plane then moved a step past it was clipped. Teenage
+ * Mutant Ninja Turtles draws its menus' backgrounds there, all four
+ * corners, and they were gone (#849). */
 #define HLE_ZCLIP_GLSL(zn, w, out) \
     "  precise float " out " = " zn " * " w ";\n" \
     "  for (int zi = 0; zi < 2; zi++) {\n" \
@@ -330,7 +258,8 @@ static inline const char *hle_push_glsl(void)
     "    if (zq != " zn " && " out " != 0.0) " out " = uintBitsToFloat(floatBitsToUint(" out ") +\n" \
     "        ((zq < " zn ") == (((floatBitsToUint(" out ") ^ floatBitsToUint(" w ")) >> 31) == 0u) ?\n" \
     "         1u : 0xFFFFFFFFu));\n" \
-    "  }\n"
+    "  }\n" \
+    "  if (" zn " >= 0.0 && " zn " <= 1.0 && abs(" out ") > abs(" w ")) " out " = " w ";\n"
 /* DP4 (DP3: w 0, DPH: a.w 1) rounded once, as the NV2A's: the products
  * and their sum kept exact (each product's error by fma, the sum's by the
  * two-sum steps) and rounded at the end. A plain dot rounds each product
@@ -363,19 +292,38 @@ static inline const char *hle_push_glsl(void)
 
 /* A transparent white border (0x00FFFFFF) where the device has no custom
  * border colours (Xbox Series' driver): the stage's sampler has a transparent
- * black one and pc.tex's bit 30 (HLE_TEX_BORDER_WHITE; bit 31 is HLE_TEX_NEAREST)
- * asks for the white this adds back, by how much of the filtered sample lies
+ * black one and pc.tex's bits 29-30 both set (HLE_TEX_BORDER_WHITE: the
+ * convolution's kernel 3, which no filter has) ask for the white this adds back, by how much of the filtered sample lies
  * outside the texture (bilinear: 1 a texel past the edge, 0 a half texel
  * in). The alpha stays 0 there, as the console's. Halo 2's player shadows
  * are a 128x128 texture with it, projected around each player: as black,
  * the ground past its square went dark, a box around the player. */
 #define HLE_BORDER_WHITE_GLSL \
     "vec4 bwhite(uint s, uint ti, vec2 uv, vec4 c) {\n" \
-    "  if ((pc.tex[s] & 0x40000000u) == 0u) return c;\n" \
+    "  if ((pc.tex[s] & 0x60000000u) != 0x60000000u) return c;\n" \
     "  vec2 z = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0)), p = uv * z;\n" \
     "  vec2 w = clamp(min(p + 0.5, z + 0.5 - p), 0.0, 1.0);\n" \
     "  return vec4(c.rgb + (1.0 - w.x * w.y), c.a);\n" \
     "}\n"
+/* EQUAL depth passes that do not write (vk/draw.c eq_band) test LESSEQUAL
+ * toward the eye, which passes everything in front of the stored depth too:
+ * under HLE_QUIRK_EQ_DEPTH_STEP these shaders discard what is more than a
+ * few steps in front of it, read as an input attachment (set 2, binding 1).
+ * Bits of the keys' fbfetch, by the depth buffer's step: D24, D16. The
+ * declaration's input attachment index (HLE_IA_DEPTH) is stripped from the
+ * SPIR-V (glsl_compile.c): one without an index reads the depth attachment
+ * (local read's default map). */
+#define HLE_FB_ZEQ24 0x20u
+#define HLE_FB_ZEQ16 0x40u
+#define HLE_FB_ZEQ (HLE_FB_ZEQ24 | HLE_FB_ZEQ16)
+#define HLE_IA_DEPTH 7
+#define HLE_ZEQ_DECL_GLSL \
+    "layout(input_attachment_index = 7, set = 2, binding = 1) uniform subpassInput uZ;\n"
+/* after the alpha test (the derivatives' neighbours are still running) */
+#define HLE_ZEQ_TEST_GLSL(fb) \
+    (((fb) & HLE_FB_ZEQ16) ? \
+     "  if (gl_FragCoord.z < subpassLoad(uZ).r - 2.0 / 65535.0) discard;\n" : \
+     "  if (gl_FragCoord.z < subpassLoad(uZ).r - 4.0 / 16777215.0) discard;\n")
 
 /* NV2A's projective texture division: coordinates times 1/q, with 1/0 the
  * largest float and 0 times it 0, so q = 0 projects (0, 0, 0) to 0, never
@@ -455,10 +403,13 @@ static inline const char *hle_push_glsl(void)
     "        " v " = ceil(vSnap.xy - 0.5);\n" \
     "        vSnap.zw = " v ";\n" \
     "      } else {\n" \
-    "        " v " -= vec2(equal(fract(" v "), vec2(0.5))) * (0.5 - 0.5 / float(rsc)); } } }\n"
+    "        " v " -= vec2(equal(fract(" v "), vec2(0.5))) * (0.5 - 0.5 / float(rsc)); } }\n" \
+    "    if (rsc > 1u && (pc.flags & 8192u) != 0u)\n" \
+    "      vKey = vec4(equal(ivec4(gl_VertexIndex & 3), ivec4(0, 1, 2, 3))); }\n"
 /* vSnap (2D draws): xy the vertex's place on the console, zw where it was
  * moved to (D3D screen pixels) */
-#define HLE_SNAP_OUT_GLSL "layout(location = 22) noperspective out vec4 vSnap;\n"
+#define HLE_SNAP_OUT_GLSL "layout(location = 22) noperspective out vec4 vSnap;\n" \
+    "layout(location = 23) noperspective out vec4 vKey;\n"
 /* A 2D draw's pixel stage (vk/draw.c two_d, decided on the CPU once a
  * draw: positions without perspective on the frame, whatever matrix or
  * program places them, no depth test that decides anything, a texture of
@@ -473,7 +424,8 @@ static inline const char *hle_push_glsl(void)
  * weights, and moves by its derivatives as far as vSnap.xy is from the image
  * pixel (vSnap.zw), in image pixels through vSnap.xy's own derivatives.
  *
- * snap2d (s: the stage, a 2D one; t unsnapped): a texture of the console's
+ * snap2d (s: the stage, a 2D one; t unsnapped), without the 2D smoothing
+ * (HLE_TEX_SMOOTH2D): a texture of the console's
  * resolution (HleFfPush.flags bit 4 + s clear: not a target at the
  * resolution scale) that the console's pixels cross a texel or more of each
  * (a font's, an icon's, 1:1) is read where the NV2A reads it, at the centre
@@ -486,27 +438,166 @@ static inline const char *hle_push_glsl(void)
  * places at the depth they stand in) came out some sharp, some smooth. A
  * texture stretched over more pixels than texels keeps its smooth reading
  * (its edge texels barely move), and a target at the scale keeps its own
- * detail. Both before any discard (their derivatives), their branches
+ * detail. A texture drawn smaller than it is both ways (over 1.25 texels a
+ * console pixel across and down: a font made at a higher resolution than the
+ * screen's) keeps its reading at the image's pixels too: read at the console
+ * pixels' centres it came out as the console shows it at 1x, its thin
+ * strokes run together, and the 2D smoothing then softened those (the
+ * Chinese letters of a translated Terminator 3 at 4x, #835). A target at
+ * the scale read by its nearest texel, a texel a pixel: the texel the
+ * console takes at each of its pixels' centres, and in it the image pixel's
+ * own place. The console's rounding makes such a copy exact; at the image's
+ * pixels the same coordinates fell on the texel before or after. Silent Hill
+ * 2 pauses by drawing the last frame over the next, 640 x 480 pixels of 641 x
+ * 481 texels: its picture closed in on itself a pixel a frame, in thirds at
+ * 3x (#167). Both before
+ * any discard (their derivatives), their branches
  * on the draw's words alone (uniform control flow).
  * In every draw's shaders (1.2.19, 1.2.21) the 2D reading cost Midnight
  * Club 3 at 5x 45%, then 14% more GPU time than 1.2.18 (#482); over its
  * screen-facing sprites and 256 x 256 effect passes, still 15% at 8x. */
 #define HLE_FLAT2D_FLAG 8192u
 /* A stage whose sampler takes the nearest texel (a point MAGFILTER or
- * MINFILTER) reads 1/256 of a texel on: where a pixel's centre lies on the
- * edge of a quad, its coordinate is the vertex's own, on a texel's edge, and
- * the NV2A takes the texel after it; interpolated here it came out a hair
- * short, and the texel before it showed. Sonic Heroes' letters are point
- * sampled quads of a font texture: the column before each one's, the end of
- * its neighbour in the texture, a thin bar beside some of them (#566). The
- * shaders' sampler index is the 15 bits under it. */
+ * MINFILTER) reads 1/256 of a texel into the quad: where a pixel's centre
+ * lies on the edge of a quad, its coordinate is the vertex's own, on a
+ * texel's edge, and the NV2A takes the texel on the quad's side of it;
+ * interpolated here it came out a hair either way. Sonic Heroes' letters are
+ * point sampled quads of a font texture: the column before each one's, the
+ * end of its neighbour in the texture, a thin bar beside some of them
+ * (#566). The pixels a quad keeps on its edges are its left and top ones,
+ * so into it is the way its coordinates go to the right and down: 1/256 of
+ * a texel on where they grow that way, back where they shrink. Capcom
+ * Fighting Jam draws its fighters facing left as mirrored quads, their
+ * coordinates shrinking to the right: on 1/256 on, the column on each
+ * quad's left edge read its neighbour in the texture, lines through them
+ * (#784). The way is each stage's coordinates' own (ndir), found before any
+ * stage can discard; the shaders' sampler index is the 12 bits under the
+ * flag, HLE_TEX_CONV and HLE_TEX_SMOOTH2D. */
 #define HLE_TEX_NEAREST 0x80000000u
-#define HLE_TEX_BORDER_WHITE 0x40000000u   /* Game Vault: HLE_BORDER_WHITE_GLSL; the sampler index is the 14 bits under it */
+#define HLE_TEX_BORDER_WHITE 0x60000000u   /* Game Vault: HLE_BORDER_WHITE_GLSL; HLE_TEX_CONV's kernel 3 (1 and 2 are the filters') */
+/* The convolution filters (pb/kelvin.c tss: MIN 7, D3D's QUINCUNX and
+ * GAUSSIANCUBIC, the swap that filters an antialiased surface into the
+ * frame): the stage's kernel in bits 29-30 of its texture word (1 quincunx,
+ * 2 Gaussian), the sampler index in 16-27. Read with the bilinear sampler
+ * alone, the swap of the Xbox dashboard's 2x2 surface took one of each
+ * pixel's four samples: its menus' letters jagged at 1x, where the console
+ * (and xemu) shows them smooth (#833). The Gaussian, (1 2 1) x (1 2 1) / 16
+ * over the texels about the point, is four bilinear reads half a texel off
+ * it; quincunx, the centre-corner 2x surface's (the XDK's antialiasing
+ * filters page: the sample a half, the four corner samples about it an
+ * eighth each, a corner sample a texel to each side, its row and the next),
+ * three. A texel is the image's own: at a resolution scale the filter
+ * spans as many of the scaled surface's samples as the console's. */
+#define HLE_TEX_CONV 0x60000000u
+#define HLE_TEX_CONV_SHIFT 29
+#define HLE_CONV_GLSL \
+    "vec4 sconv(uint ti, uint si, vec2 uv, uint k) {\n" \
+    "  vec2 e = 1.0 / vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0));\n" \
+    "  if (k == 1u)\n" \
+    "    return 0.5 * texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv) +\n" \
+    "           0.25 * texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv + vec2(-1.0, 0.5) * e) +\n" \
+    "           0.25 * texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv + vec2(1.0, 0.5) * e);\n" \
+    "  return 0.25 * (texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv - 0.5 * e) +\n" \
+    "                 texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv + 0.5 * e) +\n" \
+    "                 texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv + vec2(-0.5, 0.5) * e) +\n" \
+    "                 texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv + vec2(0.5, -0.5) * e));\n" \
+    "}\n"
+#define HLE_CONV_CALL_GLSL(ti, si, s, uv) \
+    "  if (((pc.tex[" s "] >> 29) + 3u & 3u) < 2u) return sconv(" ti ", " si ", " uv ", pc.tex[" s "] >> 29 & 3u);\n"
+/* The 2D smoothing (#582), bit 28 of every stage's word in a 2D draw,
+ * always on where vk/swapchain.c hle_present_smooth2d has it (the picture
+ * scaled up bilinearly or by FSR, no preset, CRT filter or downsampling to
+ * 1x; nearest and integer scaling keep the console's pixels square, and at
+ * 1x snap2d leaves every read as it is). A stage the console's pixels cross
+ * 0.75 texels or more of (each way; a point-sampled one always; one drawn
+ * smaller than it is both ways, over 1.25, as interpolated: #835) comes out
+ * as the console's picture scaled up bilinearly: each image pixel the
+ * bilinear mix of the four console pixels about it, each read where the
+ * NV2A reads it, at that pixel's centre with the stage's own filter, so a
+ * point-sampled stage stays the console's (HLE_SAMP4_GLSL: four reads in
+ * place of one, in 2D draws alone). Over a quad (a triangle with two sides
+ * along the screen's axes, within 0.02 of an image pixel, found from vKey,
+ * one-hot of each vertex's index & 3, distinct in a triangle of a list,
+ * strip or quad: its three varying components are the triangle's weights,
+ * their derivatives give each vertex's place from the pixel, tri2d, gTv) the
+ * console pixels mixed are the quad's own, those past its first and last
+ * console pixel centres the nearest one inside: read past them, a bilinear
+ * read took the texel past the quad's edge, a dark line across Area 51's
+ * pause panel at 2x (as xemu draws it). Where the texel past the edge is
+ * clear, the edge pixel's alpha fades as the console's picture fades it
+ * into what lies under the quad (two more reads in those pixels alone): the
+ * left side of each of Area 51's letters, its glyph's first column, came
+ * out hard. Read at the image's pixels, with only that outer half pinned
+ * to the console's value, the two met in steps down every letter. Smoothing
+ * the finished picture instead (1.2.32 to 1.4.4: the steps at the 2D
+ * console pixels' edges found and spread in seven passes) cost Area 51 at
+ * 6x 1.2 ms a frame on an RTX 4080, a fifth of its GPU time, and softened
+ * 3D pixels it took for 2D ones; this costs 0.25 ms. */
+#define HLE_TEX_SMOOTH2D 0x10000000u
+/* the 2D smoothing's read (HLE_TEX_SMOOTH2D): name(s, uv) is base(s, uv)
+ * at the four console pixel centres about the pixel, mixed bilinearly,
+ * where snap2d set up the stage (gQ); base takes the stage's native
+ * coordinates (before a linear texture's division) */
+#define HLE_SAMP4_GLSL(name, base) \
+    "vec4 " name "(uint s, vec2 uv) {\n" \
+    "#ifdef HLE_2D\n" \
+    "  if (gQ[s]) {\n" \
+    "    vec4 o = gO[s];\n" \
+    "    vec2 x = gSx[s], y = gSy[s], w = gW[s];\n" \
+    "    vec4 c = mix(mix(" base "(s, uv + x * o.x + y * o.y), " base "(s, uv + x * o.z + y * o.y), w.x),\n" \
+    "                 mix(" base "(s, uv + x * o.x + y * o.w), " base "(s, uv + x * o.z + y * o.w), w.x), w.y);\n" \
+    "    vec2 eo = gEo[s], ew = gEw[s];\n" \
+    "    if (ew.x > 0.0 && " base "(s, uv + x * eo.x).a < 0.002) c.a *= 1.0 - ew.x;\n" \
+    "    if (ew.y > 0.0 && " base "(s, uv + y * eo.y).a < 0.002) c.a *= 1.0 - ew.y;\n" \
+    "    return c;\n" \
+    "  }\n" \
+    "#endif\n" \
+    "  return " base "(s, uv);\n" \
+    "}\n"
+#define HLE_NEAREST_DIR_GLSL \
+    "vec2 gNd[4] = vec2[4](vec2(1.0), vec2(1.0), vec2(1.0), vec2(1.0));\n" \
+    "vec2 ndir(uint s, vec4 t) {\n" \
+    "  if ((pc.tex[s] & 0x80000000u) == 0u) return vec2(1.0);\n" \
+    "  vec2 q = nvproj(t).xy, g = dFdx(q) + dFdy(q);\n" \
+    "  return vec2(g.x < 0.0 ? -1.0 : 1.0, g.y < 0.0 ? -1.0 : 1.0);\n" \
+    "}\n"
 #define HLE_NEAREST_GLSL(ti) \
     "  if ((pc.tex[s] & 0x80000000u) != 0u)\n" \
-    "    uv += (1.0 / 256.0) / vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(" ti ")], uSmp[0]), 0));\n"
-#define HLE_UNSNAP_GLSL \
+    "    uv += gNd[s] * (1.0 / 256.0) / vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(" ti ")], uSmp[0]), 0));\n"
+/* tri2d, unsnap and snap2d: the stages' 2D reads in arrays by the stage
+ * (HLE_UNSNAP_GLSL) or, for a shader that reads each stage as it sets it up
+ * (the interpreters'), the one stage's (HLE_UNSNAP1_GLSL) */
+#define HLE_UNSNAP_GLSL HLE_UNSNAP_GLSL_( \
+    "bool gQ[4] = bool[4](false, false, false, false);\n" \
+    "vec4 gO[4];\n" \
+    "vec2 gSx[4], gSy[4], gW[4], gEo[4], gEw[4];\n", "[s]")
+#define HLE_UNSNAP1_GLSL HLE_UNSNAP_GLSL_( \
+    "bool gQ = false;\n" \
+    "vec4 gO;\n" \
+    "vec2 gSx, gSy, gW, gEo, gEw;\n", "")
+#define HLE_UNSNAP_GLSL_(vars, ix) \
+    "#define HLE_2D 1\n" \
     "layout(location = 22) noperspective in vec4 vSnap;\n" \
+    "layout(location = 23) noperspective in vec4 vKey;\n" \
+    "vec2 gTv[3];\n" \
+    "bool gTri = false;\n" \
+    vars \
+    "void tri2d() {\n" \
+    "  vec4 kx = dFdx(vKey), ky = dFdy(vKey);\n" \
+    "  vec4 on = vec4(notEqual(abs(vKey) + abs(kx) + abs(ky), vec4(0.0)));\n" \
+    "  if (on.x + on.y + on.z + on.w != 3.0) return;\n" \
+    "  uint m = on.x == 0.0 ? 0u : on.y == 0.0 ? 1u : on.z == 0.0 ? 2u : 3u;\n" \
+    "  uint a = (m + 1u) & 3u, b = (m + 2u) & 3u;\n" \
+    "  vec2 ga = vec2(kx[a], ky[a]), gb = vec2(kx[b], ky[b]);\n" \
+    "  float det = ga.x * gb.y - ga.y * gb.x;\n" \
+    "  if (abs(det) < 1.0e-24) return;\n" \
+    "  mat2 inv = mat2(gb.y, -gb.x, -ga.y, ga.x) / det;\n" \
+    "  float ba = vKey[a], bb = vKey[b];\n" \
+    "  gTv[0] = inv * vec2(1.0 - ba, -bb);\n" \
+    "  gTv[1] = inv * vec2(-ba, 1.0 - bb);\n" \
+    "  gTv[2] = inv * vec2(-ba, -bb);\n" \
+    "  gTri = true;\n" \
+    "}\n" \
     "vec4 unsnap(vec4 t) {\n" \
     "  if ((pc.flags & 12288u) != 8192u || ((pc.flags >> 16) & 255u) <= 1u) return t;\n" \
     "  vec4 dx = dFdx(t), dy = dFdy(t);\n" \
@@ -518,19 +609,61 @@ static inline const char *hle_push_glsl(void)
     "}\n" \
     "vec4 snap2d(uint s, vec4 t) {\n" \
     "  uint rsc = (pc.flags >> 16) & 255u;\n" \
-    "  if (rsc <= 1u || (pc.flags & 8192u) == 0u || (pc.flags & (16u << s)) != 0u) return t;\n" \
+    "  if (rsc <= 1u || (pc.flags & 8192u) == 0u) return t;\n" \
     "  vec4 dx = dFdx(t), dy = dFdy(t);\n" \
+    "  if ((pc.flags & (16u << s)) != 0u) {\n" \
+    "    if ((pc.tex[s] & 0x80000000u) == 0u || abs(t.w - 1.0) > 1.0e-4) return t;\n" \
+    "    float r = float(rsc);\n" \
+    "    vec2 u = (pc.flags & (1u << s)) != 0u ? vec2(1.0) :\n" \
+    "        vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(pc.tex[s] & 0xFFFFu)], uSmp[0]), 0)) / r;\n" \
+    "    vec2 d = vec2(length(dx.xy * u), length(dy.xy * u)) * r;\n" \
+    "    if (max(abs(d.x - 1.0), abs(d.y - 1.0)) > 0.0625) return t;\n" \
+    "    vec2 o = (floor(gl_FragCoord.xy / r) + 0.5) * r - gl_FragCoord.xy, g = dx.xy + dy.xy;\n" \
+    "    vec2 c = (t.xy + dx.xy * o.x + dy.xy * o.y) * u;\n" \
+    "    vec2 n = floor(c + vec2(g.x < 0.0 ? -1.0 : 1.0, g.y < 0.0 ? -1.0 : 1.0) / 256.0) + 0.5;\n" \
+    "    return vec4(t.xy + (n - c) / u, t.zw);\n" \
+    "  }\n" \
     "  vec2 u = (pc.flags & (1u << s)) != 0u ? vec2(1.0) :\n" \
     "      vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(pc.tex[s] & 0xFFFFu)], uSmp[0]), 0));\n" \
     "  float r = float(rsc);\n" \
+    "  vec2 d = vec2(length(dx.xy * u), length(dy.xy * u)) * r;\n" \
+    "  if ((pc.tex[s] & 0x10000000u) != 0u) {\n" \
+    "    if (min(d.x, d.y) > 1.25) return t;\n" \
+    "    vec2 c = (pc.tex[s] & 0x80000000u) != 0u ? vec2(1.0) : step(vec2(0.75), d);\n" \
+    "    if (c.x + c.y == 0.0) return t;\n" \
+    "    vec2 f = gl_FragCoord.xy, p = f / r - 0.5, i = floor(p);\n" \
+    "    vec2 own = (floor(f / r) + 0.5) * r, h0 = (i + 0.5) * r, h1 = h0 + r, u0 = h0;\n" \
+    "    if (gTri) {\n" \
+    "      vec2 q0 = f + gTv[0], q1 = f + gTv[1], q2 = f + gTv[2];\n" \
+    "      vec2 e = min(abs(q0 - q1), min(abs(q1 - q2), abs(q0 - q2)));\n" \
+    "      if (e.x <= 0.02 && e.y <= 0.02) {\n" \
+    "        vec2 lo = min(q0, min(q1, q2)), hi = max(q0, max(q1, q2));\n" \
+    "        vec2 a = (floor((ceil(lo - 0.5) + 0.5) / r) + 0.5) * r;\n" \
+    "        vec2 b = max(a, (floor((ceil(hi - 0.5) - 0.5) / r) + 0.5) * r);\n" \
+    "        own = clamp(own, a, b); h0 = clamp(h0, a, b); h1 = clamp(h1, a, b);\n" \
+    "      }\n" \
+    "    }\n" \
+    "    own = mix(f, own, c); h0 = mix(f, h0, c); h1 = mix(f, h1, c);\n" \
+    "    vec2 l = vec2(notEqual(h0, mix(f, u0, c))), g = vec2(notEqual(h1, mix(f, u0 + r, c))) * (1.0 - l);\n" \
+    "    gEo" ix " = l * (u0 - own) + g * (u0 + r - own);\n" \
+    "    gEw" ix " = (l * (1.0 - (p - i)) + g * (p - i)) * c;\n" \
+    "    vec4 tc = t + dx * (own.x - f.x) + dy * (own.y - f.y);\n" \
+    "    vec2 q = nvproj(tc).xy;\n" \
+    "    gQ" ix " = true;\n" \
+    "    gO" ix " = vec4(h0 - own, h1 - own);\n" \
+    "    gSx" ix " = nvproj(tc + dx).xy - q;\n" \
+    "    gSy" ix " = nvproj(tc + dy).xy - q;\n" \
+    "    gW" ix " = (p - i) * c;\n" \
+    "    return tc;\n" \
+    "  }\n" \
     "  vec2 o = (floor(gl_FragCoord.xy / r) + 0.5) * r - gl_FragCoord.xy;\n" \
-    "  return t + (length(dx.xy * u) * r >= 0.75 ? dx * o.x : vec4(0.0)) +\n" \
-    "             (length(dy.xy * u) * r >= 0.75 ? dy * o.y : vec4(0.0));\n" \
+    "  if (min(d.x, d.y) > 1.25) return t;\n" \
+    "  o *= step(vec2(0.75), d);\n" \
+    "  return t + dx * o.x + dy * o.y;\n" \
     "}\n"
 
 /* GLSL source into buf (NUL-terminated); returns its length, or 0 if it did
  * not fit. */
-size_t hle_ff_vs_glsl(const HleFfVsKey *k, char *buf, size_t cap);
 size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap);
 
 #endif

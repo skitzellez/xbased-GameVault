@@ -76,9 +76,10 @@ static struct {
 #define VP_ADD(field, n) \
     atomic_fetch_add_explicit(&g_vp_silent_stats.field, (n), memory_order_relaxed)
 
+static int vp_silent_frame = 0;
+
 void vp_silent_stats_log_and_reset(void)
 {
-    static int vp_silent_frame = 0;
     /* Throttle on the SE/EP-thread emit cadence (~once / few seconds). */
     if (++vp_silent_frame % 240 == 0) {
         uint64_t calls   = atomic_load_explicit(&g_vp_silent_stats.calls,
@@ -115,6 +116,7 @@ void vp_silent_stats_log_and_reset(void)
 #else /* !PERF_LOG */
 void vp_silent_stats_log_and_reset(void) {}
 #endif /* PERF_LOG */
+static void vp_silent_stats_end(void);
 
 static const struct {
     uint64_t top, current, next;
@@ -525,6 +527,7 @@ static void voice_off_nolock(MCPXAPUState *d, uint8_t *c, uint16_t v)
 
 /* vp_write: the guest CPU's register write is being applied */
 static __thread bool t_guest_write;
+static unsigned g_kept_logged;  /* methods kept while trapped, logged (the first 16) */
 
 /* A voice's spinlock. The VP's batch holds it while the voice workers
  * process the frame: 0.2 ms on average, but now and then 4-40 ms (a worker
@@ -544,6 +547,9 @@ static bool voice_spin_lock(MCPXAPUState *d, uint16_t v, bool may_retry)
         }
         const int64_t t0 = apu_host_us();
         for (unsigned i = 1;; i++) {
+#if defined(__aarch64__)
+            __asm__ __volatile__("yield" ::: "memory");
+#endif
             if (!__atomic_load_n(&d->vp.voice_spinlocks[v].v, __ATOMIC_RELAXED) &&
                 apu_spin_trylock(&d->vp.voice_spinlocks[v])) {
                 return true;
@@ -1137,8 +1143,7 @@ void mcpx_apu_vp_write(void *opaque, uint32_t addr, uint64_t val, unsigned int s
         if ((d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) ==
             NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
             /* the trap's method and argument stay for its handler (fe_method) */
-            static unsigned s_kept;
-            if (s_kept++ < 16) {
+            if (g_kept_logged++ < 16) {
                 nc_log("xbased-apu", "method %04x (%08x) while trapped: the trap's %04x (%08x) kept",
                                     (unsigned)addr, (unsigned)val, d->regs[NV_PAPU_FEDECMETH],
                                     d->regs[NV_PAPU_FEDECPARAM]);
@@ -2575,7 +2580,7 @@ static void *voice_worker_thread(void *arg)
     VoiceWorker *self = &d->vp.voice_work_dispatch.workers[worker_id];
     self->queue_len = 0;
 
-    do {
+    for (;;) {
         if (self->queue_len) {
             voice_work_share(d, self);
         }
@@ -2584,10 +2589,17 @@ static void *voice_worker_thread(void *arg)
         if (!vwd->workers_pending) {
             pthread_cond_signal(&vwd->work_finished);
         }
+        if (vwd->workers_should_exit) {
+            break;
+        }
 
         pthread_cond_wait(&self->cond, &vwd->lock);
-    } while (!vwd->workers_should_exit);
-
+        if (vwd->workers_should_exit) {
+            break;
+        }
+    }
+    /* (it returned holding the lock: the next run's workers waited on it) */
+    pthread_mutex_unlock(&vwd->lock);
     return NULL;
 }
 
@@ -2642,6 +2654,9 @@ static VoiceTake voice_take(MCPXAPUState *d, uint8_t *c, uint16_t v)
                     }
                     apu_spin_unlock(s);
                 } else if (us < HELD_SPIN_US) {
+#if defined(__aarch64__)
+                    __asm__ __volatile__("yield" ::: "memory");
+#endif
                 } else {
                     usleep(HELD_NAP_US);
                 }
@@ -3054,6 +3069,65 @@ void mcpx_apu_vp_init(MCPXAPUState *d)
 
     voice_work_init(d);
 }
+
+/* The run's end, phase 1 (apu.c nc_dev_apu_stop, the frame thread
+ * joined): the helpers end and are joined. */
+void mcpx_apu_vp_stop(MCPXAPUState *d)
+{
+    VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
+    if (!vwd->workers) {
+        return;
+    }
+    pthread_mutex_lock(&vwd->lock);
+    vwd->workers_should_exit = true;
+    for (int i = 1; i < vwd->num_workers; i++) {
+        pthread_cond_signal(&vwd->workers[i].cond);
+    }
+    pthread_mutex_unlock(&vwd->lock);
+    for (int i = 1; i < vwd->num_workers; i++) {
+        pthread_join(vwd->workers[i].thread, NULL);
+    }
+}
+
+/* Phase 2: the workers' memory and locks, and the VP's statics as a new
+ * process has them (the tables computed from constants stay) */
+void mcpx_apu_vp_end(MCPXAPUState *d)
+{
+    VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
+    if (vwd->workers) {
+        for (int i = 0; i < vwd->num_workers; i++) {
+            pthread_cond_destroy(&vwd->workers[i].cond);
+        }
+        pthread_cond_destroy(&vwd->work_finished);
+        pthread_mutex_destroy(&vwd->lock);
+        free(vwd->workers);
+        vwd->workers = NULL;
+    }
+    memset(g_off_pending, 0, sizeof(g_off_pending));
+    memset(g_off_notifier, 0, sizeof(g_off_notifier));
+    memset(g_off_frames, 0, sizeof(g_off_frames));
+    g_idle_last = 0xFFFF;
+    g_kept_logged = 0;
+    __atomic_store_n(&g_vp_oob_clamps, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vp_held_skips, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vp_held_waits, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vp_held_wait_max_us, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vp_held_run_max, 0, __ATOMIC_RELAXED);
+    memset(g_vp_sample6, 0, sizeof(g_vp_sample6));
+    vp_silent_stats_end();
+}
+
+#if PERF_LOG
+static void vp_silent_stats_end(void)
+{
+    memset(&g_vp_silent_stats, 0, sizeof(g_vp_silent_stats));
+    vp_silent_frame = 0;
+}
+#else
+static void vp_silent_stats_end(void)
+{
+}
+#endif
 
 void mcpx_apu_vp_reset(MCPXAPUState *d)
 {

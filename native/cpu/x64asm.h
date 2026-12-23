@@ -182,12 +182,6 @@ inline void patch_rel32(uint8_t *at, const void *target)
     memcpy(at, &rel, 4);
 }
 
-inline bool fits_rel32(const void *from, const void *to)
-{
-    const intptr_t d = (intptr_t)to - (intptr_t)from;
-    return d >= INT32_MIN + 64 && d <= INT32_MAX - 64;
-}
-
 } // namespace x64
 
 #endif

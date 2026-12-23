@@ -30,6 +30,9 @@
 #include "dsp.h"
 #include "dsp_rec.h"
 #include "debug.h"
+#include "native/core/debugopts.h"
+#include "native/core/devenv.h"
+#include "native/core/nc.h"
 
 /* Defines */
 #define BITMASK(x)  ((1<<(x))-1)
@@ -143,11 +146,25 @@ static void write_peripheral(dsp_core_t* core, uint32_t address, uint32_t value)
 /* xbased: the GP's program compiled (dsp_rec.cpp) unless XBASED_DSP_REC=0 */
 static int dsp_rec_mode = -1;
 
+/* The run ended (gp_ep.c mcpx_apu_dsp_end): the next run reads its
+ * XBASED_DSP_REC / debug.dsprec and the recompiler's settings again */
+void dsp_end_run(void)
+{
+    dsp_rec_mode = -1;
+    dsp_rec_end_run();
+}
+
 static bool dsp_rec_on(void)
 {
     if (dsp_rec_mode < 0) {
-        const char *e = getenv("XBASED_DSP_REC");
+        const char *e = nc_devenv("XBASED_DSP_REC");
+        if (!e) {
+            e = nc_debug_get("dsprec");     /* the ini's debug.dsprec (#794) */
+        }
         dsp_rec_mode = !(e && e[0] == '0');
+        if (!dsp_rec_mode) {
+            nc_log("xbased-apu", "DSP: the recompiler off, the GP's program interpreted (debug)");
+        }
     }
     return dsp_rec_mode;
 }

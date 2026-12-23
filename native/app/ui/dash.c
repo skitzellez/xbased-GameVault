@@ -8,14 +8,22 @@
 #include "native/app/ui/dash_int.h"
 #include "native/app/ui/dash_disc.h"
 #include "native/app/soundtracks.h"
+#include "native/app/shader_opts.h"
 #include "native/app/ui/input_map.h"
 #include "native/app/ui/pointer.h"
 #include "native/app/ui/shortcut.h"
 #include "native/app/ui/sound.h"
 #include "native/app/ui/update.h"
+#ifdef __ANDROID__
+#include "native/app/touch.h"
+#endif
 #include "native/app/win_auto.h"
+#ifdef XBASED_DEVCTL
+#include "native/app/win_devctl.h"
+#endif
 #include "native/app/win_session.h"
 #include "native/core/nc.h"
+#include "native/hle/hle_native.h"
 #include "native/arcade/card.h"
 #include "native/arcade/chihiro.h"
 #include "native/arcade/jvs.h"
@@ -30,14 +38,14 @@
 #ifdef _WIN32
 #include <windows.h>
 
-#include "native/app/win_aslr.h"
 #else
 #include <unistd.h>
 #endif
 
 #include "xbased_version.h"         /* XBASED_VERSION (cmake/app_win.cmake) */
-#ifdef XBASED_UWP
-#include "native/compat/uwp/uwp.h"
+#if defined(XBASED_UWP) || defined(__ANDROID__)
+#include "native/compat/uwp/uwp.h"     /* (XBASED_SOLE_APP: the Xbox's and Android's app) */
+#include "native/compat/android/android_app.h"
 #endif
 
 Dash D;
@@ -45,43 +53,23 @@ static SDL_Window *g_win;
 /* the in-game menu's (dash_ingame): a game runs, its kernel the EEPROM's
  * writer till it ends; the settings meet the EEPROM back in the dashboard */
 static bool g_game_running;
-/* the dashboard's: a game of this data folder runs that isn't its own
- * child (started on its own beside it, win_session.h): the gamepads the
- * game's alone, no game started from here meanwhile */
-static bool g_game_elsewhere;
+/* SDL's quit (the system's stop, the console closing the app): xbased
+ * closes, not just the menu (dash_app_quit) */
+static bool g_app_quit;
 static float g_help_under;  /* under the last list begun: where its help goes (dash_help_draw) */
-static void (*g_fs_hook)(void);
-
-void dash_set_fullscreen_hook(void (*toggle)(void))
-{
-    g_fs_hook = toggle;
-}
+static float g_help_x, g_help_w;    /* the next help's place, a panel's (dash_help_area); 0: the screen's */
 
 SDL_Window *dash_win(void)
 {
     return g_win;
 }
 
-static bool (*g_ptr_hook)(float *x, float *y);
-static void (*g_pump_hook)(void);
-
-void dash_set_pointer_hook(bool (*where)(float *x, float *y))
+bool dash_app_quit(void)
 {
-    g_ptr_hook = where;
-}
-
-void dash_set_pump_hook(void (*pump)(void))
-{
-    g_pump_hook = pump;
-}
-
-static bool (*g_front_hook)(void);
-
-void dash_set_front_hook(bool (*front)(void))
-{
-    g_front_hook = front;
+    return g_app_quit;
 }
 static UiTex *g_layer, *g_prev;   /* this screen's foreground, the last one's */
+static double g_frame_t;           /* the main loop's last frame (frame_dt) */
 static float g_trans = 1;               /* the transition's progress, 0-1 */
 static int g_trans_dir = 1;
 static SDL_Gamepad *g_pads[8];
@@ -102,13 +90,17 @@ static void pads_sync(void)
     int n = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
     for (int k = 0; ids && k < n; k++) {
-        bool open = wh_is_wheel(ids[k]);    /* (a wheel: wheel.c's, #556) */
+        bool open = wh_is_wheel(ids[k]) || !wh_may_open(ids[k]);    /* (a wheel: wheel.c's, #556) */
         for (int i = 0; i < 8 && !open; i++) {
             open = g_pads[i] && SDL_GetGamepadID(g_pads[i]) == ids[k];
         }
         for (int i = 0; i < 8 && !open; i++) {
             if (!g_pads[i]) {
+                im_digital_triggers(ids[k]);
                 g_pads[i] = SDL_OpenGamepad(ids[k]);
+                if (!g_pads[i]) {
+                    wh_not_opened(ids[k], false);
+                }
                 open = true;
             }
         }
@@ -298,7 +290,7 @@ int dash_wrap_lines(const char *s, float size, int font, float max_w, char lines
     while (*s && nl < max) {
         size_t n = 0, last_space = 0;
         char *line = lines[nl];
-        while (s[n] && n < 511) {
+        while (s[n] && s[n] != '\n' && n < 511) {
             line[n] = s[n];
             line[n + 1] = 0;
             const unsigned char *u = (const unsigned char *)s + n;
@@ -324,7 +316,10 @@ int dash_wrap_lines(const char *s, float size, int font, float max_w, char lines
         }
         snprintf(line, 512, "%.*s", (int)n, s);
         nl++;
-        s += n ? n : 1;
+        s += n;
+        if (*s == '\n' || !n) {
+            s++;        /* (past a break, or a character wider than the line) */
+        }
         while (*s == ' ') {
             s++;
         }
@@ -333,7 +328,10 @@ int dash_wrap_lines(const char *s, float size, int font, float max_w, char lines
 }
 
 /* The toast: a line, or lines wrapped to the screen's width (from the
- * bottom up), in a rounded box. */
+ * bottom up), in a rounded box; with a bar under them, filled to
+ * g_toast_bar (0..1), for a download's (#863). */
+static float g_toast_bar = -1, g_toast_bar_w;
+
 static void draw_toast(void)
 {
     const float W = ui_w();
@@ -344,11 +342,22 @@ static void draw_toast(void)
         const float w = ui_text_width(lines[i], 22, UI_FONT_REGULAR);
         widest = w > widest ? w : widest;
     }
-    const float tw = widest + 40, th = 14 + 30.0f * (float)nl, y = ui_h() - 76 - th;
+    const bool bar = g_toast_bar >= 0;
+    if (bar) {          /* (its width doesn't follow the digits') */
+        widest = g_toast_bar_w = widest > g_toast_bar_w ? widest : g_toast_bar_w;
+    }
+    const float tw = widest + 40, th = 14 + 30.0f * (float)nl + (bar ? 14 : 0), y = ui_h() - 76 - th;
     ui_round((W - tw) / 2, y, tw, th, 22, (UiColor){0x10, 0x30, 0x08, 0xF0});
     ui_round_outline((W - tw) / 2, y, tw, th, 22, 1.5f, UI_GREEN);
     for (int i = 0; i < nl; i++) {
         ui_text(W / 2, y + 10 + 30.0f * (float)i, lines[i], 22, UI_FONT_REGULAR, UI_WHITE, UI_ALIGN_CENTER);
+    }
+    if (bar) {
+        const float bx = (W - widest) / 2, by = y + th - 16, k = g_toast_bar < 1 ? g_toast_bar : 1;
+        ui_round(bx, by, widest, 6, 3, (UiColor){0x04, 0x14, 0x03, 0xFF});
+        if (widest * k >= 6) {
+            ui_round(bx, by, widest * k, 6, 3, UI_GREEN);
+        }
     }
 }
 
@@ -391,6 +400,21 @@ void dash_choose(const char *q, const char *const *choices, int n, void (*on_cho
     D.on_choice = on_choice;
 }
 
+
+/* A game's settings with something of its own: the shaders' one-time
+ * reset mark (config.c cfg_shaders_migrate) is set on every one read, a
+ * game's without a file too, and alone it's no setting: such a game's file
+ * goes (#787: it came back after the game's reset, each time its settings
+ * closed) */
+static bool game_cfg_set(const Config *c)
+{
+    for (int i = 0; i < c->n; i++) {
+        if (strcmp(c->key[i], "shaders.reset")) {
+            return true;
+        }
+    }
+    return false;
+}
 
 #ifdef XBASED_UWP
 /* The Xbox: the settings written on a thread of their own, from copies, in
@@ -459,7 +483,7 @@ static bool save_behind(void)
     }
     SaveJob *j = calloc(1, sizeof(*j));
     Config *g = j ? malloc(sizeof(*g)) : NULL;
-    const bool game = D.cur && D.game.path[0] && D.game.n;
+    const bool game = D.cur && D.game.path[0] && game_cfg_set(&D.game);
     Config *gm = game && g ? malloc(sizeof(*gm)) : NULL;
     if (!j || !g || (game && !gm)) {
         free(j);
@@ -473,7 +497,7 @@ static bool save_behind(void)
     }
     j->global = g;
     j->game = gm;
-    if (D.cur && D.game.path[0] && !D.game.n) {
+    if (D.cur && D.game.path[0] && !game) {
         snprintf(j->gone, sizeof(j->gone), "%s", D.game.path);
     }
     j->sync = !g_game_running;
@@ -511,11 +535,12 @@ void dash_save_cfg(void)
     }
 #endif
     cfg_save(&D.global);
+    nc_sopt_save();         /* the CRT filters' options (#805) */
     if (!g_game_running) {
         cc_sync(&D.global); /* the console's language and video flags: the EEPROM's too */
     }
     if (D.cur && D.game.path[0]) {
-        if (D.game.n) {
+        if (game_cfg_set(&D.game)) {
             cfg_save(&D.game);
         } else {
             remove(D.game.path);   /* nothing set: the global settings */
@@ -529,19 +554,67 @@ float ease(float t)
     return 1 - (1 - t) * (1 - t) * (1 - t);
 }
 
+/* Seconds since a loop's last frame (*last its clock), for what moves at a
+ * pace: the loop runs at the display's rate or twice it (the presenter
+ * waits a refresh for every other one), 60 to 480 times a second. At most
+ * a 30th, so a frame held up (a screen's pictures read) leaves no part of
+ * an animation out. */
+static float frame_dt(double *last)
+{
+    const double now = ui_time();
+    const float dt = *last > 0 ? (float)(now - *last) : 1.0f / 60;
+    *last = now;
+    return dt < 0.0001f ? 0.0001f : dt > 1.0f / 30 ? 1.0f / 30 : dt;
+}
+
 /* ------------------------------------------------------------ input */
 
 static double g_rep_at;
-static int g_rep_dir;   /* held: 1 up 2 down 3 left 4 right */
+static int g_rep_dir;           /* held: 1 up 2 down 3 left 4 right */
+static SDL_JoystickID g_rep_pad;    /* the controller holding it (0: the touch screen's) */
+static float g_ax[2];           /* the left stick as its events left it: x, y */
 
-static void held(int dir, bool down)
+static void held(int dir, bool down, SDL_JoystickID pad)
 {
     if (down) {
         g_rep_dir = dir;
+        g_rep_pad = pad;
         g_rep_at = ui_time() + 0.38;
     } else if (g_rep_dir == dir) {
         g_rep_dir = 0;
     }
+}
+
+/* No direction held: the dashboard and the in-game menu as they open. A
+ * release that came while neither read the input (a game playing, a game
+ * going) went to the game's loop, and the direction repeated for good. */
+static void dirs_forget(void)
+{
+    g_rep_dir = 0;
+    g_ax[0] = g_ax[1] = 0;
+}
+
+/* the direction repeating still pressed on its controller now: its d-pad or
+ * its left stick (a release not seen ends the repeat all the same) */
+static bool dir_still_held(void)
+{
+    if (!g_rep_pad) {
+        return true;    /* (the touch screen's: its own state each frame) */
+    }
+    SDL_Gamepad *g = SDL_GetGamepadFromID(g_rep_pad);
+    if (!g) {
+        return false;
+    }
+    static const SDL_GamepadButton k_dpad[5] = {SDL_GAMEPAD_BUTTON_INVALID, SDL_GAMEPAD_BUTTON_DPAD_UP,
+                                                SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT,
+                                                SDL_GAMEPAD_BUTTON_DPAD_RIGHT};
+    if (SDL_GetGamepadButton(g, k_dpad[g_rep_dir])) {
+        return true;
+    }
+    const float x = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTX) / 32767.0f;
+    const float y = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY) / 32767.0f;
+    const float v = g_rep_dir == 1 ? -y : g_rep_dir == 2 ? y : g_rep_dir == 3 ? -x : x;
+    return v >= 0.4f;
 }
 
 static void press(int dir)
@@ -552,6 +625,7 @@ static void press(int dir)
     D.in.right |= dir == 4;
     D.in.any = true;
 }
+
 
 static double g_cursor_at;  /* when the pointer showed; 0 hidden */
 
@@ -587,6 +661,8 @@ static bool menu_pad_shortcut(const SDL_GamepadButtonEvent *b, int button)
         code = IM_HKP_TOUCHPAD;
     } else if (button == SDL_GAMEPAD_BUTTON_MISC1) {
         code = IM_HKP_SHARE;
+    } else if (im_hkp_alone(button)) {
+        code = IM_HKP_ALONE + button;
     } else if (gp && SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_GUIDE)) {
         code = IM_HKP_WITH + button;
     } else if (gp && button != SDL_GAMEPAD_BUTTON_BACK && SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_BACK)) {
@@ -595,25 +671,52 @@ static bool menu_pad_shortcut(const SDL_GamepadButtonEvent *b, int button)
     return code != IM_HKP_NONE && code == g_ig_map.hk_pad[IM_HK_MENU];
 }
 
-#ifdef XBASED_UWP
 static bool g_pad_first;  /* (poll_input; each UI's start sets it) */
+#ifdef __ANDROID__
+static void hint_tap_take(In *in);
+/* the fingers on the screen: a drag scrolls, a tap clicks as it lifts */
+static struct {
+    int fingers;
+    float x0, y0, x, y;     /* where the finger went down, where it is (0..1) */
+    float dy;               /* the drag's way since the last step, 720p units */
+    bool drag;
+    bool last;              /* a finger, not a controller's button, the last used */
+} g_touch;
 #endif
+/* The keyboard or the mouse used since this UI started: a controller found
+ * after that leaves the hints as they are. Before it, the controller's
+ * buttons in the hints from the start, as on the Xbox (only a press on it
+ * showed them, the keyboard's until then, #772). */
+static bool g_kbm_used;
+static int g_pad_hint = -1;     /* dash_pad_hint's, -1 none */
+
+void dash_pad_hint(bool pad)
+{
+    g_pad_hint = pad ? 1 : 0;
+}
+
+/* the frame's input taken: nothing pressed, the pointer nowhere, the hints
+ * still the controller's or the keyboard's (the in-game menu closed by a
+ * controller showed the keyboard's keys as it faded, #839) */
+static void in_clear(void)
+{
+    const bool pad = D.in.pad;
+    memset(&D.in, 0, sizeof(D.in));
+    D.in.mx = D.in.my = -1;
+    D.in.pad = pad;
+}
 
 /* the controllers another program's while this window is behind it, when
  * asked (pad.bgignore, #592; the Xbox has no such setting) */
 static bool pads_away(void)
 {
 #ifdef XBASED_UWP
-    (void)g_front_hook;
     return false;
 #else
-    if (g_game_elsewhere) {
-        return true;
-    }
     if (!g_win || !cfg_bool(&D.global, "pad.bgignore", false)) {
         return false;
     }
-    return g_front_hook ? !g_front_hook() : !(SDL_GetWindowFlags(g_win) & SDL_WINDOW_INPUT_FOCUS);
+    return !(SDL_GetWindowFlags(g_win) & SDL_WINDOW_INPUT_FOCUS);
 #endif
 }
 
@@ -660,30 +763,100 @@ static void pointer_rest(void)
     g_ptr_known = true;
 }
 
+#ifdef __ANDROID__
+/* The touch screen's controller in the menus (touch.h): its settings and the
+ * player it plays as they are now; shown, its buttons work the menus as a
+ * controller's do. */
+static void touch_menus_sync(void)
+{
+    const Config *game = g_game_running ? &D.game : NULL;
+    touch_config(cfg_get(&D.global, "touch"), cfg_int(&D.global, "touch.opacity", 60),
+                 cfg_get(&D.global, "touch.layout"), cfg_get(&D.global, "touch.vibrate"),
+                 cfg_get(&D.global, "touch.sticks"));
+    touch_set_player(im_touch_player(&D.global, game));
+    touch_in_menus(true, g_game_running);
+}
+
+static void touch_menus_take(In *in)
+{
+    static NcPadState was;
+    static bool dir_was[5];
+    NcPadState s;
+    memset(&s, 0, sizeof(s));
+    touch_pad(&s);      /* (nothing while it isn't shown) */
+    bool used = false;
+    if (touch_take_menu() && g_game_running) {
+        in->menu = true;    /* its menu button: the game's menu closes */
+        used = true;
+    }
+    /* A, B, X, Y, black, white, the triggers: once a press */
+    bool *const k_out[8] = {&in->ok, &in->back, &in->x, &in->y, &in->rb, &in->lb, &in->lt, &in->rt};
+    for (int i = 0; i < 8; i++) {
+        if (s.analog[i] && !was.analog[i]) {
+            *k_out[i] = true;
+            used = true;
+        }
+    }
+    static const struct {
+        uint16_t bit;
+        size_t off;
+    } k_small[] = {{NC_PAD_START, offsetof(In, start)}, {NC_PAD_BACK, offsetof(In, view)},
+                   {NC_PAD_LTHUMB, offsetof(In, ls)}, {NC_PAD_RTHUMB, offsetof(In, rs)}};
+    for (size_t i = 0; i < sizeof(k_small) / sizeof(k_small[0]); i++) {
+        if ((s.buttons & k_small[i].bit) && !(was.buttons & k_small[i].bit)) {
+            *(bool *)((char *)in + k_small[i].off) = true;
+            used = true;
+        }
+    }
+    /* the d-pad and the left stick: the directions, held ones repeating */
+    const float lx = s.lx / 32767.0f, ly = s.ly / 32767.0f;     /* (y up) */
+    for (int d = 1; d <= 4; d++) {
+        static const uint16_t k_bit[5] = {0, NC_PAD_DPAD_UP, NC_PAD_DPAD_DOWN, NC_PAD_DPAD_LEFT, NC_PAD_DPAD_RIGHT};
+        const float v = d == 1 ? ly : d == 2 ? -ly : d == 3 ? -lx : lx;
+        const bool now = (s.buttons & k_bit[d]) || v > (dir_was[d] ? 0.4f : 0.6f);
+        if (now && !dir_was[d]) {
+            held(d, true, 0);
+            press(d);
+            used = true;
+        } else if (!now && dir_was[d]) {
+            held(d, false, 0);
+        }
+        dir_was[d] = now;
+    }
+    if (used) {
+        in->pad = true;     /* the controller's buttons in the hints */
+        in->any = true;
+        g_touch.last = false;
+        cursor(false);
+    }
+    was = s;
+}
+#endif
+
 static void poll_input(void)
 {
-    static float ax[2];
+    float *const ax = g_ax;
     static bool s_held;     /* the left button down (its release not seen yet) */
     static bool s_shift;    /* Shift down as of the events read so far (a click's, in its order) */
     In *in = &D.in;
-#ifdef XBASED_UWP
-    /* the Xbox: its controller's buttons in the hints until a keyboard is
-     * used (no press yet showed Enter and Esc on a console), in each of
-     * the dashboard and the in-game menu (one process for both) */
+    /* the controller's buttons in the hints until the keyboard or the mouse
+     * is used: on the Xbox always (no press yet showed Enter and Esc on a
+     * console), on the PC with a controller there (#772); in each of the
+     * dashboard and the in-game menu */
     if (g_pad_first) {
         g_pad_first = false;
         in->pad = true;
     }
-#endif
     const bool pad = in->pad;
     memset(in, 0, sizeof(*in));
     in->pad = pad;
     in->pad_button = -1;
     in->mouse_button = 0;
+#ifdef __ANDROID__
+    hint_tap_take(in);
+    touch_menus_sync();
+#endif
     im_set_face(&D.global);
-    if (g_pump_hook) {
-        g_pump_hook();  /* the session frame's mouse, as this window's events (win_main.c) */
-    }
     SDL_Event e;
     for (;;) {
         /* one key and one text a frame: a second waits in the queue for the
@@ -700,9 +873,41 @@ static void poll_input(void)
         if (!SDL_PollEvent(&e)) {
             break;
         }
+#ifdef __ANDROID__
+        if (touch_shown()) {
+            /* the touch screen's controller over the menu: the fingers on
+             * its controls and round them are its, not the menu's (a tap a
+             * little beside a button presses nothing under it), and the
+             * fingers' own mouse there doesn't point */
+            if ((e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION ||
+                 e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) &&
+                touch_event(&e)) {
+                if (touch_take_tap()) {
+                    g_touch.last = true;
+                    cursor(true);
+                    in->moved = in->click = true;   /* (as a tap beside it, below) */
+                    in->clicks = 1;
+                }
+                continue;
+            }
+            const float dpi = SDL_GetWindowPixelDensity(g_win);
+            if ((e.type == SDL_EVENT_MOUSE_MOTION &&
+                 (e.motion.which == SDL_TOUCH_MOUSEID || e.motion.which == SDL_PEN_MOUSEID) &&
+                 touch_at(e.motion.x * dpi, e.motion.y * dpi)) ||
+                ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+                 (e.button.which == SDL_TOUCH_MOUSEID || e.button.which == SDL_PEN_MOUSEID) &&
+                 touch_at(e.button.x * dpi, e.button.y * dpi))) {
+                continue;
+            }
+        }
+#endif
         switch (e.type) {
         case SDL_EVENT_QUIT:
+            g_app_quit = true;
             D.quit = true;
+            break;
+        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            D.quit = true;      /* the window closed: the dashboard's Exit, the in-game menu's game ends */
             break;
         case SDL_EVENT_WINDOW_MOUSE_ENTER:
         case SDL_EVENT_WINDOW_SHOWN:
@@ -731,8 +936,16 @@ static void poll_input(void)
             if (e.key.key != SDLK_UNKNOWN) {
                 in->pad = false;
             }
+#elif defined(__ANDROID__)
+            if (e.key.key != SDLK_AC_BACK) {
+                in->pad = false;    /* (the system's Back gesture is no keyboard) */
+                g_kbm_used = true;
+            }
 #else
             in->pad = false;
+#endif
+#ifndef __ANDROID__
+            g_kbm_used = true;
 #endif
             cursor(false);
             in->key = e.key.key;
@@ -792,6 +1005,10 @@ static void poll_input(void)
                 in->ok = true;
             } else if (k == SDLK_ESCAPE || k == SDLK_BACKSPACE) {
                 in->back = true;
+#ifdef __ANDROID__
+            } else if (k == SDLK_AC_BACK) {
+                in->back = true;    /* Android's back */
+#endif
             } else if (k == SDLK_Q || k == SDLK_PAGEUP) {
                 in->lb = true;
             } else if (k == SDLK_E || k == SDLK_PAGEDOWN) {
@@ -801,11 +1018,7 @@ static void poll_input(void)
             } else if (k == SDLK_Y || k == SDLK_TAB) {
                 in->y = true;
             } else if (k == SDLK_F11 || (k == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT))) {
-                if (g_fs_hook) {
-                    g_fs_hook();
-                } else {
-                    SDL_SetWindowFullscreen(g_win, !(SDL_GetWindowFlags(g_win) & SDL_WINDOW_FULLSCREEN));
-                }
+                SDL_SetWindowFullscreen(g_win, !(SDL_GetWindowFlags(g_win) & SDL_WINDOW_FULLSCREEN));
             }
             break;
         }
@@ -835,13 +1048,31 @@ static void poll_input(void)
                 g_ptr_gx = gx;
                 g_ptr_gy = gy;
                 in->moved = true;
+#ifdef __ANDROID__
+                if (e.motion.which != SDL_TOUCH_MOUSEID && e.motion.which != SDL_PEN_MOUSEID) {
+                    in->pad = false;
+                }
+#else
                 in->pad = false;
+#endif
+                g_kbm_used = true;
                 cursor(true);
             }
             break;
         }
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
+#ifdef __ANDROID__
+            if (e.button.which == SDL_TOUCH_MOUSEID || e.button.which == SDL_PEN_MOUSEID) {
+                /* a finger's (a pen's): its click as it lifts, if it didn't
+                 * drag (the finger events below, a pen's come too); the
+                 * buttons it taps in the hints */
+                cursor(true);
+                in->any = true;
+                break;
+            }
+#endif
             in->pad = false;
+            g_kbm_used = true;
             cursor(true);
             in->any = true;
             in->mouse_button = e.button.button;
@@ -858,12 +1089,82 @@ static void poll_input(void)
             }
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
+#ifdef __ANDROID__
+            if (e.button.which == SDL_TOUCH_MOUSEID || e.button.which == SDL_PEN_MOUSEID) {
+                break;      /* (the finger's lift below decides) */
+            }
+#endif
             if (e.button.button == SDL_BUTTON_LEFT) {
                 s_held = false;
             }
             break;
+#ifdef __ANDROID__
+        case SDL_EVENT_FINGER_DOWN: {
+            g_touch.last = true;
+            /* the fingers SDL knows down: a lift that went to the game (a
+             * finger put down in a menu) left the count behind */
+            int down = 0;
+            SDL_free(SDL_GetTouchFingers(e.tfinger.touchID, &down));
+            if (down <= 1) {
+                g_touch.fingers = 0;
+            }
+            if (!g_touch.fingers++) {
+                g_touch.x0 = g_touch.x = e.tfinger.x;
+                g_touch.y0 = g_touch.y = e.tfinger.y;
+                g_touch.dy = 0;
+                g_touch.drag = false;
+            }
+            break;
+        }
+        case SDL_EVENT_FINGER_MOTION:
+        case SDL_EVENT_FINGER_UP:
+        case SDL_EVENT_FINGER_CANCELED: {
+            /* a finger dragged up or down: the list under it scrolled, a
+             * row's height a step (the mouse wheel's); lifted where it went
+             * down: a tap, the pointer's click. Its places, not its steps:
+             * a quick swipe may come as its lift alone. */
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(g_win, &w, &h);
+            const float k = ui_scale() > 0 ? 1.0f / ui_scale() : 1.0f;
+            if (g_touch.fingers == 1) {
+                g_touch.dy += (e.tfinger.y - g_touch.y) * (float)h * k;
+                g_touch.x = e.tfinger.x;
+                g_touch.y = e.tfinger.y;
+                const float tx = (g_touch.x - g_touch.x0) * (float)w * k, ty = (g_touch.y - g_touch.y0) * (float)h * k;
+                if (!g_touch.drag && fabsf(tx) + fabsf(ty) > 14) {
+                    g_touch.drag = true;
+                }
+                if (g_touch.drag) {
+                    for (; g_touch.dy >= 48; g_touch.dy -= 48) {
+                        in->wheel += 1;
+                    }
+                    for (; g_touch.dy <= -48; g_touch.dy += 48) {
+                        in->wheel -= 1;
+                    }
+                }
+            }
+            if (e.type == SDL_EVENT_FINGER_MOTION) {
+                break;
+            }
+            if (g_touch.fingers == 1 && !g_touch.drag && e.type == SDL_EVENT_FINGER_UP) {
+                cursor(true);
+                in->moved = true;   /* a tap: the pointer's hover (the row it's on chosen, its help) */
+                in->click = true;   /* and click */
+                in->clicks = 1;
+            }
+            if (g_touch.fingers > 0) {
+                g_touch.fingers--;
+            }
+            break;
+        }
+#endif
         case SDL_EVENT_MOUSE_WHEEL:
             in->wheel += e.wheel.y;
+#if defined(_WIN32) && !defined(XBASED_UWP)
+            in->wheel_ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+#else
+            in->wheel_ctrl = (SDL_GetModState() & SDL_KMOD_CTRL) != 0;
+#endif
             cursor(true);
             break;
         case SDL_EVENT_JOYSTICK_ADDED:
@@ -878,12 +1179,16 @@ static void poll_input(void)
                 }
                 for (int i = 0; i < 8 && !open; i++) {
                     if (!g_pads[i]) {
+                        im_digital_triggers(e.gdevice.which);
                         g_pads[i] = SDL_OpenGamepad(e.gdevice.which);
                         open = true;
                     }
                 }
             }
             dash_toast_row_done("pad.dc");      /* a controller back: its notice goes */
+            if (!g_kbm_used) {
+                in->pad = true;     /* (one there as the UI started comes in so too) */
+            }
             break;
         case SDL_EVENT_GAMEPAD_REMOVED:
             for (int i = 0; i < 8; i++) {
@@ -902,17 +1207,30 @@ static void poll_input(void)
             const int button = im_face(e.gbutton.button);   /* as its label says (pad.face) */
             g_last_pad = e.gbutton.which;
             in->pad = true;
+#ifdef __ANDROID__
+            g_touch.last = false;
+#endif
             cursor(false);
             if (down) {
                 in->pad_button = button;
                 in->any = true;
                 in->menu |= g_game_running && menu_pad_shortcut(&e.gbutton, button);
+                /* (a shortcut's button being set: Guide or Back held with it) */
+                SDL_Gamepad *gp = SDL_GetGamepadFromID(e.gbutton.which);
+                in->pad_with = !gp ? 0
+                               : button != SDL_GAMEPAD_BUTTON_GUIDE && SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_GUIDE)
+                                   ? 1 + SDL_GAMEPAD_BUTTON_GUIDE
+                               : button != SDL_GAMEPAD_BUTTON_BACK && SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_BACK)
+                                   ? 1 + SDL_GAMEPAD_BUTTON_BACK
+                                   : 0;
+            } else {
+                in->pad_up = 1 + button;
             }
             switch (button) {
-            case SDL_GAMEPAD_BUTTON_DPAD_UP: held(1, down); if (down) press(1); break;
-            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: held(2, down); if (down) press(2); break;
-            case SDL_GAMEPAD_BUTTON_DPAD_LEFT: held(3, down); if (down) press(3); break;
-            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: held(4, down); if (down) press(4); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_UP: held(1, down, e.gbutton.which); if (down) press(1); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: held(2, down, e.gbutton.which); if (down) press(2); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_LEFT: held(3, down, e.gbutton.which); if (down) press(3); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: held(4, down, e.gbutton.which); if (down) press(4); break;
             case SDL_GAMEPAD_BUTTON_SOUTH: in->ok |= down; break;
             case SDL_GAMEPAD_BUTTON_EAST: in->back |= down; break;
             case SDL_GAMEPAD_BUTTON_WEST: in->x |= down; break;
@@ -925,6 +1243,36 @@ static void poll_input(void)
             case SDL_GAMEPAD_BUTTON_RIGHT_STICK: in->rs |= down; break;
             default: break;
             }
+            break;
+        }
+        case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+        case SDL_EVENT_JOYSTICK_BUTTON_UP: {
+            /* an original Xbox pad's white and black, outside SDL's
+             * mapping on Linux: LB and RB here as in the games (#793) */
+            const int button = im_duke_bw_shoulder(e.jbutton.which, e.jbutton.button);
+            const bool down = e.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN;
+            if (button < 0 && down && !pads_away()) {
+                /* a handheld's extra button (a shortcut's alone, #813) */
+                const int raw = im_pad_extra_button(e.jbutton.which, e.jbutton.button);
+                if (raw >= 0) {
+                    in->pad_raw = 1 + raw;
+                    in->pad = in->any = true;
+                    in->menu |= g_game_running && IM_HKP_RAW + raw == g_ig_map.hk_pad[IM_HK_MENU];
+                }
+            }
+            if (button < 0 || (down && pads_away())) {
+                break;
+            }
+            g_last_pad = e.jbutton.which;
+            in->pad = true;
+#ifdef __ANDROID__
+            g_touch.last = false;
+#endif
+            cursor(false);
+            if (down) {
+                in->any = true;
+            }
+            *(button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ? &in->lb : &in->rb) |= down;
             break;
         }
         case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
@@ -960,11 +1308,11 @@ static void poll_input(void)
                 const int neg = a ? 1 : 3, pos = a ? 2 : 4;
                 if (fabsf(v) > 0.6f && fabsf(was) <= 0.6f) {
                     in->pad = true;
-                    held(v < 0 ? neg : pos, true);
+                    held(v < 0 ? neg : pos, true, e.gaxis.which);
                     press(v < 0 ? neg : pos);
                 } else if (fabsf(v) < 0.4f && fabsf(was) >= 0.4f) {
-                    held(neg, false);
-                    held(pos, false);
+                    held(neg, false, e.gaxis.which);
+                    held(pos, false, e.gaxis.which);
                 }
             }
             break;
@@ -973,6 +1321,9 @@ static void poll_input(void)
             break;
         }
     }
+#ifdef __ANDROID__
+    touch_menus_take(in);
+#endif
     /* the pointer: hidden until the mouse moves, hidden again by the
      * keyboard or a gamepad or after a few still seconds; nothing points
      * while it's hidden */
@@ -980,11 +1331,8 @@ static void poll_input(void)
         cursor(false);
     }
     float mx = 0, my = 0;
-    float dpi = 1.0f;
-    if (!g_ptr_hook || !g_ptr_hook(&mx, &my)) {
-        SDL_GetMouseState(&mx, &my);
-        dpi = SDL_GetWindowPixelDensity(g_win);
-    }
+    SDL_GetMouseState(&mx, &my);
+    const float dpi = SDL_GetWindowPixelDensity(g_win);
     in->mx = g_cursor_at > 0 ? (mx * dpi - ui_ox()) / ui_scale() : -1;
     in->my = g_cursor_at > 0 ? my * dpi / ui_scale() : -1;
     if (g_cursor_at <= 0) {
@@ -997,6 +1345,9 @@ static void poll_input(void)
 #else
     in->shift |= (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
 #endif
+    if (g_rep_dir && !dir_still_held()) {
+        g_rep_dir = 0;
+    }
     if (g_rep_dir && ui_time() >= g_rep_at) {
         press(g_rep_dir);
         in->repeat = true;
@@ -1077,7 +1428,7 @@ static void auto_poll(void)
                     SDL_INIT_INTERFACE(&d);
                     d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
                     d.naxes = SDL_GAMEPAD_AXIS_COUNT;
-                    d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+                    d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT + 2;  /* (two past its mapping: a handheld's own) */
                     d.name = "xbased virtual gamepad";
                     vj = SDL_OpenJoystick(SDL_AttachVirtualJoystick(&d));
                 }
@@ -1115,6 +1466,10 @@ static void auto_poll(void)
             static char typed[256];
             snprintf(typed, sizeof(typed), "%s", line + 5);
             in->text = typed;
+        } else if (!strncmp(line, "CTRL ", 5) || !strncmp(line, "CTRL+SHIFT ", 11)) {
+            /* a key with Ctrl (and Shift) held, for a text field (a real press reads them from the keyboard) */
+            in->mod = SDL_KMOD_LCTRL | (line[4] == '+' ? SDL_KMOD_LSHIFT : 0);
+            in->key = SDL_GetKeyFromName(strchr(line, ' ') + 1);
         } else if (!strncmp(line, "KEY ", 4)) {
             /* a key as the keyboard sends it (its SDL name: Return, Backspace, Down, X) */
             SDL_Event e = {0};
@@ -1218,19 +1573,72 @@ static float glyph_w(int which, float size)
     return D.in.pad ? size : ui_text_width(k_key[which], size * 0.62f, UI_FONT_BOLD) + size * 0.6f;
 }
 
+/* the hints' size, 1 as they are (draw_hints_fit) */
+static float g_hint_k = 1;
+
+#ifdef __ANDROID__
+/* A hint tapped (a touch screen's): its button pressed, in the next
+ * frame's input. which: draw_button_glyph's (A, B, X, Y, the triggers, View) */
+static int g_hint_tap = -1;
+
+static void hint_tap_check(float x0, float y0, float x1, float y1, int which)
+{
+    if (D.in.click && D.in.mx >= x0 && D.in.mx < x1 && D.in.my >= y0 && D.in.my < y1) {
+        g_hint_tap = which;
+    }
+}
+
+static void hint_tap_take(In *in)
+{
+    switch (g_hint_tap) {
+    case 0:
+        in->ok = true;
+        break;
+    case 1:
+        in->back = true;
+        break;
+    case 2:
+        in->x = true;
+        break;
+    case 3:
+        in->y = true;
+        break;
+    case 4:
+        in->rt = true;
+        break;
+    case 5:
+        in->view = true;
+        break;
+    default:
+        return;
+    }
+    in->any = true;
+    g_hint_tap = -1;
+}
+#endif
+
 float draw_hint_at(float px, int which, const char *text)
 {
-    const float py = ui_h() - 58, s = 30;
+    const float k = g_hint_k, s = 30 * k, py = ui_h() - 58 + (30 - s) / 2;
+#ifdef __ANDROID__
+    const float x0 = px;
+#endif
     draw_button_glyph(px, py, which, s);
-    px += glyph_w(which, s) + 10;
-    return px + ui_text(px, py + 3, text, 22, UI_FONT_REGULAR, UI_WHITE, UI_ALIGN_LEFT) + 34;
+    px += glyph_w(which, s) + 10 * k;
+#ifdef __ANDROID__
+    px += ui_text(px, py + 3 * k, text, 22 * k, UI_FONT_REGULAR, UI_WHITE, UI_ALIGN_LEFT) + 34 * k;
+    hint_tap_check(x0 - 12, py - 14, px - 22 * k, py + s + 14, which);
+    return px;
+#else
+    return px + ui_text(px, py + 3 * k, text, 22 * k, UI_FONT_REGULAR, UI_WHITE, UI_ALIGN_LEFT) + 34 * k;
+#endif
 }
 
 /* A hint whose glyph is a name of its own (a combination: "L3 + R3") on a
  * dark key, filled from the left as far as fill (0..1: a hold's progress) */
 float draw_hint_named(float px, const char *glyph, const char *text, float fill)
 {
-    const float py = ui_h() - 58, s = 30;
+    const float k = g_hint_k, s = 30 * k, py = ui_h() - 58 + (30 - s) / 2;
     const float w = ui_text_width(glyph, s * 0.56f, UI_FONT_BOLD) + s * 0.7f, h = s * 0.84f;
     ui_round(px, py + s * 0.08f, w, h, h / 2, ui_alpha((UiColor){0x30, 0x34, 0x30, 0xFF}, 0.95f));
     if (fill > 0) {
@@ -1238,8 +1646,22 @@ float draw_hint_named(float px, const char *glyph, const char *text, float fill)
         ui_round(px, py + s * 0.08f, fw, h, fminf(h, fw) / 2, ui_alpha(UI_GREEN, 0.9f));
     }
     ui_text(px + w / 2, py + s * 0.19f, glyph, s * 0.56f, UI_FONT_BOLD, UI_WHITE, UI_ALIGN_CENTER);
-    px += w + 10;
-    return px + ui_text(px, py + 3, text, 22, UI_FONT_REGULAR, UI_WHITE, UI_ALIGN_LEFT) + 34;
+    px += w + 10 * k;
+    return px + ui_text(px, py + 3 * k, text, 22 * k, UI_FONT_REGULAR, UI_WHITE, UI_ALIGN_LEFT) + 34 * k;
+}
+
+float hint_width(int which, const char *glyph, const char *text)
+{
+    const float s = 30;
+    const float gw = glyph ? ui_text_width(glyph, s * 0.56f, UI_FONT_BOLD) + s * 0.7f : glyph_w(which, s);
+    return gw + 10 + ui_text_width(text, 22, UI_FONT_REGULAR) + 34;
+}
+
+void draw_hints_fit(float w)
+{
+    /* (the last hint's gap past the right margin's 60) */
+    const float room = ui_w() - 60 - 60 + 34;
+    g_hint_k = w > room ? fmaxf(room / w, 0.6f) : 1;
 }
 
 float draw_hints(const char *a, const char *b, const char *x, const char *y)
@@ -1256,7 +1678,8 @@ float draw_hints(const char *a, const char *b, const char *x, const char *y)
 
 /* The day as the console's corner says it, under the time, in the
  * interface's language: the weekday, the day and the month (the month's
- * genitive in Russian and Polish) */
+ * genitive in Russian and Polish; in English the day first where the
+ * system's region puts it first) */
 static void date_text(const struct tm *t, char *out, size_t n)
 {
     static const char *const k_wd[L_COUNT][7] = {
@@ -1296,7 +1719,13 @@ static void date_text(const struct tm *t, char *out, size_t n)
     const int l = (int)i18n_lang(), wd = t->tm_wday % 7, mo = t->tm_mon % 12, d = t->tm_mday;
     const char *w = k_wd[l][wd], *m = k_mon[l][mo];
     switch (l) {
-    case L_EN: snprintf(out, n, "%s, %s %d", w, m, d); break;
+    case L_EN:
+        if (i18n_day_first()) {
+            snprintf(out, n, "%s, %d %s", w, d, m);     /* the region's order (#795) */
+        } else {
+            snprintf(out, n, "%s, %s %d", w, m, d);
+        }
+        break;
     case L_ES: case L_PT: snprintf(out, n, "%s, %d de %s", w, d, m); break;
     case L_FR: case L_IT: snprintf(out, n, "%s %d %s", w, d, m); break;
     case L_DE: snprintf(out, n, "%s, %d. %s", w, d, m); break;
@@ -1324,12 +1753,6 @@ void draw_header(const char *title, const char *sub)
     const float W = ui_w();
     ui_rect_hgrad(0, 34, W * 0.7f, 2, ui_alpha(UI_GREEN, 0.0f), ui_alpha(UI_GREEN, 0.0f));
     ui_glow(110, 62, 120, ui_alpha(UI_GREEN, 0.25f));
-    ui_text(60, 30, title, 46, UI_FONT_BOLD, UI_GREEN_HI, UI_ALIGN_LEFT);
-    if (sub) {
-        ui_text(62, 82, sub, 20, UI_FONT_REGULAR, UI_GREY, UI_ALIGN_LEFT);
-    }
-    ui_rect_hgrad(60, 110, W - 120, 2, ui_alpha(UI_GREEN, 0.9f), ui_alpha(UI_GREEN, 0.0f));
-    /* the clock */
     time_t now = time(NULL);
     struct tm tmv;
 #ifdef _WIN32
@@ -1337,7 +1760,18 @@ void draw_header(const char *title, const char *sub)
 #else
     localtime_r(&now, &tmv);
 #endif
-    /* the time, its colon breathing with the seconds, the day under it */
+    char day[96];
+    date_text(&tmv, day, sizeof(day));
+    /* the title up to the day at the right: a long one smaller, then cut */
+    const float room = W - 120 - ui_text_width(day, 19, UI_FONT_REGULAR) - 24;
+    const float tw = ui_text_width(title, 46, UI_FONT_BOLD);
+    const float fs = tw > room ? fmaxf(28, 46 * room / tw) : 46;
+    ui_text_fit(60, 30 + (46 - fs) * 0.6f, title, fs, UI_FONT_BOLD, UI_GREEN_HI, UI_ALIGN_LEFT, room);
+    if (sub) {
+        ui_text(62, 82, sub, 20, UI_FONT_REGULAR, UI_GREY, UI_ALIGN_LEFT);
+    }
+    ui_rect_hgrad(60, 110, W - 120, 2, ui_alpha(UI_GREEN, 0.9f), ui_alpha(UI_GREEN, 0.0f));
+    /* the clock: the time, its colon breathing with the seconds, the day under it */
     char hm[16];
     snprintf(hm, sizeof(hm), "%s", dash_hm(tmv.tm_hour, tmv.tm_min));
     g_clock_left = W - 60 - ui_text_width(hm, 30, UI_FONT_BOLD);
@@ -1354,8 +1788,6 @@ void draw_header(const char *title, const char *sub)
     } else {
         ui_text(W - 60, 26, hm, 30, UI_FONT_BOLD, UI_GREEN_HI, UI_ALIGN_RIGHT);
     }
-    char day[96];
-    date_text(&tmv, day, sizeof(day));
     ui_text(W - 60, 66, day, 19, UI_FONT_REGULAR, UI_GREY, UI_ALIGN_RIGHT);
 }
 
@@ -1456,29 +1888,29 @@ bool list_row(List *l, const char *label, const char *value, int *delta)
         delta = NULL;           /* drawn without its arrows, as a row that can't change */
     }
     if (row_common(l, delta, &ry, &sel)) {
-        const float ty = ry + (l->row_h - 26) / 2 - 2;
+        const float fs = l->fs > 0 ? l->fs : 26, ty = ry + (l->row_h - fs) / 2 - 2;
         /* the label and the value share the row: each its width while
          * they fit, else the value at least half of it, the label the rest
          * (#336: a long label cut while a short value left room, a game's
          * "global (...)" values cut beside short labels) */
         const bool arrows = delta && sel;
         const int vfont = arrows ? UI_FONT_BOLD : UI_FONT_REGULAR, lfont = sel ? UI_FONT_BOLD : UI_FONT_REGULAR;
-        const float lw = ui_text_width(label, 26, lfont), lfree = l->w - 24 - lw - (arrows ? 52 : 0) - 40;
+        const float lw = ui_text_width(label, fs, lfont), lfree = l->w - 24 - lw - (arrows ? 52 : 0) - 40;
         const float vmax = lfree > l->w * 0.5f ? lfree : l->w * 0.5f;
-        const float vwant = value ? ui_text_width(value, 26, vfont) : 0;
+        const float vwant = value ? ui_text_width(value, fs, vfont) : 0;
         const float vroom = value ? (vwant < vmax ? vwant : vmax) + (arrows ? 52 : 0) + 28 : 0;
         const UiColor lc = off == LIST_OFF ? ui_alpha(UI_GREY, 0.5f) : sel ? UI_WHITE : UI_GREY;
-        ui_text_fit(l->x + 12, ty, label, 26, sel ? UI_FONT_BOLD : UI_FONT_REGULAR, lc, UI_ALIGN_LEFT,
+        ui_text_fit(l->x + 12, ty, label, fs, sel ? UI_FONT_BOLD : UI_FONT_REGULAR, lc, UI_ALIGN_LEFT,
                     l->w - 24 - vroom);
         if (value) {
             const float vx = l->w - 12;
             UiColor vc = off ? ui_alpha(UI_GREY, off == LIST_OFF ? 0.5f : 0.8f) : sel ? UI_GREEN_HI : UI_GREEN;
             if (arrows) {
-                ui_text(l->x + vx, ty, ">", 26, UI_FONT_BOLD, vc, UI_ALIGN_RIGHT);
-                const float vw = ui_text_fit(l->x + vx - 22, ty, value, 26, UI_FONT_BOLD, vc, UI_ALIGN_RIGHT, vmax);
-                ui_text(l->x + vx - 30 - vw, ty, "<", 26, UI_FONT_BOLD, vc, UI_ALIGN_RIGHT);
+                ui_text(l->x + vx, ty, ">", fs, UI_FONT_BOLD, vc, UI_ALIGN_RIGHT);
+                const float vw = ui_text_fit(l->x + vx - 22, ty, value, fs, UI_FONT_BOLD, vc, UI_ALIGN_RIGHT, vmax);
+                ui_text(l->x + vx - 30 - vw, ty, "<", fs, UI_FONT_BOLD, vc, UI_ALIGN_RIGHT);
             } else {
-                ui_text_fit(l->x + vx, ty, value, 26, UI_FONT_REGULAR, vc, UI_ALIGN_RIGHT, vmax);
+                ui_text_fit(l->x + vx, ty, value, fs, UI_FONT_REGULAR, vc, UI_ALIGN_RIGHT, vmax);
             }
         }
         /* mouse: a click on a value's arrows changes it */
@@ -1496,7 +1928,7 @@ bool list_row(List *l, const char *label, const char *value, int *delta)
 void list_heading(List *l, const char *title)
 {
     const int i = l->count++;
-    if (l->nhead < 8) {
+    if (l->nhead < (int)(sizeof(l->head) / sizeof(l->head[0]))) {
         l->head[l->nhead++] = i;
     }
     if (i < *l->scroll || i >= *l->scroll + l->visible) {
@@ -1566,7 +1998,7 @@ void list_end(List *l)
          * A section starts after each heading, and at the top when rows
          * come before the first heading. */
         if (l->nhead && (D.in.lb || D.in.rb)) {
-            int starts[9], ns = 0;
+            int starts[41], ns = 0;
             if (l->head[0] > 0) {
                 starts[ns++] = 0;
             }
@@ -1694,11 +2126,19 @@ float dash_list_h(float y, float row_h)
     return (rows < 3 ? 3 : rows) * row_h;
 }
 
+void dash_help_area(float x, float w)
+{
+    g_help_x = x;
+    g_help_w = w;
+}
+
 void dash_help_draw(void)
 {
     const char *s = g_help;
     const int when = g_help_when;
+    const float hx = g_help_x, hw = g_help_w;
     g_help = NULL;
+    g_help_x = g_help_w = 0;
     if (!s || dash_toast_on()) {
         return;     /* a notice in its place */
     }
@@ -1706,7 +2146,7 @@ void dash_help_draw(void)
     const char *note = !g_game_running ? NULL
                        : when == HELP_NEXT_START ? T(S_NEEDS_RESTART)
                        : when == HELP_ON_RESUME ? T(S_H_APPLIES_NOW) : NULL;
-    const float W = ui_w(), x = 76, tw = W - 172, fs = 20, lh = 28;
+    const float W = ui_w(), x = hw > 0 ? hx + 16 : 76, tw = hw > 0 ? hw - 16 : W - 172, fs = 20, lh = 28;
     const float top = g_help_under < dash_help_top() ? g_help_under : dash_help_top();
     enum { VIS = 3, MAXL = 16 };
     static char lines[MAXL][512];
@@ -1742,7 +2182,7 @@ void dash_help_draw(void)
         }
     }
     /* a thin green mark beside it: whose the text is */
-    ui_round(60, top + 3, 3, (n < VIS ? n : VIS) * lh - 8, 1.5f, ui_alpha(UI_GREEN, 0.55f));
+    ui_round(x - 16, top + 3, 3, (n < VIS ? n : VIS) * lh - 8, 1.5f, ui_alpha(UI_GREEN, 0.55f));
     ui_clip(x - 2, top - 2, tw + 8, VIS * lh);
     for (int i = 0; i < n; i++) {
         const float y = top + i * lh - off;
@@ -1770,9 +2210,10 @@ static const struct {
     int when;
 } k_opt_help[] = {
     {S_RENDER_SCALE, S_H_SCALE, HELP_ON_RESUME}, {S_ASPECT, S_H_ASPECT, HELP_NOW},
-    {S_OVERSCAN, S_H_OVERSCAN, HELP_NOW}, {S_CROP_H, S_H_CROP, HELP_NOW}, {S_CROP_V, S_H_CROP, HELP_NOW},
+    {S_OVERSCAN, S_H_OVERSCAN, HELP_NOW}, {S_CROP_LEFT, S_H_CROP, HELP_NOW}, {S_CROP_RIGHT, S_H_CROP, HELP_NOW},
+    {S_CROP_TOP, S_H_CROP, HELP_NOW}, {S_CROP_BOTTOM, S_H_CROP, HELP_NOW},
     {S_FXAA, S_H_FXAA, HELP_NOW}, {S_ANISO, S_H_ANISO, HELP_ON_RESUME}, {S_UPSCALE, S_H_UPSCALE, HELP_NOW},
-    {S_DOWNSAMPLE, S_H_DOWNSAMPLE, HELP_NOW}, {S_SMOOTH2D, S_H_SMOOTH2D, HELP_NOW},
+    {S_DOWNSAMPLE, S_H_DOWNSAMPLE, HELP_NOW},
     {S_CRT, S_H_CRT, HELP_NOW}, {S_BFI, S_H_BFI, HELP_NOW}, {S_SIGNAL, S_H_SIGNAL, HELP_NOW}, {S_FULLSCREEN, S_H_FULLSCREEN, HELP_NOW},
     {S_SHOW_FPS, S_H_SHOW_FPS, HELP_NOW},
 #ifndef XBASED_UWP
@@ -1786,10 +2227,11 @@ static const struct {
     {S_P720, S_H_VMODE, HELP_NEXT_START}, {S_I1080, S_H_VMODE, HELP_NEXT_START},
     {S_PAL_GAMES, S_H_PAL, HELP_NEXT_START}, {S_RAM_SIZE, S_H_RAM, HELP_NEXT_START},
     {S_AVPACK, S_H_AVPACK, HELP_NEXT_START}, {S_DISC_SPEED, S_H_DISC, HELP_ON_RESUME},
-    {S_LOAD_RAM, S_H_LOAD_RAM, HELP_NEXT_START},
+    {S_HDD_E, S_H_HDD_E, HELP_NEXT_START},
+    {S_LOAD_RAM, S_H_LOAD_RAM, HELP_NEXT_START}, {S_BOOT_ANIM, S_H_BOOT_ANIM, HELP_NEXT_START},
     {S_SHADERS_MODE, S_H_SHADERS, HELP_ON_RESUME}, {S_PREBUILD, S_H_PREBUILD, HELP_NEXT_START},
     {S_UI_LANG, S_H_UI_LANG, HELP_NOW}, {S_COVERS_ONLINE, S_H_COVERS, HELP_NOW},
-    {S_ANIMATED_BG, S_H_ANIM_BG, HELP_NOW}, {S_TRANSITIONS, S_H_TRANSITIONS, HELP_NOW},
+    {S_BACKGROUND, S_H_BACKGROUND, HELP_NOW}, {S_TRANSITIONS, S_H_TRANSITIONS, HELP_NOW},
     {S_UI_43, S_H_UI43, HELP_NOW}, {S_CHECK_UPDATES, S_H_CHECK_UPDATES, HELP_NOW},
     {S_SHOW_HIDDEN, S_H_SHOW_HIDDEN, HELP_NOW}, {S_CLOCK_12H, S_H_CLOCK12, HELP_NOW},
     {S_FAV_FIRST, S_H_FAV_FIRST, HELP_NOW}, {S_LAST_FIRST, S_H_LAST_FIRST, HELP_NOW},
@@ -1802,6 +2244,13 @@ static const struct {
     {S_MOUSE_SENS, S_H_MOUSE_SENS, HELP_ON_RESUME}, {S_GUN_SIGHT, S_H_GUN_SIGHT, HELP_ON_RESUME},
     {S_PRESS_AMOUNT, S_H_PRESS_AMOUNT, HELP_ON_RESUME},
     {S_COMMUNICATOR, S_H_COMMUNICATOR, HELP_NEXT_START}, {S_MEMORY_UNIT, S_H_MEMORY_UNIT, HELP_NEXT_START},
+#ifdef __ANDROID__
+    {S_TOUCH_PAD, S_H_TOUCH_PAD, HELP_ON_RESUME}, {S_TOUCH_OPACITY, S_H_TOUCH_OPACITY, HELP_ON_RESUME},
+    {S_TOUCH_STICKS, S_H_TOUCH_STICKS, HELP_ON_RESUME},
+    {S_TOUCH_VIBRATE, S_H_TOUCH_VIBRATE, HELP_ON_RESUME}, {S_PHONE_REFRESH, S_H_PHONE_REFRESH, HELP_NEXT_START},
+    {S_PHONE_SUSTAINED, S_H_PHONE_SUSTAINED, HELP_NEXT_START},
+    {S_GPU_DRIVER, S_H_GPU_DRIVER, HELP_NEXT_START},
+#endif
 };
 
 /* the option's help when its row is the selected one */
@@ -1893,6 +2342,25 @@ void opt_next_game_default(const char *v)
     g_game_def = v;
 }
 
+static bool g_opens, g_opened;     /* opt_next_opens, opt_opened */
+
+void opt_next_opens(void)
+{
+    g_opens = true;
+}
+
+bool opt_opened(void)
+{
+    const bool o = g_opened;
+    g_opened = false;
+    return o;
+}
+
+bool dash_over_game(void)
+{
+    return g_game_running;
+}
+
 void opt_choice_avail(List *l, enum UiStr label, const char *key, const char *const *vals, const char *const *names,
                       int n, const char *def, const bool *avail, enum UiStr why)
 {
@@ -1914,10 +2382,16 @@ void opt_choice_avail(List *l, enum UiStr label, const char *key, const char *co
         value_text(D.editing_game ? v : (v ? v : def), gv ? gv : def, choice_name, &ctx, text, sizeof(text));
     }
     int delta = 0;
+    const bool opens = g_opens;
+    g_opens = false;
     const bool chosen = list_row(l, T(label), text, &delta);
     opt_help(l, label);
     if (shown && !list_selected(l)) {
         g_unavail.key = NULL;   /* gone from the row: the setting's own value again */
+    }
+    if (chosen && opens) {
+        g_opened = true;
+        return;
     }
     if (chosen) {
         delta = 1;
@@ -2125,17 +2599,14 @@ void states_dir(const LibGame *g, char *out, size_t n)
     snprintf(out, n, "%sstates/%s", cfg_data_dir(), g->g.key);
 }
 
-static SDL_Process *g_child;
-static double g_hide_at;    /* the window's hiding: the game's taking over, or this time (0: hidden) */
-static bool child_running(void);
-
 /* The way into a game and back: the screen as it was breaks into shards
- * (the launch's sound over it), the game's window comes up on the black
- * left behind; back from it, the screen rushes in out of black. The
- * screen's picture: a layer of the window's size (drawn into, the frame
- * the launch was asked in; each frame on the way back). */
-#define GO_OUT 0.5          /* seconds */
-#define GO_BACK 0.42
+ * (the launch's sound over it), the game comes up on the black left
+ * behind; back from it, the same backwards, the shards flying in and
+ * closing up (the launch's sound backwards). The screen's
+ * picture: a layer of the window's size (drawn into, the frame the launch
+ * was asked in; each frame on the way back). */
+#define GO_OUT 1.1          /* seconds: as long as the launch's sound (sound.c) */
+#define GO_BACK 1.1         /* the launch's break backwards, as long */
 static struct {
     bool on;                /* breaking */
     double t0;              /* since (< 0: the screen's picture not taken yet) */
@@ -2144,185 +2615,34 @@ static struct {
     bool has_extra;
     UiTex *pic;
     char game[1024];        /* the game's disc (the library's path), its time played counted as it ends */
-    uint64_t t_start;       /* when its process started (SDL_GetTicks), 0: none */
+    uint64_t t_start;       /* when it started (SDL_GetTicks), 0: none */
+    uint64_t paused_ms;     /* its session's time paused (dash_game_over) */
+    bool go;                /* the game chosen: dash_run returns for it (dash_go) */
 } g_go;
 
-#ifdef XBASED_UWP
-static bool g_uwp_go;   /* go_spawn: the game in this process (dash_uwp_go) */
+/* The dashboard as its game started, all of it kept for its return: the
+ * game's in-game menu has the dashboard's state meanwhile (dash_ingame). */
+static Dash g_kept;
+static bool g_kept_on;
 
-bool dash_uwp_go(const char **path, const char **extra)
+bool dash_go(const char **path, const char **extra)
 {
     *path = g_go.path;
     *extra = g_go.has_extra ? g_go.extra : NULL;
-    return g_uwp_go;
-}
-#endif
-
-#ifdef _WIN32
-static HANDLE g_follow;     /* the game's process on Windows (follow below) */
-
-/* s, quoted for a Windows command line, after cmd's n bytes */
-static size_t quote_arg(char *cmd, size_t n, size_t size, const char *s)
-{
-    size_t slashes = 0;
-    if (n && n + 1 < size) {
-        cmd[n++] = ' ';
-    }
-    if (n + 1 < size) {
-        cmd[n++] = '"';
-    }
-    for (; *s && n + 4 < size; s++) {
-        slashes = *s == '\\' ? slashes + 1 : 0;
-        cmd[n++] = *s;
-    }
-    for (; slashes && n + 3 < size; slashes--) {
-        cmd[n++] = '\\';    /* a closing quote after backslashes: each doubled */
-    }
-    if (n + 1 < size) {
-        cmd[n++] = '"';
-    }
-    cmd[n] = 0;
-    return n;
-}
-#endif
-
-/* The file a game's processes note their time paused in (win_main.c
- * paused_note: a line of milliseconds each, a restart's run its own), for
- * the session the dashboard starts (#379) */
-static void paused_file(char *out, size_t n)
-{
-    snprintf(out, n, "%ssession_paused.txt", cfg_data_dir());
+    const bool go = g_go.go;
+    g_go.go = false;
+    return go;
 }
 
-/* the session's time paused, its file gone after */
-static uint64_t session_paused_ms(void)
-{
-    char p[1200];
-    paused_file(p, sizeof(p));
-    uint64_t sum = 0;
-    FILE *f = fopen(p, "r");
-    if (f) {
-        unsigned long long v;
-        while (fscanf(f, "%llu", &v) == 1) {
-            sum += v;
-        }
-        fclose(f);
-    }
-    remove(p);
-    return sum;
-}
-
-static void go_spawn(void)
+/* Into the game: dash_run returns for it (win_main.c runs it on this
+ * window), the dashboard kept for its end */
+static void go_game(void)
 {
     dash_mu_sync();     /* what xemu wrote to the unit's image, in before the game */
-    {
-        char p[1200];
-        paused_file(p, sizeof(p));
-        remove(p);      /* (one an earlier session's crash left) */
-        /* this process waits for the game's: its Quit to dashboard comes
-         * back here, where one started on its own starts a dashboard
-         * (win_main.c quit_to_dash, #404) */
-        char pid[24];
-#ifdef _WIN32
-        snprintf(pid, sizeof(pid), "%lu", (unsigned long)GetCurrentProcessId());
-#else
-        snprintf(pid, sizeof(pid), "%ld", (long)getpid());
-#endif
-#ifdef _WIN32
-        SetEnvironmentVariableA("XBASED_PAUSED_FILE", p);
-        SetEnvironmentVariableA("XBASED_DASH_PID", pid);
-#else
-        setenv("XBASED_PAUSED_FILE", p, 1);
-        setenv("XBASED_DASH_PID", pid, 1);
-#endif
-    }
-#ifdef XBASED_UWP
-    {
-        /* the Xbox: the game is this app started again with it (uwp.h);
-         * the session (the game, when it started) goes with it, for the
-         * dashboard's next start to count its time played (uwp_session) */
-        char t0[32];
-        snprintf(t0, sizeof(t0), "%lld", (long long)time(NULL));
-        SetEnvironmentVariableA("XBASED_SESSION_GAME", g_go.game[0] ? g_go.game : NULL);
-        SetEnvironmentVariableA("XBASED_SESSION_T0", g_go.game[0] ? t0 : NULL);
-        dash_save_wait();       /* the settings written before the app starts again */
-        if (!g_go.has_extra || !strncmp(g_go.extra, "loadstate=", 10) || !strncmp(g_go.extra, "xbe=", 4)) {
-            /* the game in this process: the dashboard closes and win_main.c
-             * goes on into the game, the screen black between them, as on
-             * the PC (the app started again showed the console's splash
-             * screen, the app's logo, between them); the Xbox's own
-             * dashboard still through a restart */
-            g_uwp_go = true;
-            D.quit = true;
-            return;
-        }
-        const char *av[2] = {g_go.path, g_go.has_extra ? g_go.extra : NULL};
-        uwp_restart(g_go.has_extra ? 2 : 1, av);
-        uwp_note_clear();       /* refused: no game at the next start */
-        SetEnvironmentVariableA("XBASED_SESSION_GAME", NULL);
-        SetEnvironmentVariableA("XBASED_SESSION_T0", NULL);
-        dash_toast("The game couldn't start (the console didn't restart the app)");
-        g_go.back = ui_time();
-        return;
-    }
-#else
-#ifdef _WIN32
-    {   /* the game gives this window the foreground as it quits (win_main.c give_foreground) */
-        char hv[32];
-        void *h = SDL_GetPointerProperty(SDL_GetWindowProperties(g_win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
-        snprintf(hv, sizeof(hv), "%llx", (unsigned long long)(uintptr_t)h);
-        SetEnvironmentVariableA("XBASED_DASH_HWND", hv);
-    }
-    /* the game's process with Windows' address randomization on for it
-     * (win_aslr.h), followed as a run started again is */
-    static char cmd[4096];
-    size_t n = quote_arg(cmd, 0, sizeof(cmd), D.exe);
-    n = quote_arg(cmd, n, sizeof(cmd), g_go.path);
-    if (g_go.has_extra) {
-        quote_arg(cmd, n, sizeof(cmd), g_go.extra);
-    }
-    PROCESS_INFORMATION pi;
-    AllowSetForegroundWindow(ASFW_ANY);     /* the game's window, and its frame's process, may take it */
-    if (xb_spawn(D.exe, cmd, NULL, &pi)) {
-        CloseHandle(pi.hThread);
-        g_follow = pi.hProcess;
-        g_go.t_start = SDL_GetTicks();
-    } else {
-        char e[96];
-        snprintf(e, sizeof(e), "The game couldn't start (error %lu)", GetLastError());
-        dash_toast(e);
-#else
-    /* the game with this process's environment as it is now (setenv's
-     * above, unsetenv's at the start): SDL_CreateProcess on its own passes
-     * SDL's copy taken as SDL started. Without XBASED_DASH_PID the game's
-     * Quit to dashboard started another dashboard while this one came back
-     * too, both reading the pads (a game started over another, the
-     * settings one changed written over by the other's as it closed, #590,
-     * #601), and a dashboard so started passed its XBASED_READY_FD on: each
-     * game wrote to and closed whatever file had that number. */
-    const char *args[4] = {D.exe, g_go.path, g_go.has_extra ? g_go.extra : NULL, NULL};
-    SDL_Environment *env = SDL_CreateEnvironment(true);
-    const SDL_PropertiesID pr = SDL_CreateProperties();
-    SDL_SetPointerProperty(pr, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, (void *)args);
-    if (env) {
-        SDL_SetPointerProperty(pr, SDL_PROP_PROCESS_CREATE_ENVIRONMENT_POINTER, env);
-    }
-    g_child = SDL_CreateProcessWithProperties(pr);
-    SDL_DestroyProperties(pr);
-    if (env) {
-        SDL_DestroyEnvironment(env);
-    }
-    if (g_child) {
-        g_go.t_start = SDL_GetTicks();
-    } else {
-        dash_toast(SDL_GetError());
-#endif
-        g_go.back = ui_time();      /* the screen back */
-        return;
-    }
-    /* shown until the game's window takes the screen (no desktop between) */
-    g_hide_at = ui_time() + 8.0;
-#endif
+    g_go.t_start = SDL_GetTicks();
+    g_go.paused_ms = 0;
+    g_go.go = true;
+    D.quit = true;
 }
 
 /* The hard disk's folder: the setting's, else hdd beside the settings */
@@ -2414,13 +2734,164 @@ bool dash_xbox_dashboard_installed(void)
 }
 #endif
 
+/* ------------------------------------------------------------ the boot animation */
+
+/* The boot animation before a game (#819): a modded console's, the program
+ * Cerbios plays as the console starts, on the hard disk. Cerbios 3 keeps its
+ * folder on E: (E:\Cerbios\cerbios.ini, E:\Cerbios\BootAnims), Cerbios 2 on
+ * C: (C:\Cerbios.ini, C:\BootAnims): the one an ini names (BootAnimPath=),
+ * else its default, as Cerbios falls back to it. Looked for only with the
+ * option on (win_main.c) and on the Settings page that greys the option
+ * without one. */
+static const struct {
+    const char *ini, *anim;
+} k_bootanim[] = {
+    {"Partition1/Cerbios/cerbios.ini", "\\Device\\Harddisk0\\Partition1\\Cerbios\\BootAnims\\Xbox\\BootAnim.xbe"},
+    {"Partition2/Cerbios.ini", "\\Device\\Harddisk0\\Partition2\\BootAnims\\Xbox\\BootAnim.xbe"},
+};
+
+typedef struct {
+    const char *want;
+    char found[256];
+} CiLook;
+
+static SDL_EnumerationResult SDLCALL ci_look(void *p, const char *dir, const char *name)
+{
+    (void)dir;
+    CiLook *l = p;
+    if (!SDL_strcasecmp(name, l->want)) {
+        SDL_strlcpy(l->found, name, sizeof(l->found));
+        return SDL_ENUM_SUCCESS;
+    }
+    return SDL_ENUM_CONTINUE;
+}
+
+/* rel (either slash) under root, its names in any case, as the console's
+ * FATX takes them and a Linux or Android host doesn't: the file's host path */
+static bool host_file_ci(const char *root, const char *rel, char *out, size_t n)
+{
+    char path[1400], name[256];
+    SDL_strlcpy(path, root, sizeof(path));
+    for (const char *p = rel; *p;) {
+        while (*p == '\\' || *p == '/') {
+            p++;
+        }
+        const size_t k = strcspn(p, "\\/");
+        if (!k) {
+            break;
+        }
+        if (k >= sizeof(name)) {
+            return false;
+        }
+        memcpy(name, p, k);
+        name[k] = 0;
+        p += k;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) {
+            return false;
+        }
+        const size_t len = strlen(path);
+        snprintf(path + len, sizeof(path) - len, "/%s", name);
+        if (!SDL_GetPathInfo(path, NULL)) {
+            path[len] = 0;
+            CiLook l = {name, ""};
+            if (!SDL_EnumerateDirectory(path, ci_look, &l) || !l.found[0]) {
+                return false;
+            }
+            snprintf(path + len, sizeof(path) - len, "/%s", l.found);
+        }
+    }
+    SDL_PathInfo pi;
+    if (!SDL_GetPathInfo(path, &pi) || pi.type != SDL_PATHTYPE_FILE) {
+        return false;
+    }
+    snprintf(out, n, "%s", path);
+    return true;
+}
+
+/* x, a path on the hard disk (\Device\Harddisk0\PartitionN\..., C:\..., E:\...,
+ * Cerbios 3's HDD0- before a drive: the first disk), there: its \Device path
+ * in xpath. (HDD1-: a second disk, none here) */
+static bool bootanim_at(const char *hdd, const char *x, char *xpath, size_t n)
+{
+    static const char dev[] = "\\Device\\Harddisk0\\Partition";
+    const size_t dn = sizeof(dev) - 1;
+    int part = 0;
+    if (!SDL_strncasecmp(x, "HDD0-", 5)) {
+        x += 5;
+    }
+    const char *rest = NULL;
+    if (!SDL_strncasecmp(x, dev, dn) && x[dn] >= '1' && x[dn] <= '5' && x[dn + 1] == '\\') {
+        part = x[dn] - '0';
+        rest = x + dn + 2;
+    } else if ((x[0] == 'C' || x[0] == 'c' || x[0] == 'E' || x[0] == 'e') && x[1] == ':' && x[2] == '\\') {
+        part = (x[0] | 0x20) == 'c' ? 2 : 1;
+        rest = x + 3;
+    }
+    char rel[600], host[1400];
+    if (!rest || !rest[0] || snprintf(rel, sizeof(rel), "Partition%d\\%s", part, rest) >= (int)sizeof(rel) ||
+        !host_file_ci(hdd, rel, host, sizeof(host))) {
+        return false;
+    }
+    snprintf(xpath, n, "\\Device\\Harddisk0\\Partition%d\\%s", part, rest);
+    return true;
+}
+
+/* the boot animation an ini on the hard disk names (BootAnimPath=), there */
+static bool bootanim_ini(const char *hdd, const char *rel, char *xpath, size_t n)
+{
+    char ini[1400];
+    if (!host_file_ci(hdd, rel, ini, sizeof(ini))) {
+        return false;
+    }
+    size_t len = 0;
+    char *text = SDL_LoadFile(ini, &len);
+    bool found = false;
+    for (char *line = text; line && *line && !found;) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) {
+            *nl = 0;
+        }
+        char *p = line + strspn(line, " \t");
+        if (!SDL_strncasecmp(p, "BootAnimPath", 12)) {
+            char *v = p + 12 + strspn(p + 12, " \t");
+            if (*v == '=') {
+                v += 1 + strspn(v + 1, " \t\"");
+                char *e = v + strlen(v);
+                while (e > v && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '"')) {
+                    *--e = 0;
+                }
+                found = bootanim_at(hdd, v, xpath, n);
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    SDL_free(text);
+    return found;
+}
+
+bool dash_bootanim_find(const char *hdd, char *xpath, size_t n)
+{
+    char root[1200];
+    if (!hdd || !hdd[0]) {
+        const char *h = cfg_get(&D.global, "hdd");
+        if (h && h[0]) {
+            snprintf(root, sizeof(root), "%s", h);
+        } else {
+            snprintf(root, sizeof(root), "%shdd", cfg_data_dir());
+        }
+        hdd = root;
+    }
+    for (size_t i = 0; i < SDL_arraysize(k_bootanim); i++) {
+        if (bootanim_ini(hdd, k_bootanim[i].ini, xpath, n) || bootanim_at(hdd, k_bootanim[i].anim, xpath, n)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void dash_open_xbox_dashboard(void)
 {
-    if (g_go.on || child_running()) {
-        return;
-    }
-    if (g_game_elsewhere) {
-        dash_toast(T(S_GAME_RUNNING));
+    if (g_go.on) {
         return;
     }
     if (!dash_xbox_dashboard_installed()) {
@@ -2436,7 +2907,7 @@ void dash_open_xbox_dashboard(void)
     g_go.back = 0;
     if (!cfg_bool(&D.global, "ui.fx", true)) {
         SDL_Delay(400);
-        go_spawn();
+        go_game();
         return;
     }
     g_go.on = true;
@@ -2445,11 +2916,7 @@ void dash_open_xbox_dashboard(void)
 
 void launch_game(LibGame *g, const char *extra)
 {
-    if (g_go.on || child_running()) {
-        return;
-    }
-    if (g_game_elsewhere) {
-        dash_toast(T(S_GAME_RUNNING));
+    if (g_go.on) {
         return;
     }
     dash_save_cfg();
@@ -2462,90 +2929,48 @@ void launch_game(LibGame *g, const char *extra)
     g_go.back = 0;
     if (!cfg_bool(&D.global, "ui.fx", true)) {
         SDL_Delay(400);         /* the launch's sound, then the game */
-        go_spawn();
+        go_game();
         return;
     }
     g_go.on = true;
     g_go.t0 = -1;
 }
 
-#ifdef _WIN32
-/* A game run again (a state loaded, a restart) is a new process on
- * Windows: the one that ends says its id (exit code, bit 30), and the
- * dashboard follows that one instead of coming back. */
-
-static bool follow(DWORD code)
+/* A game by its disc's path, from elsewhere (another xbased started with
+ * it, win_session.h): its options one a line (none: "") */
+static void launch_path(const char *path, const char *opts)
 {
-    if (!(code & 0x40000000u) || code == STILL_ACTIVE) {
-        return false;
-    }
-    g_follow = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, code & 0x3FFFFFFFu);
-    return g_follow != NULL;
-}
-#endif
-
-#ifdef XBASED_UWP
-static int64_t g_last_played;   /* (below) */
-
-/* The Xbox: the session the game's runs ended (their note's XBASED_SESSION_
- * variables, dash.c go_spawn): its time played, minus its time paused, added
- * once the library has its game (the scan may find it after the start) */
-static struct {
-    char game[1024];
-    int64_t secs;
-    bool on;
-} g_uwp_session;
-
-static void uwp_session_start(void)
-{
-    const char *g = getenv("XBASED_SESSION_GAME"), *t = getenv("XBASED_SESSION_T0");
-    if (g && g[0] && t && t[0]) {
-        const int64_t secs = (int64_t)time(NULL) - strtoll(t, NULL, 10);
-        const uint64_t paused = session_paused_ms() / 1000;
-        snprintf(g_uwp_session.game, sizeof(g_uwp_session.game), "%s", g);
-        g_uwp_session.secs = secs > (int64_t)paused ? secs - (int64_t)paused : 0;
-        g_uwp_session.on = secs > 0 && secs < 7 * 24 * 3600;
-    }
-    static const char *const k_session[] = {"XBASED_SESSION_GAME", "XBASED_SESSION_T0", "XBASED_PAUSED_FILE",
-                                            "XBASED_HOLD", "XBASED_DASH_PID"};
-    for (unsigned i = 0; i < sizeof(k_session) / sizeof(k_session[0]); i++) {
-        SetEnvironmentVariableA(k_session[i], NULL);
-    }
-}
-
-static void uwp_session_poll(bool scanning)
-{
-    if (!g_uwp_session.on) {
+    if (g_go.on) {
         return;
     }
-    const int n = lib_count();
-    for (int i = 0; i < n; i++) {
-        LibGame *g = lib_get(i);
-        if (g && !strcmp(g->g.path, g_uwp_session.game)) {
-            lib_add_playtime(g, g_uwp_session.secs);
-            g_uwp_session.on = false;
-            g_last_played = lib_last_played_time();
-            return;
-        }
+    dash_save_cfg();
+    snprintf(g_go.path, sizeof(g_go.path), "%s", path);
+    snprintf(g_go.game, sizeof(g_go.game), "%s", path);     /* (its time played, if the library has it) */
+    g_go.has_extra = opts && opts[0];
+    snprintf(g_go.extra, sizeof(g_go.extra), "%s", opts ? opts : "");
+    snd_play(SND_LAUNCH);
+    g_go.back = 0;
+    if (!cfg_bool(&D.global, "ui.fx", true)) {
+        go_game();
+        return;
     }
-    if (!scanning) {
-        g_uwp_session.on = false;   /* not in the library (gone meanwhile) */
-    }
+    g_go.on = true;
+    g_go.t0 = -1;
 }
-#endif
 
-static bool child_running(void)
+/* the window to the front, out of the taskbar if it was minimized */
+void window_raise(SDL_Window *win)
 {
-#ifdef _WIN32
-    if (g_follow) {
-        return true;
+    SDL_ShowWindow(win);
+    if (SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED) {
+        SDL_RestoreWindow(win);
     }
-#endif
-    return g_child != NULL;
+    SDL_SetHint(SDL_HINT_FORCE_RAISEWINDOW, "1");
+    SDL_RaiseWindow(win);
+    SDL_SetHint(SDL_HINT_FORCE_RAISEWINDOW, "0");
 }
 
-/* a game over (this one's or one started on its own): what it may have
- * changed read again */
+/* a game over: what it may have changed read again */
 static void come_back(void)
 {
     cfg_load(&D.global, D.global.path);     /* the game may have changed settings */
@@ -2558,46 +2983,19 @@ static void come_back(void)
         cfg_migrate(&D.game);
         cfg_shaders_migrate(&D.game);
     }
+    i18n_set(cfg_get(&D.global, "ui.lang"));
     cc_sync(&D.global);                     /* ... or its EEPROM (a title's own options) */
     g_auto_off = -1;    /* the scripted commands meanwhile were the game's */
 }
 
-static void wait_child(void)
+/* The game's session over: its time played grows by it (#188), its runs
+ * one session (a title's relaunch, a state loaded, Restart), its time
+ * paused left out (#379) */
+static void played_add(void)
 {
-    int code = 0;
-#ifdef _WIN32
-    if (g_follow) {
-        if (WaitForSingleObject(g_follow, 0) != WAIT_OBJECT_0) {
-            return;
-        }
-        DWORD c = 0;
-        GetExitCodeProcess(g_follow, &c);
-        CloseHandle(g_follow);
-        g_follow = NULL;
-        if (follow(c)) {
-            return;
-        }
-        code = (int)c;
-    } else
-#endif
-    if (g_child && SDL_WaitProcess(g_child, false, &code)) {
-        SDL_DestroyProcess(g_child);
-        g_child = NULL;
-#ifdef _WIN32
-        if (follow((DWORD)code)) {
-            return;
-        }
-#endif
-    } else {
-        return;
-    }
-    dash_mu_sync();     /* what the game saved on the unit, out to its image */
     if (g_go.t_start && g_go.game[0]) {
-        /* the session's over (its restarts and loaded states the same one):
-         * the game's time played grows by it (#188), its time paused left
-         * out (#379) */
-        const uint64_t ms = SDL_GetTicks() - g_go.t_start, paused = session_paused_ms();
-        const int64_t secs = (int64_t)((ms > paused ? ms - paused : 0) / 1000);
+        const uint64_t ms = SDL_GetTicks() - g_go.t_start;
+        const int64_t secs = (int64_t)((ms > g_go.paused_ms ? ms - g_go.paused_ms : 0) / 1000);
         const int n = lib_count();
         for (int i = 0; i < n; i++) {
             LibGame *g = lib_get(i);
@@ -2611,19 +3009,21 @@ static void wait_child(void)
         }
     }
     g_go.t_start = 0;
-    g_hide_at = 0;
-    g_go.back = cfg_bool(&D.global, "ui.fx", true) ? ui_time() : 0;   /* the screen rushes back in */
-    SDL_ShowWindow(g_win);
-    /* the game had the screen: past Windows' lock on the foreground, so the
-     * dashboard has the keyboard and the gamepads again, not just its picture
-     * (the game grants it as it ends, this attaches to the foreground's input
-     * where that wasn't enough) */
-    SDL_SetHint(SDL_HINT_FORCE_RAISEWINDOW, "1");
-    SDL_RaiseWindow(g_win);
-    SDL_SetHint(SDL_HINT_FORCE_RAISEWINDOW, "0");
-    come_back();
-    if (code == DASH_EXIT_CLOSE) {
-        D.quit = true;  /* the game's Quit xbased: the dashboard goes with it (#502) */
+}
+
+static void dash_end(void);
+
+void dash_game_over(uint64_t paused_ms, bool closing)
+{
+    g_go.paused_ms = paused_ms;
+    if (closing && g_kept_on) {
+        /* xbased closes with the game (its Quit xbased, #502): the
+         * dashboard's ends as its own Exit would */
+        D = g_kept;
+        g_kept_on = false;
+        dash_mu_sync();
+        played_add();
+        dash_end();
     }
 }
 
@@ -2635,6 +3035,49 @@ static const char *k_main_items[] = {NULL, NULL, NULL, NULL, NULL};
 static void exit_yes(Dash *d)
 {
     d->quit = true;
+}
+
+/* The main screen's link from the orb (centre ox, oy, radius r) to an item
+ * at x, y (its left end's middle): out of the orb along its radius at
+ * angle ang, easing into the item, a soft light along it, a node at its
+ * end; the chosen one's brighter, a pulse of light running out to it. t:
+ * how far in it is (0-1). */
+static void main_link(float ox, float oy, float r, float ang, float x, float y, bool chosen, float t)
+{
+    enum { NP = 24 };
+    const float x0 = ox + r * cosf(ang), y0 = oy + r * sinf(ang), x3 = x - 2, y3 = y;   /* (the orb's edge) */
+    const float d = fmaxf(10, (x3 - x0) * 0.45f);
+    const float x1 = x0 + cosf(ang) * d, y1 = y0 + sinf(ang) * d, x2 = x3 - d, y2 = y3;
+    float pt[2 * NP];
+    for (int j = 0; j < NP; j++) {
+        const float u = (float)j / (NP - 1), v = 1 - u;
+        pt[j * 2] = v * v * v * x0 + 3 * v * v * u * x1 + 3 * v * u * u * x2 + u * u * u * x3;
+        pt[j * 2 + 1] = v * v * v * y0 + 3 * v * v * u * y1 + 3 * v * u * u * y2 + u * u * u * y3;
+    }
+    const UiColor core = chosen ? UI_GREEN_HI : UI_GREEN;
+    ui_polyline(pt, NP, chosen ? 9 : 6, ui_alpha(UI_GREEN, (chosen ? 0.10f : 0.03f) * t),
+                ui_alpha(UI_GREEN, (chosen ? 0.22f : 0.06f) * t));
+    ui_polyline(pt, NP, chosen ? 2.4f : 1.3f, ui_alpha(core, (chosen ? 0.55f : 0.20f) * t),
+                ui_alpha(core, (chosen ? 0.95f : 0.45f) * t));
+    /* a spark of light at both ends: where it leaves the orb and where it meets the button */
+    for (int e = 0; e < 2; e++) {
+        const float ex = e ? x3 : x0, ey = e ? y3 : y0;
+        ui_glow(ex, ey, chosen ? 16 : 9, ui_alpha(UI_GREEN_HI, (chosen ? 0.8f : 0.3f) * t));
+        ui_circle(ex, ey, chosen ? 3.4f : 2.2f, ui_alpha(chosen ? UI_WHITE : UI_GREEN, t));
+    }
+    if (chosen) {
+        const float u0 = fmodf((float)ui_time() * 0.8f, 1.0f);
+        for (int q = 0; q < 4; q++) {
+            const float u = u0 - (float)q * 0.035f;
+            if (u <= 0) {
+                continue;
+            }
+            const float v = 1 - u, f = sinf(u * (float)M_PI);
+            const float px = v * v * v * x0 + 3 * v * v * u * x1 + 3 * v * u * u * x2 + u * u * u * x3;
+            const float py = v * v * v * y0 + 3 * v * v * u * y1 + 3 * v * u * u * y2 + u * u * u * y3;
+            ui_glow(px, py, 11 - (float)q * 2, ui_alpha(UI_GREEN_HI, (0.9f - (float)q * 0.2f) * f * t));
+        }
+    }
 }
 
 static void scr_main(void)
@@ -2649,7 +3092,9 @@ static void scr_main(void)
     const float ox = tall ? W * 0.5f : W * 0.32f, oy = tall ? H * 0.27f : H * 0.5f;
     const float orb_r = tall ? fminf(H * 0.11f, W * 0.18f) : H * 0.13f;
     ui_orb(ox, oy, orb_r, 0);
-    /* the logo, over the orb */
+    /* the logo, over the orb, its shadow under it */
+    ui_text(ox + orb_r * 0.02f, oy - orb_r * 0.36f + orb_r * 0.035f, "xbased", orb_r * 0.56f, UI_FONT_BOLD,
+            (UiColor){0, 0x10, 0, 0x90}, UI_ALIGN_CENTER);
     ui_text(ox, oy - orb_r * 0.36f, "xbased", orb_r * 0.56f, UI_FONT_BOLD, UI_WHITE, UI_ALIGN_CENTER);
     /* the items: green capsules fanned on the orb's right */
     for (int i = 0; i < n; i++) {
@@ -2664,15 +3109,15 @@ static void scr_main(void)
             *sel = i;
         }
         if (!tall) {
-            ui_line(ox + orb_r * 0.9f * cosf(ang), oy + orb_r * 0.9f * sinf(ang), bx, by + bh / 2, s ? 3 : 1.5f,
-                    ui_alpha(UI_GREEN, (s ? 0.8f : 0.35f) * t));
+            main_link(ox, oy, orb_r, ang, bx, by + bh / 2, s, t);
         }
         if (s) {
-            ui_glow(bx + bw / 2, by + bh / 2, bw * 0.7f, ui_alpha(UI_GREEN, 0.25f * t));
+            ui_glow(bx + bw / 2, by + bh / 2, bw * 0.7f,
+                    ui_alpha(UI_GREEN, (0.22f + 0.05f * sinf((float)ui_time() * 2.2f)) * t));
         }
-        ui_round(bx, by, bw, bh, bh / 2, ui_alpha(s ? (UiColor){0x3C, 0x9A, 0x12, 0xFF} : (UiColor){0x14, 0x3A, 0x08, 0xFF}, 0.92f * t));
-        ui_round_outline(bx, by, bw, bh, bh / 2, s ? 2.5f : 1.5f, ui_alpha(s ? UI_GREEN_HI : UI_GREEN_DIM, t));
-        ui_text(bx + 34, by + 11, T(items[i]), 32, UI_FONT_BOLD, ui_alpha(s ? UI_WHITE : UI_GREY, t), UI_ALIGN_LEFT);
+        ui_capsule(bx, by, bw, bh, s, t);
+        ui_capsule_text(bx + 34, by + 11, T(items[i]), 32, UI_FONT_BOLD, ui_alpha(s ? UI_WHITE : UI_GREY, t),
+                        UI_ALIGN_LEFT, 1e6f);    /* (never cut, as before) */
         if ((s && D.in.ok) || (over && D.in.click)) {
             switch (items[i]) {
             case S_GAMES: dash_push(SCR_GAMES); break;
@@ -2739,7 +3184,8 @@ static void draw_arcade_band(float x, float y, float w, float alpha)
                 w - 16);
 }
 
-static void draw_card(LibGame *g, float x, float y, float w, float h, bool sel, float alpha)
+/* pic_h: the height its cover is made for (the largest it's drawn at) */
+static void draw_card(LibGame *g, float x, float y, float w, float h, float pic_h, bool sel, float alpha)
 {
     if (g->hidden) {
         alpha *= 0.45f;     /* a hidden game, shown (Show hidden games) */
@@ -2755,20 +3201,24 @@ static void draw_card(LibGame *g, float x, float y, float w, float h, bool sel, 
     ui_round(x, y, w, h, 10, ui_alpha((UiColor){0x0E, 0x26, 0x07, 0xFF}, alpha));
     const float lock_x = x + w / 2;
     float lock_y = y + h / 2, lock_s = fminf(34, fmaxf(12, w * 0.16f));
-    UiTex *cv = lib_cover(g);
+    UiTex *cv = lib_cover_fit(g, pic_h - 8);
     if (cv) {
         ui_image(cv, x + 4, y + 4, w - 8, h - 8, alpha);
     } else {
         /* no box art: the disc's own icon on a green card (a Chihiro's
-         * orange, its stick), its title under */
+         * orange, its stick), its title under; its box art still being
+         * read, the card and title alone (not its icon for a moment, #838) */
         ui_rect_grad(x + 4, y + 4, w - 8, h - 8,
                      ui_alpha(arcade ? (UiColor){0x5A, 0x2E, 0x08, 0xFF} : (UiColor){0x1E, 0x52, 0x0A, 0xFF}, alpha),
                      ui_alpha(arcade ? (UiColor){0x16, 0x0A, 0x02, 0xFF} : (UiColor){0x06, 0x14, 0x03, 0xFF}, alpha));
-        UiTex *ic = lib_icon(g);
+        const bool wait = lib_cover_wait(g);
+        UiTex *ic = wait ? NULL : lib_icon(g);
         /* sized to the card: the small covers' view has them a third as big */
         const float fs = fminf(17, fmaxf(10, w * 0.13f)), is = fminf(w * 0.62f, h - fs * 4.2f);
         if (ic) {
             ui_image(ic, x + (w - is) / 2, y + h * 0.12f, is, is, alpha);
+        } else if (wait) {
+            /* (nothing yet) */
         } else if (locked) {
             lock_y = y + h * 0.12f + is / 2;    /* the lock where its stick goes */
             lock_s = is * 0.3f;
@@ -3200,6 +3650,17 @@ static void scr_games(void)
     if (hi < 0) {
         R.held = NULL;
     }
+    if (D.in.wheel && D.in.wheel_ctrl) {
+        /* Ctrl and the wheel: the covers bigger or smaller (#772); a step
+         * a moment at most (a fine wheel's many small turns) */
+        static double s_zoom_at;
+        if (ui_time() - s_zoom_at > 0.12) {
+            s_zoom_at = ui_time();
+            dash_find_zoom(D.in.wheel > 0 ? -1 : 1);
+            dash_save_cfg();
+        }
+        D.in.wheel = 0;
+    }
     const int view = dash_find_view();
     const float top = 140, bottom = H - 150, gw = W - 120;
     float cw, ch, gx, gy;   /* a cell, the gaps between */
@@ -3227,10 +3688,10 @@ static void scr_games(void)
         }
         vrows = 2;
     } else if (view == 1) {
-        /* small covers: four rows */
+        /* small covers: four rows, three to six with Ctrl and the wheel */
         gx = 14;
         gy = 16;
-        vrows = 4;
+        vrows = dash_find_rows();
         ch = (bottom - top + 10 - gy * (vrows - 1)) / vrows;
         cw = ch * 0.70f;
         cols = (int)((gw + gx) / (cw + gx));
@@ -3287,8 +3748,9 @@ static void scr_games(void)
         vis_move(vis, hi, R.pos);
     }
     /* the triggers: the next (or this, then the last) group's first game,
-     * by the order (a letter, a publisher, a year; the favorites); in the
-     * user's own order the order changed or left */
+     * by the order (a letter, a publisher, a year; the favorites), round
+     * from the last group to the first and back (#795); in the user's own
+     * order the order changed or left */
     static double s_jump_at;
     static char s_jump[80];
     if (custom && (D.in.lt || D.in.rt) && !filtered) {
@@ -3302,16 +3764,17 @@ static void scr_games(void)
             while (i < n && dash_find_group(vis[i]) == gcur) {
                 i++;
             }
-            i = i < n ? i : *sel < n ? *sel : n - 1;    /* the last group: stays */
+            i = i < n ? i : 0;      /* past the last group: the first */
         } else {
             if ((*sel >= n || i > 0) && (*sel >= n || dash_find_group(vis[i - 1]) == gcur)) {
                 /* within a group (or on the add card, after the last): this group's first */
                 while (i > 0 && dash_find_group(vis[i - 1]) == gcur) {
                     i--;    /* this group's first */
                 }
-            } else if (i > 0) {
-                const int gprev = dash_find_group(vis[i - 1]);
-                i--;
+            } else {
+                /* the group before (before the first: the last) */
+                i = i > 0 ? i - 1 : n - 1;
+                const int gprev = dash_find_group(vis[i]);
                 while (i > 0 && dash_find_group(vis[i - 1]) == gprev) {
                     i--;
                 }
@@ -3338,22 +3801,60 @@ static void scr_games(void)
     }
     *scroll = *scroll > rows - vrows ? rows - vrows : *scroll;
     *scroll = *scroll < 0 ? 0 : *scroll;
+    /* The rows slide to where the view goes (#828: they jumped a row at a
+     * time, the one thing in the menus that didn't move): drawn from s_at,
+     * which comes to *scroll in a tenth of a second or so. A new layout,
+     * the screen opened, or the grid not drawn for a moment: there at once. */
+    static float s_at;
+    static double s_at_t;
+    const double now = ui_time();
+    if (cols != s_prev_cols || view != s_prev_view || D.anim == 0 || now - s_at_t > 0.25) {
+        s_at = (float)*scroll;
+    } else {
+        s_at += ((float)*scroll - s_at) * (1.0f - expf(-(float)(now - s_at_t) * 20.0f));
+        s_at = fabsf(s_at - (float)*scroll) < 0.003f ? (float)*scroll : s_at;
+    }
+    s_at_t = now;
+    const int first = (int)floorf(s_at);
+    const float part = s_at - (float)first;
     /* the rows on screen (and the selected card's glow), not the next one's top */
-    ui_clip(0, top - 20, W, vrows * (ch + gy) - gy + 20 + (view == 2 ? 6 : 16));
+    const float clip_y = top - 20;
+    ui_clip(0, clip_y, W, vrows * (ch + gy) - gy + 20 + (view == 2 ? 6 : 16));
     float hx = 0, hy = 0, hk = 1;     /* the game held: drawn last, over the rest */
     bool hdraw = false, drop = false;
+    /* The rows past the screen's, three each way, read ahead: scrolled to,
+     * their pictures are there already (#838). Asked first, the farthest
+     * first: the newest asked are read first, the screen's own (asked as
+     * they're drawn, below) before these. */
+    for (int d = 3; d >= 1; d--) {
+        for (int side = 0; side < 2; side++) {
+            const int row = side ? first + vrows + d : first - d;
+            for (int c = 0; row >= 0 && c < cols; c++) {
+                const int i = row * cols + c;
+                if (i >= n) {
+                    break;
+                }
+                if (view == 2) {
+                    lib_icon(vis[i]);
+                } else {
+                    lib_cover_fit(vis[i], ch * 1.16f - 8);
+                }
+            }
+        }
+    }
     for (int r = 0; r <= vrows; r++) {
         for (int c = 0; c < cols; c++) {
-            const int i = (*scroll + r) * cols + c;
+            const int i = (first + r) * cols + c;
             if (i >= nc) {
                 break;
             }
             const bool s = i == *sel;
             const bool held = R.held && i == R.pos;
             const float k = held ? (view < 2 ? 1.16f : 1.06f) : s && view < 2 ? (view ? 1.08f : 1.06f) : 1.0f;
-            const float x = x0 + c * (cw + gx) - cw * (k - 1) / 2, y = top + r * (ch + gy) - ch * (k - 1) / 2;
+            const float x = x0 + c * (cw + gx) - cw * (k - 1) / 2;
+            const float y = top + (r - part) * (ch + gy) - ch * (k - 1) / 2;
             const bool over = D.in.mx >= x && D.in.mx < x + cw && D.in.my >= y && D.in.my < y + ch &&
-                              D.in.my < bottom + 20;
+                              D.in.my >= clip_y && D.in.my < bottom + 20;
             if (over && D.in.moved) {
                 *sel = i;
             }
@@ -3396,7 +3897,7 @@ static void scr_games(void)
                     draw_last_mark(x, y, cw, ch, 8, a);
                 }
             } else {
-                draw_card(g, x, y, cw * k, ch * k, s, a);
+                draw_card(g, x, y, cw * k, ch * k, ch * 1.16f, s, a);
                 if (dash_disc_is(g)) {
                     draw_disc_mark(x, y, cw * k, ch * k, a);
                 } else {
@@ -3419,7 +3920,7 @@ static void scr_games(void)
         if (view == 2) {
             draw_tile(R.held, hx, hy, cw * hk, ch * hk, true, 1);
         } else {
-            draw_card(R.held, hx, hy, cw * hk, ch * hk, true, 1);
+            draw_card(R.held, hx, hy, cw * hk, ch * hk, ch * 1.16f, true, 1);
         }
     }
     ui_unclip();
@@ -3565,24 +4066,105 @@ static void SDLCALL cover_file_cb(void *ud, const char *const *files, int filter
 
 /* ------------------------------------------------------------ text fields */
 
+/* The field's text as it was before each change, for Ctrl+Z, and the ones
+ * undone after it, for Ctrl+Shift+Z and Ctrl+Y (#837). Letters typed one after
+ * another, or rubbed out, are one change. at: the one shown. */
+enum { EDIT_UNDO = 32 };
+static struct {
+    struct { char s[sizeof(D.edit_tmp)]; size_t cur; } t[EDIT_UNDO];
+    int at, n;
+    int run;                /* the last change: +1 letters typed, -1 rubbed out, 0 neither */
+    double when;
+} g_undo;
+
+static void undo_keep(void)
+{
+    snprintf(g_undo.t[g_undo.at].s, sizeof(g_undo.t[0].s), "%s", D.edit_tmp);
+    g_undo.t[g_undo.at].cur = D.edit_cur;
+    g_undo.n = g_undo.at + 1;
+}
+
+static void undo_begin(void)
+{
+    g_undo.at = 0;
+    g_undo.run = 0;
+    undo_keep();
+}
+
+/* the text's change since the last look, if any, taken down */
+static void undo_note(void)
+{
+    const char *was = g_undo.t[g_undo.at].s;
+    if (!strcmp(was, D.edit_tmp)) {
+        g_undo.t[g_undo.at].cur = D.edit_cur;       /* only the caret moved */
+        return;
+    }
+    const int d = (int)strlen(D.edit_tmp) - (int)strlen(was);
+    const int run = d >= 1 && d <= 4 ? 1 : d <= -1 && d >= -4 ? -1 : 0;     /* (a letter's bytes) */
+    const double now = ui_time();
+    if (!run || run != g_undo.run || now - g_undo.when > 1.0 || g_undo.at == 0) {
+        if (++g_undo.at == EDIT_UNDO) {
+            memmove(&g_undo.t[0], &g_undo.t[1], sizeof(g_undo.t[0]) * (EDIT_UNDO - 1));
+            g_undo.at--;
+        }
+    }
+    g_undo.run = run;
+    g_undo.when = now;
+    undo_keep();
+}
+
+/* the change before (step -1) or the one undone (+1) */
+static void undo_go(int step)
+{
+    undo_note();
+    g_undo.run = 0;
+    if (g_undo.at + step < 0 || g_undo.at + step >= g_undo.n) {
+        return;
+    }
+    g_undo.at += step;
+    snprintf(D.edit_tmp, sizeof(D.edit_tmp), "%s", g_undo.t[g_undo.at].s);
+    D.edit_cur = D.edit_anc = g_undo.t[g_undo.at].cur;
+    D.edit_t = ui_time();
+}
+
 void dash_edit_begin(const char *key, const char *text)
 {
     D.edit_key = key;
     snprintf(D.edit_tmp, sizeof(D.edit_tmp), "%s", text);
     D.edit_cur = D.edit_anc = strlen(D.edit_tmp);
+    undo_begin();
     D.edit_drag = false;
     D.edit_sx = 0;
     D.edit_t = ui_time();
     D.typing = true;    /* a keyboard's letters type (not the keys' moves) */
     /* the on-screen keyboard: the Xbox's for all, the PC's when a gamepad
-     * opened the field (a keyboard's or a mouse's: typed in place) */
+     * opened the field (a keyboard's or a mouse's: typed in place); a
+     * phone's when a controller did, the system's for a finger */
 #ifdef XBASED_UWP
     D.edit_osk = true;
+#elif defined(__ANDROID__)
+    D.edit_osk = D.in.pad && !g_touch.last;
+    dash_phone_keyboard(!D.edit_osk);
+    if (!D.edit_osk && D.in.my >= 0) {
+        /* the row tapped (the field's): the phone's keyboard comes up below
+         * it, the screen moved up as far as it needs */
+        const float s = ui_scale();
+        const SDL_Rect r = {ui_ox(), (int)((D.in.my - 36) * s), (int)(ui_w() * s), (int)(72 * s)};
+        SDL_SetTextInputArea(SDL_GetKeyboardFocus(), &r, 0);
+    }
 #else
     D.edit_osk = D.in.pad;
 #endif
     SDL_StartTextInput(SDL_GetKeyboardFocus());
 }
+
+#ifdef __ANDROID__
+void dash_phone_keyboard(bool finger)
+{
+    /* (SDL's on-screen keyboard: the phone's, shown at the text input's start) */
+    SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, finger && g_touch.last ? "1" : "0");
+}
+#endif
 
 void dash_edit_end(void)
 {
@@ -3710,7 +4292,7 @@ void dash_edit_right(void)
     D.edit_cur = D.edit_anc = a != b ? b : u8_next(D.edit_tmp, D.edit_cur);
 }
 
-void dash_edit_keys(void)
+static void edit_keys(void)
 {
     char *b = D.edit_tmp;
     if (D.in.text) {
@@ -3785,6 +4367,17 @@ void dash_edit_keys(void)
     if (!shift) {
         D.edit_anc = D.edit_cur;    /* moved without Shift: nothing selected */
     }
+}
+
+void dash_edit_keys(void)
+{
+    if ((D.in.mod & SDL_KMOD_CTRL) && (D.in.key == SDLK_Z || D.in.key == SDLK_Y)) {
+        undo_go(D.in.key == SDLK_Y || (D.in.mod & SDL_KMOD_SHIFT) ? 1 : -1);
+        return;
+    }
+    undo_note();    /* (the on-screen keyboard's) */
+    edit_keys();
+    undo_note();
 }
 
 /* the width of D.edit_tmp's first n bytes */
@@ -3949,7 +4542,7 @@ static void scr_game(void)
     if (disc && !dash_disc_ready()) {
         /* a drive with no game read (#606): what to do, and nothing else */
         const float ch = H - 300, cw = ch * 0.7f;
-        draw_card(g, 70, 150, cw, ch, false, ease(D.anim * 4));
+        draw_card(g, 70, 150, cw, ch, ch, false, ease(D.anim * 4));
         draw_disc_mark(70, 150, cw, ch, ease(D.anim * 4));
         List l;
         list_begin(&l, 110 + cw, 150, W - 180 - cw, ch, 60);
@@ -3970,7 +4563,7 @@ static void scr_game(void)
         dash_text_take(&osk);
     }
     const float ch = H - 300, cw = ch * 0.7f;
-    draw_card(g, 70, 150, cw, ch, false, ease(D.anim * 4));
+    draw_card(g, 70, 150, cw, ch, ch, false, ease(D.anim * 4));
     if (disc) {
         draw_disc_mark(70, 150, cw, ch, ease(D.anim * 4));
         dash_disc_message(110 + cw, 160 + ch, W - 180 - cw);   /* (experimental), under the actions */
@@ -4109,8 +4702,8 @@ static void scr_game(void)
     if (!disc) {
         rename_row(&l, g);
     }
-#ifndef XBASED_UWP
-    if (!disc && list_row(&l, T(S_SHORTCUT), NULL, NULL)) {      /* (the Xbox has no desktop) */
+#if !defined(XBASED_UWP) && !defined(__ANDROID__)
+    if (!disc && list_row(&l, T(S_SHORTCUT), NULL, NULL)) {      /* (the Xbox, a phone: no desktop) */
         char png[1200], ico[1200], where[1200];
         const bool icon = lib_icon_files(g, png, sizeof(png), ico, sizeof(ico));
         dash_toast(sc_make(g->g.title, g->g.path, icon ? png : NULL, icon ? ico : NULL, where, sizeof(where))
@@ -4209,15 +4802,14 @@ static void scr_about(void)
     const bool over = D.in.mx >= bx && D.in.mx < bx + bw && D.in.my >= by && D.in.my < by + bh;
     const float pulse = 0.75f + 0.25f * sinf((float)ui_time() * 4);
     ui_glow(W / 2, by + bh / 2, bw * 0.6f, ui_alpha(UI_GREEN, (busy ? 0.10f : 0.22f) * pulse));
-    ui_round(bx, by, bw, bh, bh / 2, busy ? (UiColor){0x14, 0x3A, 0x08, 0xFF} : (UiColor){0x3C, 0x9A, 0x12, 0xFF});
-    ui_round_outline(bx, by, bw, bh, bh / 2, 2, ui_alpha(busy ? UI_GREEN_DIM : UI_GREEN_HI, busy ? 1 : pulse));
+    ui_capsule(bx, by, bw, bh, !busy, 1);
     float lx = W / 2;
     if (st == UPD_CHECKING) {
         /* working: an orbit turning beside the words */
         ui_ring(bx + bw / 2 - tw / 2 - 6, by + bh / 2, 10, 4, (float)ui_time() * 4.0f, 2, UI_GREEN_HI);
         lx += 14;
     }
-    ui_text(lx, by + 12, bl, 24, UI_FONT_BOLD, busy ? UI_GREY : UI_WHITE, UI_ALIGN_CENTER);
+    ui_capsule_text(lx, by + 12, bl, 24, UI_FONT_BOLD, busy ? UI_GREY : UI_WHITE, UI_ALIGN_CENTER, bw - 40);
     if (!busy && (D.in.ok || D.in.x || (over && D.in.click))) {
         g_upd_manual = true;
         g_upd_asked = false;
@@ -4292,10 +4884,9 @@ static void draw_ask(void)
             sel = i;
         }
         const bool s = i == sel;
-        ui_round(bx, by, bw, bh, 28, s ? (UiColor){0x3C, 0x9A, 0x12, 0xFF} : (UiColor){0x14, 0x3A, 0x08, 0xFF});
-        ui_round_outline(bx, by, bw, bh, 28, 2, s ? UI_GREEN_HI : UI_GREEN_DIM);
-        ui_text_fit(bx + bw / 2, by + 14, opts[i], n == 3 ? 22 : 28, UI_FONT_BOLD, UI_WHITE, UI_ALIGN_CENTER,
-                    bw - 16);
+        ui_capsule(bx, by, bw, bh, s, 1);
+        ui_capsule_text(bx + bw / 2, by + 14, opts[i], n == 3 ? 22 : 28, UI_FONT_BOLD, s ? UI_WHITE : UI_GREY,
+                        UI_ALIGN_CENTER, bw - 16);
         if (over && D.in.click) {
             sel = i;
             D.in.ok = true;
@@ -4344,6 +4935,9 @@ static void update_poll(void)
 {
     static bool failed;
     char msg[256];
+    if (upd_state() != UPD_INSTALLING) {
+        g_toast_bar = -1;
+    }
     switch (upd_state()) {
     case UPD_AVAILABLE:
         if (!g_upd_asked && !D.ask && dash_top() == SCR_MAIN) {
@@ -4351,10 +4945,14 @@ static void update_poll(void)
         }
         break;
     case UPD_INSTALLING:
-        snprintf(msg, sizeof(msg), T(S_UPDATING), upd_version());
-        snprintf(D.toast, sizeof(D.toast), "%s", msg);
-        D.toast_until = ui_time() + 0.5;
-        D.toast_row.on = false;
+        {
+            const int pc = upd_progress();
+            snprintf(msg, sizeof(msg), T(S_UPDATING), upd_version());
+            g_toast_bar = pc < 0 ? -1 : (float)pc / 100.0f;
+            snprintf(D.toast, sizeof(D.toast), pc < 0 ? "%s" : "%s  %d%%", msg, pc);
+            D.toast_until = ui_time() + 0.5;
+            D.toast_row.on = false;
+        }
         break;
     case UPD_INSTALLED:
         if (upd_relaunch()) {
@@ -4393,55 +4991,8 @@ void dash_rescan(void)
     lib_scan(fv, fn);
 }
 
-/* A game started on its own that quit to the dashboard started this one
- * (win_main.c quit_to_dash) and waits for its first picture before it
- * goes, so the desktop doesn't show between the two: told once (#404). */
-static double g_told_at = -1;   /* when ready_signal told the game waiting (-1: not yet) */
-
-/* a game started on its own waits for this one (ready_signal) */
-static bool game_waits(void)
-{
-#ifdef _WIN32
-    const char *v = getenv("XBASED_READY");
-#else
-    const char *v = getenv("XBASED_READY_FD");
-#endif
-    return v && v[0];
-}
-
-static void ready_signal(void)
-{
-    static bool told;
-    if (told) {
-        return;
-    }
-    told = true;
-    g_told_at = ui_time();
-#ifdef _WIN32
-    const char *rv = getenv("XBASED_READY");
-    if (rv && rv[0]) {
-        HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, rv);
-        if (ev) {
-            SetEvent(ev);
-            CloseHandle(ev);
-        }
-    }
-    SetEnvironmentVariableA("XBASED_READY", NULL);  /* the games this one starts: none */
-#else
-    const char *rf = getenv("XBASED_READY_FD");
-    if (rf && rf[0]) {
-        const int fd = atoi(rf);
-        if (fd > 2) {
-            (void)!write(fd, "1", 1);
-            close(fd);
-        }
-    }
-    unsetenv("XBASED_READY_FD");
-#endif
-}
-
 #ifdef XBASED_UWP
-void gv_link_poll(void);     /* win_main.c: a Game Vault link's game */
+bool gv_link_waiting(void);  /* win_main.c: a Game Vault link's game to start */
 static void app_type_ok(Dash *d, int choice)
 {
     (void)choice;   /* OK or Back: either closes the app */
@@ -4461,20 +5012,17 @@ static void app_type_check(void)
 }
 #endif
 
-int dash_run(SDL_Window *win, const char *exe)
+/* The dashboard's start: its settings, its library, its sounds */
+static bool dash_start(SDL_Window *win, const char *exe)
 {
     memset(&D, 0, sizeof(D));
-#ifdef XBASED_UWP
-    g_pad_first = true;
-#endif
-    g_win = win;
-    ptr_install(win);   /* xbased's pointer (pointer.h) */
-#ifdef XBASED_UWP
-    ptr_hide(win);      /* it shows when the mouse moves (poll_input) */
+#if defined(XBASED_UWP) || defined(__ANDROID__)
+    g_pad_first = true;     /* (Android: the hints' buttons are what a finger taps) */
 #else
-    SDL_HideCursor();   /* it shows when the mouse moves (poll_input) */
+    g_pad_first = SDL_HasGamepad();
 #endif
-    g_cursor_at = 0;
+    g_kbm_used = false;
+    g_game_running = false;
     snprintf(D.exe, sizeof(D.exe), "%s", exe);
     char p[1200];
     snprintf(p, sizeof(p), "%s", cfg_global_path());
@@ -4505,101 +5053,131 @@ int dash_run(SDL_Window *win, const char *exe)
     }
     char fonts[1200];
     snprintf(fonts, sizeof(fonts), "%sfonts/", cfg_exe_dir());
-    if (!ui_init(win, fonts)) {
-        return 1;
+    /* on the window's presenter, as its overlay (win_main.c); a renderer of
+     * its own where the presenter couldn't be had (no game can run there) */
+    if (!ui_is_overlay() && !ui_init(win, fonts)) {
+        return false;
     }
     /* the gamepads drive the dashboard with its window behind another (no
      * clicking it first after a game, a launcher or the desktop took the
-     * focus); while a game runs their events are only drained (the loop
-     * below), the game's process reads them */
+     * focus) */
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     snd_init();
     const char **fv;
     int fn;
     folders(&fv, &fn);
     lib_scan(fv, fn);
+    {
+        /* the ini files' debug options on (#794): said each time xbased
+         * opens, so none is forgotten and no bug it caused gets reported */
+        char list[700], t[1000];
+        if (cfg_debug_scan(list, sizeof(list))) {
+            snprintf(t, sizeof(t), T(S_DEBUG_ON_DASH), list);
+            dash_toast(t);
+            nc_log("xbased-dash", "debug options on: %s", list);
+        }
+    }
 #ifdef XBASED_UWP
-    uwp_session_start();
     app_type_check();
 #endif
     if (cfg_bool(&D.global, "covers", true) && fn) {
         /* box art for games without, once the scan is done (lib_poll) */
     }
-    bool was_scanning = true;
-    bool was_child = false;
-    double pads_at = 0;
-    /* a game run without the dashboard, or the image changed meanwhile;
-     * when a game started on its own quit to this one, once it's told and
-     * gone (it has the unit's files open till then) */
-    bool mu_sync_due = game_waits();
-    if (!mu_sync_due) {
-        dash_mu_sync();
+    dash_mu_sync();     /* a game run without the dashboard, or the image changed meanwhile */
+    return true;
+}
+
+/* The dashboard's end: its settings written, all it opened let go */
+static void dash_end(void)
+{
+    dash_save_cfg();
+#ifdef XBASED_UWP
+    dash_save_wait();
+#endif
+    dash_disc_shutdown();
+    lib_shutdown();
+    snd_shutdown();
+    pad_forget();
+    if (!ui_is_overlay()) {
+        ui_shutdown();
     }
+}
+
+/* Back from a game: the dashboard as it was (g_kept), what the game may
+ * have changed read again, the screen rushing back in */
+static void dash_back(void)
+{
+    D = g_kept;
+    g_kept_on = false;
+    D.quit = false;
+    g_game_running = false;
+    dash_mu_sync();     /* what the game saved on the unit, out to its image */
+    played_add();
+    come_back();
+    snd_init();
+    pads_sync();
+    lib_set_busy(false);
+    g_go.back = cfg_bool(&D.global, "ui.fx", true) ? ui_time() : 0;
+    if (g_go.back) {
+        snd_enable(cfg_bool(&D.global, "ui.sounds", true));
+        snd_play(SND_RETURN);
+    }
+}
+
+int dash_run(SDL_Window *win, const char *exe)
+{
+    g_win = win;
+    ptr_install(win);   /* xbased's pointer (pointer.h) */
+#ifdef XBASED_UWP
+    ptr_hide(win);      /* it shows when the mouse moves (poll_input) */
+#else
+    SDL_HideCursor();   /* it shows when the mouse moves (poll_input) */
+#endif
+    g_cursor_at = 0;
+    g_app_quit = false;
+    dirs_forget();
+    const bool back = g_kept_on;
+    if (back) {
+        dash_back();
+    } else if (!dash_start(win, exe)) {
+        return 1;
+    }
+    bool was_scanning = !back || lib_scanning();
+    double pads_at = 0;
+    double warm_at = ui_time() + 0.7;   /* (after the first pictures: they come up faster alone) */
+    const char **fv;
+    int fn;
     while (!D.quit) {
 #ifdef XBASED_UWP
-        gv_link_poll();     /* Game Vault brought this app back with a game */
+        if (!g_go.on && gv_link_waiting()) {
+            break;      /* Game Vault brought this app back with a game: win_main.c plays it */
+        }
 #endif
+        if (warm_at > 0 && ui_time() >= warm_at) {
+            /* the shaders new ones are drawn by meanwhile, ready before a game asks (shaders=hybrid) */
+            warm_at = 0;
+            const char *sh = cfg_get(&D.global, "shaders");
+            if (!sh || !*sh || !strcmp(sh, "hybrid")) {
+                nc_hle_warm();
+            }
+        }
         /* the disc in a drive (#606): looked for while no game has the drive */
-        dash_disc_poll(child_running() || g_go.on || g_game_elsewhere);
-        lib_set_busy(child_running());  /* the scan goes on while a game plays, gently */
-        if (child_running()) {
-            was_child = true;
-            SDL_Event e;
-            while (SDL_PollEvent(&e)) {
-                if (e.type == SDL_EVENT_QUIT) {
-                    D.quit = true;
-                } else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && g_hide_at > 0) {
-                    /* the game's window in front: this one behind it a moment
-                     * more, until the screen has it (gone at once, the desktop
-                     * showed for a picture before the game's) */
-                    const double soon = ui_time() + 0.3;
-                    g_hide_at = soon < g_hide_at ? soon : g_hide_at;
-                }
-            }
-            if (g_hide_at > 0 && ui_time() >= g_hide_at) {
-                SDL_HideWindow(g_win);
-                g_hide_at = 0;
-            }
-            xs_raise_taken();   /* (asked meanwhile: it comes back with its game's end) */
-            g_game_elsewhere = false;
-            wait_child();
-            SDL_Delay(50);
-            continue;
-        }
-#ifndef XBASED_UWP
-        static double session_at;
-        if (ui_time() >= session_at) {
-            /* a few times a second: a game of this folder started on its
-             * own (win_session.h) */
-            session_at = ui_time() + 0.25;
-            const bool elsewhere = xs_game_running();
-            if (elsewhere != g_game_elsewhere) {
-                nc_log("xbased-dash", elsewhere ? "a game started on its own runs: the gamepads the game's alone"
-                                                : "the game started on its own is over");
-                g_game_elsewhere = elsewhere;
-                if (!elsewhere) {
-                    dash_mu_sync();     /* what it saved on the unit, out to its image */
-                    come_back();        /* its settings, its EEPROM */
-                }
-            }
-        }
-#endif
-        if (was_child || ui_time() >= pads_at) {
-            pads_sync();        /* (a game ended, or once a second) */
-            was_child = false;
+        dash_disc_poll(g_go.on);
+        if (ui_time() >= pads_at) {
+            pads_sync();        /* (once a second) */
             pads_at = ui_time() + 1.0;
         }
         poll_input();
-        if (!g_game_elsewhere) {
-            auto_poll();        /* (the scripted commands meanwhile are the game's, come_back) */
-        }
+        auto_poll();
+#ifdef XBASED_DEVCTL
+        nc_devctl_idle();   /* (the dev tools' pictures and quit, no game running) */
+#endif
         dash_take_folder();
         lib_poll();
         update_poll();
         /* a scan done: box art for the games without (those found since too) */
         const bool scanning = lib_scanning();
 #ifdef XBASED_UWP
-        uwp_session_poll(scanning);
         if (was_scanning && !scanning) {
             dash_browse_warm();     /* the drives looked at once the library is read: the broker takes one call at a time */
             char xp[1400];
@@ -4617,6 +5195,13 @@ int dash_run(SDL_Window *win, const char *exe)
             lib_fetch_all_covers();
         }
         was_scanning = scanning;
+        if (!g_go.on && (SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED)) {
+            /* minimized: no picture to draw and nothing pressed is for it
+             * (the library, the covers and the updates above go on); the
+             * window's return, or anything else, ends the wait at once */
+            SDL_WaitEventTimeout(NULL, 100);
+            continue;
+        }
         const In saved = D.in;
         const bool asked = D.ask != NULL;  /* a question asked this frame answers from the next */
         if (D.ask) {
@@ -4649,10 +5234,11 @@ int dash_run(SDL_Window *win, const char *exe)
             ui_end();
             if (k >= 1) {
                 g_go.on = false;
-                go_spawn();
+                go_game();
             }
             continue;
         }
+        const float dt = frame_dt(&g_frame_t);
         const bool go_pic = g_go.on;    /* the frame the launch was asked in, again: its picture */
         const bool go_back = g_go.back > 0 && ui_time() - g_go.back < GO_BACK;
         if (!go_back) {
@@ -4665,7 +5251,10 @@ int dash_run(SDL_Window *win, const char *exe)
         if (go_pic || go_back) {
             g_go.pic = ui_layer_begin(g_go.pic);
         }
-        ui_backdrop(cfg_bool(&D.global, "ui.anim", true) ? 1.0f : 0.0f);
+        {
+            const char *bg = cfg_get(&D.global, "ui.anim");
+            ui_backdrop(bg && !strcmp(bg, "2") ? UI_BG_DARK : cfg_bool(&D.global, "ui.anim", true) ? UI_BG_MOVING : UI_BG_STILL);
+        }
         /* the screen's foreground in a layer: the transitions turn it in 3D */
         g_layer = ui_layer_begin(g_layer);
         lib_show_hidden(true);     /* the Games screen leaves hidden games out while it draws */
@@ -4691,6 +5280,8 @@ int dash_run(SDL_Window *win, const char *exe)
         case SCR_FIND: scr_find(); break;
         case SCR_COVER: scr_cover(); break;
         case SCR_CALIB: scr_calib(); break;
+        case SCR_CROP: scr_crop(); break;
+        case SCR_SHADER_OPTS: scr_shader_opts(); break;
         default: break;
         }
         soundtracks_notice();
@@ -4712,7 +5303,7 @@ int dash_run(SDL_Window *win, const char *exe)
             const float k = ease(g_trans), a = 1.2f * g_trans_dir;
             ui_layer_draw3d(g_prev, -a * k, 0.35f * k, 1 - k);
             ui_layer_draw3d(g_layer, a * (1 - k), 0.35f * (1 - k), k);
-            g_trans += 1.0f / (60 * 0.38f);
+            g_trans += dt / 0.38f;
         } else {
             ui_layer_draw3d(g_layer, 0, 0, 1);
         }
@@ -4738,17 +5329,17 @@ int dash_run(SDL_Window *win, const char *exe)
                 ui_layer_draw3d(g_go.pic, 0, 0, 1);
                 g_go.t0 = ui_time();
             } else {
-                ui_fx_flash_in(g_go.pic, (float)((ui_time() - g_go.back) / GO_BACK), UI_BLACK);
+                /* from where the shards are still in sight (past that the launch's
+                 * is black: the shards gone) */
+                ui_fx_shatter(g_go.pic, 0.75f * (1.0f - (float)((ui_time() - g_go.back) / GO_BACK)));
             }
         }
+#ifdef __ANDROID__
+        touch_draw();       /* the touch screen's controller over the menus (touch.h) */
+#endif
         auto_shot();
         ui_end();
-        ready_signal();
-        if (mu_sync_due && ui_time() - g_told_at > 2.0 && !child_running()) {
-            mu_sync_due = false;
-            dash_mu_sync();
-        }
-        D.anim += 1.0f / 60;
+        D.anim += dt;
         /* xbased.ini changed by hand while xbased runs (a folder added in a
          * text editor): read again, or leaving would write the old one over it.
          * Not on the Xbox: its USB drive's file took 0.22 s to look at there,
@@ -4778,44 +5369,58 @@ int dash_run(SDL_Window *win, const char *exe)
             lib_scan(fv, fn);
         }
         last_sig = sig;
-#ifndef XBASED_UWP
-        /* an ask to come to the front (win_session.h), a few times a second:
-         * last, so a dashboard quitting leaves it to the one that asked,
-         * which takes its place */
+#ifdef __ANDROID__
+        /* a front end's game, asked for with xbased open (#843) */
+        if (!D.quit && !g_go.on) {
+            char disc[1024];
+            if (nc_android_game_asked(disc, sizeof(disc), true)) {
+                nc_log("xbased-dash", "a game from another app: %s", disc);
+                launch_path(disc, "");
+            }
+        }
+#endif
+#ifndef XBASED_SOLE_APP
+        /* another xbased of this data folder started (win_session.h), a
+         * few times a second: this one to the front, the game it was
+         * started with played here */
         static double raise_at;
-        if (!D.quit && ui_time() >= raise_at) {
+        if (!D.quit && !g_go.on && ui_time() >= raise_at) {
             raise_at = ui_time() + 0.25;
-            if (xs_raise_taken()) {
-                nc_log("xbased-dash", "asked to come to the front");
-                SDL_ShowWindow(g_win);
-                if (SDL_GetWindowFlags(g_win) & SDL_WINDOW_MINIMIZED) {
-                    SDL_RestoreWindow(g_win);
+            char disc[1024], opts[1300];
+            if (xs_raise_taken(disc, sizeof(disc), opts, sizeof(opts))) {
+                nc_log("xbased-dash", "another xbased started: this one to the front%s%s", disc[0] ? ", its game " : "",
+                       disc);
+                window_raise(g_win);
+                if (disc[0]) {
+                    launch_path(disc, opts);
                 }
-                SDL_SetHint(SDL_HINT_FORCE_RAISEWINDOW, "1");
-                SDL_RaiseWindow(g_win);
-                SDL_SetHint(SDL_HINT_FORCE_RAISEWINDOW, "0");
             }
         }
 #endif
     }
-    dash_save_cfg();
-#ifndef XBASED_UWP
-    xs_dash_drop();     /* (the settings written: another opened now the dashboard at once) */
-#endif
 #ifdef XBASED_UWP
-    dash_save_wait();
+    const bool away = g_go.go || (!D.quit && gv_link_waiting());
+#else
+    const bool away = g_go.go;
 #endif
-    dash_disc_shutdown();
-    lib_shutdown();
-    snd_shutdown();
-    pad_forget();
-    ui_shutdown();
+    if (away) {
+        /* into the game: the dashboard kept for its end (dash_back); the
+         * launch's sound heard to its end first */
+        snd_finish(600);
+        snd_shutdown();
+        pad_forget();
+        lib_set_busy(true);     /* the scan goes on while the game plays, gently */
+        lib_pictures_trim();    /* the covers on the screen kept, the rest's memory the game's */
+        g_kept = D;
+        g_kept_on = true;
+        return 0;
+    }
+    dash_end();
     return 0;
 }
 
 /* ------------------------------------------------------------ the in-game menu */
 
-UiTex *load_bmp(const char *path);
 UiTex *load_thumb(const char *dir, int slot);
 void states_forget(void);
 
@@ -4847,8 +5452,13 @@ static void scr_ingame(void)
     /* Test and Service together once the game is in its test mode (its
      * input tests end that way only) */
     const bool cab2 = xd_is_arcade(&D.cur->g) && (nc_chihiro_test_run() || nc_jvs_test_pressed());
+#ifdef __ANDROID__
+    const float rh =    /* (a row more: the touch controls) */
+        fminf(56, floorf((H - 236) / ((both ? 8 : 7) + (xd_is_arcade(&D.cur->g) ? 2 : 0) + card + cab2 + 1)));
+#else
     const float rh =
         fminf(56, floorf((H - 236) / ((both ? 8 : 7) + (xd_is_arcade(&D.cur->g) ? 2 : 0) + card + cab2)));
+#endif
     list_begin(&l, (W - lw) / 2, 140, lw, H - 236, rh);
     if (list_row(&l, T(S_RESUME), NULL, NULL)) {
         g_ig_result = DASH_INGAME_RESUME;
@@ -4894,6 +5504,12 @@ static void scr_ingame(void)
         D.tab = 0;
         dash_push(SCR_GAME_SETTINGS);
     }
+#ifdef __ANDROID__
+    if (list_row(&l, T(S_TOUCH_EDIT), NULL, NULL)) {
+        g_ig_result = DASH_INGAME_TOUCH;
+        g_ig_done = true;
+    }
+#endif
     if (list_row(&l, T(S_RESTART), NULL, NULL)) {
         g_ig_result = DASH_INGAME_RESTART;
         g_ig_done = true;
@@ -4985,14 +5601,18 @@ uint32_t dash_seen_title(void)
     return D.cur && (g_game_running || D.editing_game) ? D.cur->g.title_id : 0;
 }
 
-int dash_ingame(SDL_Window *win, const char *key, const char *title, const char *frame_bmp, int *slot,
+int dash_ingame(SDL_Window *win, const char *key, const char *title, int *slot,
                 void (*live)(const struct Config *global, const struct Config *game))
 {
     memset(&D, 0, sizeof(D));
-#ifdef XBASED_UWP
+#if defined(XBASED_UWP) || defined(__ANDROID__)
     g_pad_first = true;
+#else
+    g_pad_first = g_pad_hint >= 0 ? g_pad_hint == 1 : SDL_HasGamepad();
 #endif
+    g_kbm_used = g_pad_hint == 0;     /* (opened from the keyboard: its hints) */
     g_game_running = true;
+    dirs_forget();
     g_win = win;
     ptr_install(win);   /* xbased's pointer (pointer.h) */
 #ifdef XBASED_UWP
@@ -5025,15 +5645,9 @@ int dash_ingame(SDL_Window *win, const char *key, const char *title, const char 
     D.sel[SCR_INGAME] = 0;  /* on Resume each time, as a console's: no Quit by habit */
     im_resolve(&g_ig_map, &D.global, NULL);     /* its shortcut closes it too */
     g_auto_off = -1;
-    /* the game's overlay (its presenter draws the menu over its picture),
-     * or a renderer of this menu's own on the window */
-    const bool ov = ui_is_overlay();
-    if (!ov) {
-        char fonts[1200];
-        snprintf(fonts, sizeof(fonts), "%sfonts/", cfg_exe_dir());
-        if (!ui_init(win, fonts)) {
-            return DASH_INGAME_RESUME;
-        }
+    /* on the game's overlay: its presenter draws the menu over its picture */
+    if (!ui_is_overlay()) {
+        return DASH_INGAME_RESUME;
     }
     snd_init();
     snd_enable(cfg_bool(&D.global, "ui.sounds", true));
@@ -5044,7 +5658,6 @@ int dash_ingame(SDL_Window *win, const char *key, const char *title, const char 
         D.toast_until = ui_time() + 120;
         g_ig_notice[0] = 0;
     }
-    UiTex *frame = ov ? NULL : load_bmp(frame_bmp);
     g_ig_done = false;
     g_ig_result = DASH_INGAME_RESUME;
     snd_play(SND_TAB);
@@ -5052,11 +5665,12 @@ int dash_ingame(SDL_Window *win, const char *key, const char *title, const char 
      * fifth of a second), and the other way out, back to the game */
     const double t_open = ui_time();
     double t_close = 0;
+    double menu_t = 0;      /* its last frame (frame_dt) */
     for (;;) {
         if ((g_ig_done || D.quit) && !t_close) {
             const bool away = D.quit || g_ig_result == DASH_INGAME_QUIT || g_ig_result == DASH_INGAME_CLOSE ||
                               g_ig_result == DASH_INGAME_RESTART;
-            if (!ov || away) {
+            if (away) {
                 break;  /* the game breaks away itself (win_main.c) */
             }
             t_close = ui_time();
@@ -5072,18 +5686,26 @@ int dash_ingame(SDL_Window *win, const char *key, const char *title, const char 
         const float ek = ease(k);
         poll_input();
         auto_poll();
+#ifdef __ANDROID__
+        {
+            /* a front end's game (#843): the menu goes, the game's loop takes it */
+            char g[1024];
+            if (!t_close && nc_android_game_asked(g, sizeof(g), false)) {
+                g_ig_result = DASH_INGAME_RESUME;
+                g_ig_done = true;
+            }
+        }
+#endif
         if (D.in.menu && dash_top() != SCR_REMAP && !t_close) {
             /* its own shortcut again (Guide, F1): closed as Resume does (#404); not
              * while a shortcut or a button is being set */
             dash_save_cfg();
             g_ig_result = DASH_INGAME_RESUME;
             g_ig_done = true;
-            memset(&D.in, 0, sizeof(D.in));
-            D.in.mx = D.in.my = -1;
+            in_clear();
         }
         if (t_close) {
-            memset(&D.in, 0, sizeof(D.in));     /* closing: nothing more chosen */
-            D.in.mx = D.in.my = -1;
+            in_clear();     /* closing: nothing more chosen */
         }
         const In saved = D.in;
         const bool asked = D.ask != NULL;  /* a question asked this frame answers from the next */
@@ -5103,17 +5725,20 @@ int dash_ingame(SDL_Window *win, const char *key, const char *title, const char 
         }
         ui_set_frame43(cfg_bool(&D.global, "ui.43", false));
         ui_begin();
-        /* the paused game under a green veil: blurred, over the overlay */
-        if (ov) {
-            ui_cover(true);
+        /* the paused game under a green veil: blurred, over the overlay; a
+         * filter's options over the game's picture itself, as they change
+         * it (#805) */
+        const bool see = dash_top() == SCR_SHADER_OPTS;
+        ui_cover(!see);
+        if (!see) {
             ui_fill(ui_scene(false), UI_WHITE);
             ui_fill(ui_scene(true), ui_alpha(UI_WHITE, ek));
-            ui_set_alpha(ek);
-        } else if (frame) {
-            ui_fill(frame, UI_WHITE);
         }
-        ui_fill_grad((UiColor){0, 12, 0, ov ? 150 : 200}, (UiColor){0, 24, 0, ov ? 190 : 225});
-        ui_glow(ui_w() / 2, ui_h() / 2, ui_h() * 0.8f, ui_alpha(UI_GREEN, 0.10f));
+        ui_set_alpha(ek);
+        if (!see) {
+            ui_fill_grad((UiColor){0, 12, 0, 150}, (UiColor){0, 24, 0, 190});
+            ui_glow(ui_w() / 2, ui_h() / 2, ui_h() * 0.8f, ui_alpha(UI_GREEN, 0.10f));
+        }
         switch (dash_top()) {
         case SCR_INGAME: scr_ingame(); break;
         case SCR_INGAME_SLOTS: scr_ingame_slots(); break;
@@ -5124,6 +5749,8 @@ int dash_ingame(SDL_Window *win, const char *key, const char *title, const char 
         case SCR_TRIGGERS: scr_triggers(); break;
         case SCR_SETTINGS: scr_settings(); break;
         case SCR_CALIB: scr_calib(); break;
+        case SCR_CROP: scr_crop(); break;
+        case SCR_SHADER_OPTS: scr_shader_opts(); break;
         default: dash_pop(); break;
         }
         if (D.ask) {
@@ -5143,9 +5770,12 @@ int dash_ingame(SDL_Window *win, const char *key, const char *title, const char 
         if (live) {
             live(&D.global, &D.game);   /* the picture's shape and filters under the menu, as chosen */
         }
+#ifdef __ANDROID__
+        touch_draw();       /* the touch screen's controller over the menu (touch.h) */
+#endif
         auto_shot();
         ui_end();
-        D.anim += 1.0f / 60;
+        D.anim += frame_dt(&menu_t);
     }
     dash_save_cfg();
     for (int i = 0; i < 11; i++) {
@@ -5154,13 +5784,9 @@ int dash_ingame(SDL_Window *win, const char *key, const char *title, const char 
             g_ig_thumb[i] = NULL;
         }
     }
-    ui_texture_free(frame);
     states_forget();
     snd_shutdown();
     pad_forget();
-    if (!ov) {
-        ui_shutdown();
-    }
     *slot = g_ig_slot;
     return D.quit ? DASH_INGAME_EXIT : g_ig_result;
 }

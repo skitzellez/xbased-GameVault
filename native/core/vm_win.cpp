@@ -69,9 +69,22 @@ struct Region {
 
 /* by first page; covers the reserved low 4 GiB */
 std::map<uint32_t, Region> g_regions;
+/* The placeholders as they were made (first page, pages): the guest's
+ * address space, kept for the process. A run splits them as it maps;
+ * nc_vmos_end makes them whole again, so that every run starts from these. */
+std::map<uint32_t, uint32_t> g_held;
+/* the run's RAM (nc_vmos_init to nc_vmos_end) */
 HANDLE g_section;
 NcVm *g_vm;
 SRWLOCK g_lock = SRWLOCK_INIT;
+/* The host's view of the backing (vm->phys): one view of the section, or
+ * (with the hidden memory) phys_views' three pieces side by side. */
+uint8_t *g_phys;
+bool g_phys_pieces;
+uint32_t g_piece_at[3], g_piece_len[3];
+/* the 4 GiB above the guest's, kept empty from the first run on (once) */
+bool g_guarded;
+unsigned g_protect_logged;      /* (nc_vmos_protect: each run logs its first 8) */
 
 void *addr(uint32_t page)
 {
@@ -207,6 +220,7 @@ bool reserve_low(uint64_t *bad_lo, uint64_t *bad_hi, DWORD *err)
                     return false;
                 }
                 g_regions[(uint32_t)(a >> 12)] = Region{(uint32_t)((b - a) >> 12), false, 0};
+                g_held[(uint32_t)(a >> 12)] = (uint32_t)((b - a) >> 12);
             }
         }
         at = hi;
@@ -253,6 +267,7 @@ extern "C" void nc_vmos_reserve_early(void)
             VirtualFree(addr(r.first), 0, MEM_RELEASE);
         }
         g_regions.clear();
+        g_held.clear();
     }
 }
 
@@ -283,6 +298,11 @@ static uint8_t *phys_views(uint32_t backing, uint32_t mirror, uint32_t shadow_ba
         nc_log("xbased-native", "vm: the host's views of the hidden memory failed: %lu", GetLastError());
         return nullptr;                 /* (the address space it took stays taken) */
     }
+    for (unsigned i = 0; i < 3; i++) {
+        g_piece_at[i] = piece[i].at;
+        g_piece_len[i] = piece[i].len;
+    }
+    g_phys_pieces = true;
     return b;
 }
 
@@ -307,11 +327,12 @@ extern "C" bool nc_vmos_init(NcVm *vm, uint32_t ram_size, uint32_t mirror, uint3
         if (hi > (1ull << 32)) {
             hi = 1ull << 32;
         }
+        /* a placeholder of ours: nc_vmos_reserve_early's, or an earlier run's */
         auto own = g_regions.find((uint32_t)(lo >> 12));
-        const bool ours = g_early && mbi.State == MEM_RESERVE && own != g_regions.end() && lo % 0x10000 == 0 &&
+        const bool ours = mbi.State == MEM_RESERVE && own != g_regions.end() && !own->second.view &&
                           ((uint64_t)own->second.pages << 12) == hi - lo;
         if (ours) {
-            ranges++;                   /* a placeholder of nc_vmos_reserve_early's */
+            ranges++;
             reserved += hi - lo;
         } else if (mbi.State == MEM_FREE) {
             const uint64_t a = (lo + 0xFFFF) & ~0xFFFFull, b = hi & ~0xFFFFull;
@@ -324,6 +345,7 @@ extern "C" bool nc_vmos_init(NcVm *vm, uint32_t ram_size, uint32_t mirror, uint3
                     return false;
                 }
                 g_regions[(uint32_t)(a >> 12)] = Region{(uint32_t)((b - a) >> 12), false, 0};
+                g_held[(uint32_t)(a >> 12)] = (uint32_t)((b - a) >> 12);
                 ranges++;
                 reserved += b - a;
             }
@@ -349,9 +371,9 @@ extern "C" bool nc_vmos_init(NcVm *vm, uint32_t ram_size, uint32_t mirror, uint3
      * (a kernel call's buffer and its size): at most 4 GiB past the guest's
      * last byte. Nothing of the process may ever be there to be read or
      * written that way: with these reserved, such an access faults and is
-     * reported as the title's. */
+     * reported as the title's. Reserved by the first run, for the process. */
     uint64_t guard = 0;
-    for (at = 1ull << 32; at < (2ull << 32);) {
+    for (at = g_guarded ? 2ull << 32 : 1ull << 32; at < (2ull << 32);) {
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery((void *)(uintptr_t)at, &mbi, sizeof(mbi))) {
             break;
@@ -365,11 +387,18 @@ extern "C" bool nc_vmos_init(NcVm *vm, uint32_t ram_size, uint32_t mirror, uint3
         }
         at = end;
     }
-    if (guard != (1ull << 32)) {
+    if (!g_guarded && guard != (1ull << 32)) {
         nc_log("xbased-native", "vm: %llu MiB of the 4 GiB above the guest's kept empty (the rest is the process's)",
                (unsigned long long)(guard >> 20));
     }
+    g_guarded = true;
 
+    /* Guest RAM: a section of the run's own, made here and closed by
+     * nc_vmos_end. A pagefile-backed section can't give its pages back (no
+     * truncation, no hole punched): one kept for the process would have to
+     * be written over with zeros, all 256 MiB of it made resident, for the
+     * next run's RAM to be as a fresh process's. A new one is zeros
+     * untouched, of this run's size. */
     g_section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, ram_size, nullptr);
     if (!g_section) {
         nc_log("xbased-native", "vm: guest RAM section failed: %lu", GetLastError());
@@ -383,14 +412,69 @@ extern "C" bool nc_vmos_init(NcVm *vm, uint32_t ram_size, uint32_t mirror, uint3
                      ? phys_views(ram_size, mirror, shadow_base, shadow_size)
                      : nullptr;
     if (!phys) {
+        g_phys_pieces = false;
         phys = MapViewOfFile(g_section, FILE_MAP_ALL_ACCESS, 0, 0, ram_size);
     }
     if (!phys) {
         nc_log("xbased-native", "vm: RAM view failed: %lu", GetLastError());
         return false;
     }
+    g_phys = (uint8_t *)phys;
     vm->phys = (uint8_t *)phys;
     return true;
+}
+
+/* The run's end (vm.c nc_vm_end): every view goes, the placeholders made
+ * whole again as they were reserved (g_held), the host's view and the
+ * section let go. The address space stays the process's. */
+extern "C" void nc_vmos_end(NcVm *vm)
+{
+    (void)vm;
+    AcquireSRWLockExclusive(&g_lock);
+    unsigned views = 0, failed = 0;
+    for (const auto &h : g_held) {
+        const uint32_t s = h.first, e = h.first + h.second;
+        unsigned n = 0;
+        for (auto it = g_regions.lower_bound(s); it != g_regions.end() && it->first < e; ++it, n++) {
+            if (it->second.view) {
+                views++;
+                failed += !unmap_view(it);
+            }
+        }
+        if (n <= 1) {
+            continue;
+        }
+        if (VirtualFree(addr(s), (SIZE_T)h.second << 12, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) {
+            g_regions.erase(g_regions.upper_bound(s), g_regions.lower_bound(e));
+            g_regions[s] = Region{h.second, false, 0};
+        } else {
+            failed++;
+            nc_log("xbased-native", "vm: the placeholder at %08x (%u pages) couldn't be made whole again: %lu", s << 12,
+                   h.second, GetLastError());
+        }
+    }
+    if (g_phys && g_phys_pieces) {
+        for (unsigned i = 0; i < 3; i++) {
+            if (g_piece_len[i]) {
+                UnmapViewOfFile(g_phys + g_piece_at[i]);    /* (its address space freed with it) */
+            }
+        }
+    } else if (g_phys) {
+        UnmapViewOfFile(g_phys);
+    }
+    g_phys = nullptr;
+    g_phys_pieces = false;
+    memset(g_piece_at, 0, sizeof(g_piece_at));
+    memset(g_piece_len, 0, sizeof(g_piece_len));
+    if (g_section) {
+        CloseHandle(g_section);         /* (its last view gone: the RAM is freed) */
+        g_section = nullptr;
+    }
+    g_vm = nullptr;
+    g_protect_logged = 0;
+    ReleaseSRWLockExclusive(&g_lock);
+    nc_log("xbased-native", "vm: %u views of guest RAM unmapped%s", views,
+           failed ? ", some of the guest's address space left as it was" : "");
 }
 
 extern "C" bool nc_vmos_map(NcVm *vm, uint32_t va, uint32_t pa, uint32_t len)
@@ -461,8 +545,7 @@ extern "C" void nc_vmos_protect(NcVm *vm, uint32_t va, uint32_t len, int prot)
         const uint32_t b = it->first + it->second.pages < e ? it->first + it->second.pages : e;
         DWORD old;
         if (b > a && !VirtualProtect(addr(a), (SIZE_T)(b - a) << 12, wp, &old)) {
-            static unsigned logged;
-            if (logged++ < 8) {
+            if (g_protect_logged++ < 8) {
                 nc_log("xbased-native", "vm: protecting %08x+%x failed: %lu", a << 12, (b - a) << 12, GetLastError());
             }
         }

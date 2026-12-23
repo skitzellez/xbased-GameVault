@@ -16,6 +16,8 @@ struct HleCpu;
 
 /* The probes the environment asks for (title start): how many. */
 unsigned hle_probe_register(void);
+/* The run's end: no probe */
+void hle_probe_end(void);
 /* Whether a probe is at va (the host hooks it). */
 bool hle_probe_at(uint32_t va);
 /* Execution reached a probe: the registers at it (eip the probe's VA). */

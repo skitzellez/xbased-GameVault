@@ -21,6 +21,21 @@ case "$(uname -s)" in
   MINGW*|MSYS*) PLAT=win; EXE=.exe ;;
   *) PLAT=linux; EXE= ;;
 esac
+# macOS: the Linux tests with the core's sources built as the app builds
+# them there (cmake/macos.cmake: Linux's calls through compat/macos, its own
+# pieces in macos.c); SDL's static library with the system's frameworks
+MACF=()
+SDLF=(-lm -ldl -lpthread)
+if [ "$(uname -s)" = Darwin ]; then
+  MACF=(-D_DARWIN_C_SOURCE -Inative/compat/macos/include -Inative/compat/linux/include
+        -include nc_linux_compat.h -include nc_macos.h native/compat/macos/macos.c)
+  SDLF=(-lm -lpthread -liconv -lobjc)
+  for f in CoreFoundation Foundation AppKit Cocoa IOKit CoreAudio AudioToolbox AVFoundation CoreMedia \
+           CoreVideo GameController CoreHaptics Metal QuartzCore Carbon ForceFeedback UniformTypeIdentifiers \
+           CoreGraphics CoreServices; do
+    SDLF+=(-framework $f)
+  done
+fi
 APP=${1:-$REPO/../build/$PLAT}
 OUT=${HOST_TESTS_OUT:-$REPO/../build/tests}
 DEPS=${NC_DEPS:-$REPO/../deps}
@@ -67,7 +82,7 @@ cd "$REPO" || exit 1
 build() { # name, sources and flags...
   local name=$1
   shift
-  if clang -O1 "$@" -o "$OUT/native/$name$EXE" >"$OUT/native/$name.log" 2>&1; then
+  if clang -O1 "${MACF[@]}" "$@" -o "$OUT/native/$name$EXE" >"$OUT/native/$name.log" 2>&1; then
     check "native/$name" "$OUT/native/$name$EXE"
   else
     echo "FAIL  native/$name doesn't build"
@@ -77,7 +92,11 @@ build() { # name, sources and flags...
 }
 build xc_test -I. tests/native/xc/xc_test.c native/kernel/xc_crypto.c
 build case_test -I. tests/native/rtl/case_test.c
+build debugopts_test -I. tests/native/core/debugopts_test.c native/core/debugopts.c
 build glib_test -Inative/compat/glib tests/native/compat/glib_test.c native/compat/glib/glib.c -lpthread
+# the translators' delay loops
+build spin_test -g -fsanitize=address -I. -DZYDIS_STATIC_BUILD -DZYCORE_STATIC_BUILD "-I$DEPS/zydis/include" "-I$DEPS/zydis/src" "-I$DEPS/zydis/dependencies/zycore/include" \
+  tests/native/cpu/spin_test.c native/cpu/spin.c "$DEPS"/zydis/src/*.c "$DEPS"/zydis/dependencies/zycore/src/*.c
 # the disc reader's directory walk on damaged and crafted tables, under the address sanitizer
 if [ "$PLAT" = win ]; then
   build xdvdfs_test -g -fsanitize=address -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00     -I. -Inative/compat/win/include -include nc_win_posix.h tests/native/disc/xdvdfs_test.c tests/native/stubs.c native/core/xdvdfs.c native/core/cci_image.c     native/compat/win/win.c -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
@@ -120,8 +139,8 @@ if [ -f "$APP/sdl3/libSDL3.a" ]; then
     build xemu_resign_test -g -I. "-I$DEPS/SDL3/include" "-I$APP/sdl3/include-revision" -Inative/third_party/stb tests/native/app/xemu_resign_test.c native/kernel/xc_crypto.c native/kernel/save_mac.c "-L$APP/sdl3" -lSDL3 -lsetupapi -lwinmm -limm32 -lversion -lole32 -loleaut32 -luuid -lgdi32 -lcfgmgr32
     build cover_own_test -g -I. "-I$DEPS/SDL3/include" "-I$APP/sdl3/include-revision" -Inative/third_party/stb tests/native/app/cover_own_test.c "-L$APP/sdl3" -lSDL3 -lsetupapi -lwinmm -limm32 -lversion -lole32 -loleaut32 -luuid -lgdi32 -lcfgmgr32
   else
-    build xemu_resign_test -g -I. "-I$DEPS/SDL3/include" "-I$APP/sdl3/include-revision" -Inative/third_party/stb tests/native/app/xemu_resign_test.c native/kernel/xc_crypto.c native/kernel/save_mac.c "-L$APP/sdl3" -lSDL3 -lm -ldl -lpthread
-    build cover_own_test -g -I. "-I$DEPS/SDL3/include" "-I$APP/sdl3/include-revision" -Inative/third_party/stb tests/native/app/cover_own_test.c "-L$APP/sdl3" -lSDL3 -lm -ldl -lpthread
+    build xemu_resign_test -g -I. "-I$DEPS/SDL3/include" "-I$APP/sdl3/include-revision" -Inative/third_party/stb tests/native/app/xemu_resign_test.c native/kernel/xc_crypto.c native/kernel/save_mac.c "-L$APP/sdl3" -lSDL3 "${SDLF[@]}"
+    build cover_own_test -g -I. "-I$DEPS/SDL3/include" "-I$APP/sdl3/include-revision" -Inative/third_party/stb tests/native/app/cover_own_test.c "-L$APP/sdl3" -lSDL3 "${SDLF[@]}"
   fi
 else
   echo "skip  native/xemu_resign_test, native/cover_own_test (no SDL in the app's build folder: $APP)"

@@ -11,20 +11,28 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include "native/core/devenv.h"
 #include "native/core/props.h"
 
-/* A debug property's value in v (empty when unset) and its length. With
- * XBASED_NO_PROPS=1 none is read, each as if unset: a run that mustn't depend
- * on a props.ini left beside the executable. */
+/* A debug property's value in v (empty when unset) and its length: always
+ * unset in a release (devenv.h). With XBASED_NO_PROPS=1 none is read, each
+ * as if unset: a run that mustn't depend on a props.ini left beside the
+ * executable. */
 static inline int hle_prop_get(const char *name, char v[NC_PROP_VALUE_MAX])
 {
+#if !NC_DEV_BUILD
+    (void)name;
+    v[0] = 0;
+    return 0;
+#else
     static int off = -1;
     if (off < 0) {
-        const char *e = getenv("XBASED_NO_PROPS");
+        const char *e = nc_devenv("XBASED_NO_PROPS");
         off = e && e[0] == '1';
     }
     v[0] = 0;
     return off ? 0 : nc_prop_get(name, v);
+#endif
 }
 
 typedef struct HleProp {

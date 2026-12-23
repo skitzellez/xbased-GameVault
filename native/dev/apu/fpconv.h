@@ -23,11 +23,6 @@
 
 #include <stdint.h>
 
-static inline float int8_to_float(int8_t x)
-{
-    return x / 128.0f;
-}
-
 /* xbased: these scale by powers of two, so the float forms give the double
  * division's result bit for bit (the voices' per-sample decode did each in
  * double). */

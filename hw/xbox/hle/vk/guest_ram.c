@@ -7,6 +7,7 @@
 #include "hw/xbox/hle/hle.h"
 #include "hw/xbox/hle/mem/guestmem.h"
 #include "hw/xbox/hle/vk/guest_ram.h"
+#include "native/core/devenv.h"
 
 HleVkArena g_harena;
 HleVkArena g_hland;
@@ -24,7 +25,8 @@ int hle_vk_arena_init(uint32_t size)
 {
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)size + ARENA_SLACK,
-        .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+        .usage = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |      /* (vk/draw.c uber_places) */
+                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
@@ -41,7 +43,7 @@ int hle_vk_arena_init(uint32_t size)
      * is the GPU's VRAM through the BAR, and the copies crossing the bus
      * held Conker's decoder to 225 fps uncapped, 317 from cached memory.
      * XBASED_HLE_ARENA=vram|sys|cached chooses (comparisons). */
-    const char *ae = getenv("XBASED_HLE_ARENA");
+    const char *ae = nc_devenv("XBASED_HLE_ARENA");
     if (!ae) {
         ae = "cached";
     }

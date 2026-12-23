@@ -75,6 +75,30 @@ static void clock_init(void)
     g_tsc_ok = true;
 }
 
+/* KUSER_SHARED_DATA's InterruptTime (100 ns, since boot), stepped at the
+ * clock interrupt (1 ms with timeBeginPeriod(1)), as Linux's coarse clock
+ * steps at the tick: what the kernel caches its time by (ke.c nc_ke_now_ns)
+ * changes no oftener than that. */
+uint64_t nc_coarse_ns(void)
+{
+    volatile const uint32_t *it = (volatile const uint32_t *)(uintptr_t)0x7FFE0008u;
+    uint32_t hi1, lo, hi2;
+    do {
+        hi1 = it[1];
+        lo = it[0];
+        hi2 = it[2];
+    } while (hi1 != hi2);
+    return ((uint64_t)hi1 << 32 | lo) * 100;
+}
+
+uint64_t nc_monotonic_ns(void)
+{
+    if (g_tsc_ok) {
+        return g_ns_base + (uint64_t)(((unsigned __int128)(rdtsc_now() - g_tsc_base) * g_tsc_mult) >> 32);
+    }
+    return qpc_ns();
+}
+
 int nc_clock_gettime(clockid_t clk, struct timespec *ts)
 {
     uint64_t ns;
@@ -87,18 +111,7 @@ int nc_clock_gettime(clockid_t clk, struct timespec *ts)
         return 0;
     }
     if (clk == CLOCK_MONOTONIC_COARSE) {
-        /* KUSER_SHARED_DATA's InterruptTime (100 ns, since boot), stepped at
-         * the clock interrupt (1 ms with timeBeginPeriod(1)), as Linux's
-         * coarse clock steps at the tick: what the kernel caches its time
-         * by (ke.c nc_ke_now_ns) changes no oftener than that. */
-        volatile const uint32_t *it = (volatile const uint32_t *)(uintptr_t)0x7FFE0008u;
-        uint32_t hi1, lo, hi2;
-        do {
-            hi1 = it[1];
-            lo = it[0];
-            hi2 = it[2];
-        } while (hi1 != hi2);
-        ns = ((uint64_t)hi1 << 32 | lo) * 100;
+        ns = nc_coarse_ns();
         ts->tv_sec = (time_t)(ns / 1000000000ull);
         ts->tv_nsec = (long)(ns % 1000000000ull);
         return 0;
@@ -106,11 +119,7 @@ int nc_clock_gettime(clockid_t clk, struct timespec *ts)
     if (clk != CLOCK_MONOTONIC) {
         return clock_gettime64(clk, (struct _timespec64 *)ts);
     }
-    if (g_tsc_ok) {
-        ns = g_ns_base + (uint64_t)(((unsigned __int128)(rdtsc_now() - g_tsc_base) * g_tsc_mult) >> 32);
-    } else {
-        ns = qpc_ns();
-    }
+    ns = nc_monotonic_ns();
     ts->tv_sec = (time_t)(ns / 1000000000ull);
     ts->tv_nsec = (long)(ns % 1000000000ull);
     return 0;
@@ -372,6 +381,13 @@ uintptr_t nc_thread_cpu_clock(pthread_t t)
     return (uintptr_t)d;
 }
 
+void nc_thread_cpu_clock_close(uintptr_t clk)
+{
+    if (clk) {
+        CloseHandle((HANDLE)clk);
+    }
+}
+
 uint64_t nc_thread_cpu_ns(uintptr_t clk)
 {
     FILETIME c, e, k, u;
@@ -575,6 +591,77 @@ int nc_file_times(const char *path, uint64_t ft[3])
     return 0;
 }
 
+static uint64_t ft64(FILETIME t)
+{
+    return (uint64_t)t.dwHighDateTime << 32 | t.dwLowDateTime;
+}
+
+static void entry_info(NcEntryInfo *info, DWORD attrs, DWORD hi, DWORD lo, FILETIME c, FILETIME a, FILETIME w)
+{
+    info->dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    info->size = info->dir ? 0 : (uint64_t)hi << 32 | lo;
+    info->ft[0] = ft64(c);
+    info->ft[1] = ft64(a);
+    info->ft[2] = ft64(w);
+}
+
+int nc_file_info(const char *path, NcEntryInfo *info)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) {
+        errno = ENOENT;
+        return -1;
+    }
+    entry_info(info, fa.dwFileAttributes, fa.nFileSizeHigh, fa.nFileSizeLow, fa.ftCreationTime, fa.ftLastAccessTime,
+               fa.ftLastWriteTime);
+    return 0;
+}
+
+int nc_find_entry(const char *dir, const char *name, char *real, size_t cap, NcEntryInfo *info)
+{
+    char p[1100];
+    if (!*name || !strcmp(name, ".") || !strcmp(name, "..") || strpbrk(name, "*?") ||
+        (size_t)snprintf(p, sizeof(p), "%s/%s", dir, name) >= sizeof(p)) {
+        return -1;
+    }
+    WIN32_FIND_DATAA fd;
+    /* (the basic info: no short names, its own name the long one) */
+    const HANDLE h = FindFirstFileExA(p, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+    if (h == INVALID_HANDLE_VALUE) {
+        return GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : -1;
+    }
+    FindClose(h);
+    snprintf(real, cap, "%s", fd.cFileName);
+    if (info) {
+        entry_info(info, fd.dwFileAttributes, fd.nFileSizeHigh, fd.nFileSizeLow, fd.ftCreationTime,
+                   fd.ftLastAccessTime, fd.ftLastWriteTime);
+    }
+    return 1;
+}
+
+int nc_dir_each(const char *dir, void (*fn)(void *ud, const char *name, const NcEntryInfo *info), void *ud)
+{
+    char p[1100];
+    if ((size_t)snprintf(p, sizeof(p), "%s/*", dir) >= sizeof(p)) {
+        return -1;
+    }
+    WIN32_FIND_DATAA fd;
+    const HANDLE h = FindFirstFileExA(p, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) {
+        return GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : -1;
+    }
+    do {
+        if (strcmp(fd.cFileName, ".") && strcmp(fd.cFileName, "..")) {
+            NcEntryInfo info;
+            entry_info(&info, fd.dwFileAttributes, fd.nFileSizeHigh, fd.nFileSizeLow, fd.ftCreationTime,
+                       fd.ftLastAccessTime, fd.ftLastWriteTime);
+            fn(ud, fd.cFileName, &info);
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return 0;
+}
+
 int nc_stat_ns(const char *path, uint64_t *mtime_ns, uint64_t *ctime_ns)
 {
     WIN32_FILE_ATTRIBUTE_DATA fa;
@@ -597,14 +684,39 @@ int nc_stat_ns(const char *path, uint64_t *mtime_ns, uint64_t *ctime_ns)
 
 /* One high-resolution waitable timer per thread (Windows 10 1803 up): waits
  * end within a few tens of microseconds of their time, where Sleep rounds to
- * the 1 ms tick at best. */
+ * the 1 ms tick at best. Closed as its thread ends (a fiber local's
+ * callback): a game's threads end with its run, and the process goes on. */
+static void NTAPI thread_timer_gone(void *t)
+{
+    if (t) {
+        CloseHandle((HANDLE)t);
+    }
+}
+
 static HANDLE thread_timer(void)
 {
     static __thread HANDLE t;
+    static volatile LONG fls = -1;  /* -1 not yet, -2 none */
     if (!t) {
         t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!t) {
             t = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
+        }
+        LONG i = fls;
+        if (i == -1) {
+            const DWORD n = FlsAlloc(thread_timer_gone);
+            const LONG want = n == FLS_OUT_OF_INDEXES ? -2 : (LONG)n;
+            i = InterlockedCompareExchange(&fls, want, -1);
+            if (i != -1) {
+                if (want >= 0) {
+                    FlsFree((DWORD)want);   /* (another thread's won) */
+                }
+            } else {
+                i = want;
+            }
+        }
+        if (t && i >= 0) {
+            FlsSetValue((DWORD)i, t);
         }
     }
     return t;
@@ -778,6 +890,15 @@ int nc_sock_nonblock(SOCKET s)
 int nc_sock_poll(void *fds, unsigned long n, int timeout)
 {
     return WSAPoll((WSAPOLLFD *)fds, (ULONG)n, timeout);
+}
+
+/* A datagram to a port nobody has answered with ICMP: Windows gives the next
+ * recvfrom an error for it unless told not to. */
+int nc_sock_udp_quiet(SOCKET s)
+{
+    BOOL off = FALSE;
+    DWORD got = 0;
+    return WSAIoctl(s, _WSAIOW(IOC_VENDOR, 12) /* SIO_UDP_CONNRESET */, &off, sizeof(off), NULL, 0, &got, NULL, NULL);
 }
 
 int nc_sock_errno(void)

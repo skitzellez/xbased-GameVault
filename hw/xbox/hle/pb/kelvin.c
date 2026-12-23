@@ -11,6 +11,7 @@
  * Registers never written keep the state's defaults.
  */
 #include "hw/xbox/hle/base.h"
+#include "hw/xbox/hle/hle.h"
 #include <math.h>
 #include "hw/xbox/hle/pb/kelvin.h"
 #include "hw/xbox/hle/pb/pbstate.h"
@@ -112,7 +113,7 @@ uint32_t hle_kelvin_depth_xfmt(bool z24, bool zfloat, bool swz)
 
 /* state_method && !state_unread by register (a bit each), made at the first
  * method (the decoder's thread): the two were ~15 comparisons at every
- * change of a register. */
+ * change of a register. Constant, so kept for the process on purpose. */
 static uint32_t g_state_read[KV_REGS / 32];
 static bool g_state_read_ready;
 
@@ -126,9 +127,49 @@ static void state_read_init(void)
     g_state_read_ready = true;
 }
 
+/* A value the NV2A refuses: the method raises an error and the register
+ * keeps the last value it took. It takes the compare functions only as GL's
+ * 0x200..0x207, and the stencil operations, blend factors and equation,
+ * shade, fill and cull modes and front face only as the GL enums it knows.
+ * Rolling sets its depth function to 0 around its skater's draws (#791):
+ * taken as written, its depth test passed always, and the park drawn after
+ * the skater covered him whole. */
+static bool refused(uint32_t m, uint32_t v)
+{
+    switch (m) {
+    case 0x033C: case 0x0354: case 0x0364:          /* alpha, depth and stencil functions */
+        return v - 0x200u > 7u;
+    case 0x0344: case 0x0348:                       /* blend factors */
+        return !(v <= 1u || v - 0x300u <= 8u || v - 0x8001u <= 3u);
+    case 0x0350:                                    /* blend equation */
+        return !(v - 0x8006u <= 2u || v - 0x800Au <= 1u || v - 0xF005u <= 1u);
+    case 0x0370: case 0x0374: case 0x0378:          /* stencil operations */
+        return !(v == 0 || v == 0x150Au || v - 0x1E00u <= 3u || v - 0x8507u <= 1u);
+    case 0x037C:                                    /* shade mode */
+        return v - 0x1D00u > 1u;
+    case 0x038C: case 0x0390:                       /* front and back fill modes */
+        return v - 0x1B00u > 2u;
+    case 0x039C:                                    /* cull face */
+        return v != 0x404u && v != 0x405u && v != 0x408u;
+    case 0x03A0:                                    /* front face */
+        return v - 0x900u > 1u;
+    default:
+        return false;
+    }
+}
+
 void hle_kelvin_method(uint32_t m, uint32_t v)
 {
     if (m >= 4 * KV_REGS) {
+        return;
+    }
+    if (__builtin_expect(refused(m, v), 0)) {
+        HLE_RUN_STATIC(uint32_t, s_told, 0) /* once a method: (m - 0x33C) / 4 < 32 */
+        const uint32_t bit = 1u << (((m - 0x033Cu) >> 2) & 31);
+        if (!(s_told & bit)) {
+            s_told |= bit;
+            hle_log("xbased-hle-pb", "kelvin: %04x = %08x refused, %08x kept", m, v, g_kv.r[m >> 2]);
+        }
         return;
     }
     if (__builtin_expect(!g_state_read_ready, 0)) {
@@ -226,6 +267,25 @@ void hle_kelvin_state(HleCmdState *st)
     }
     if (W(0x030C)) {                    /* W-buffering: Z_PERSPECTIVE_ENABLE */
         rs[RS_ZENABLE] = R(0x030C) ? ((R(0x0290) & 0x10000u) ? 2 : 1) : 0;
+    }
+    /* SET_CONTROL0 31:28, its colour-space conversion (D3DRS_YUVENABLE): the
+     * pixel stages work in YCbCr and their output is turned to RGB (psh.h
+     * HLE_PSH_YUV). Bit 4 that, bits 0-3 the stages whose texture is YUY2 or
+     * UYVY, which pbres.c yuv_define takes to RGB. WWF Raw draws its
+     * Titantron's video so, fogged with the arena's fog colour in YCbCr: as
+     * RGB its blue was green, and its white flash red (#761). */
+    {
+        uint32_t yuv = 0;
+        if (R(0x0290) >> 28) {
+            yuv = 0x10;
+            for (unsigned s = 0; s < 4; s++) {
+                const uint32_t f = (R(0x1B04 + 0x40 * s) >> 8) & 0xFF;
+                if ((R(0x1B0C + 0x40 * s) >> 30) & 1 && (f == 0x24 || f == 0x25)) {
+                    yuv |= 1u << s;
+                }
+            }
+        }
+        rs[HLE_RS_NV_YUV] = yuv;
     }
     if (W(0x0308) || W(0x039C) || W(0x03A0)) {
         /* CULLMODE is the winding culled: the front one for GL_FRONT */
@@ -339,6 +399,14 @@ void hle_kelvin_state(HleCmdState *st)
     }
 }
 
+/* The run's end: the registers as at power-on, the title's choices
+ * forgotten (hle_kelvin_title tells the next run's); the table of the
+ * registers hle_kelvin_state reads (g_state_read) is the chip's, kept. */
+void hle_kelvin_end(void)
+{
+    memset(&g_kv, 0, sizeof(g_kv));
+}
+
 void hle_kelvin_title(uint32_t title_id, const char *name)
 {
     char low[64] = "";
@@ -367,5 +435,19 @@ void hle_kelvin_state_set(const HleKvState *s)
 {
     memcpy(g_kv.r, s->r, sizeof(g_kv.r));
     memcpy(g_kv.w, s->w, sizeof(g_kv.w));
+    /* a state saved before refused values were kept out (#791) may hold
+     * one: Xbox D3D's starting value in its place (a Rolling run saved so
+     * kept its skater hidden to the run's end) */
+    static const struct { uint16_t m; uint16_t v; } k_start[] = {
+        { 0x033C, 0x207 }, { 0x0344, 1 }, { 0x0348, 0 }, { 0x0350, 0x8006 }, { 0x0354, 0x203 },
+        { 0x0364, 0x207 }, { 0x0370, 0x1E00 }, { 0x0374, 0x1E00 }, { 0x0378, 0x1E00 },
+        { 0x037C, 0x1D01 }, { 0x038C, 0x1B02 }, { 0x0390, 0x1B02 }, { 0x039C, 0x405 },
+        { 0x03A0, 0x900 },
+    };
+    for (unsigned i = 0; i < ARRAY_SIZE(k_start); i++) {
+        if (W(k_start[i].m) && refused(k_start[i].m, R(k_start[i].m))) {
+            g_kv.r[k_start[i].m >> 2] = k_start[i].v;
+        }
+    }
     g_kv.sgen++;
 }

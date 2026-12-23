@@ -30,6 +30,10 @@ static const char k_magic[] = "MICROSOFT*XBOX*MEDIA";
 /* Game partition offsets: extracted XISO, then full XGD1/XGD2/XGD3 dumps. */
 static const uint64_t k_part_offsets[] = {0, 0x18300000ull, 0xFD90000ull, 0x2080000ull};
 
+/* each run logs these once, or its first few (nc_disc_end) */
+static bool g_trimmed_told;
+static unsigned g_cut_logged;
+
 static bool pread_all(int fd, void *buf, size_t len, uint64_t off)
 {
     uint8_t *p = buf;
@@ -81,14 +85,21 @@ static bool image_read(int fd, void *buf, size_t len, uint64_t off)
             continue;
         }
         if (n == 0) {
-            static bool told;
-            if (!told) {
-                told = true;
+            if (!g_trimmed_told) {
+                g_trimmed_told = true;
                 nc_log("xbased-native", "disc: a read past the image's end at +0x%llx (a trimmed image): zeros",
                        (unsigned long long)off);
             }
             memset(p, 0, len);
             return true;
+        }
+        if (errno == EFAULT) {
+            /* no failure of the image's: the system won't write into the
+             * guest's page (one it shares with a protected one, on hosts
+             * whose pages hold several of the guest's), at any try. The
+             * caller reads it another way (io.c read_run_again), 80 ms
+             * sooner (#840). */
+            return false;
         }
         if (++tries > 4) {
             nc_log("xbased-native", "disc: reading %zu bytes at +0x%llx failed: %s", len, (unsigned long long)off,
@@ -292,6 +303,8 @@ void nc_disc_load_ram(NcDisc *d)
     free(w.dirs);
 }
 
+static void overlay_free(NcDiscOverlay *o);
+
 void nc_disc_close(NcDisc *d)
 {
     if (d->fd >= 0) {
@@ -304,6 +317,23 @@ void nc_disc_close(NcDisc *d)
         close(d->fd);
     }
     d->fd = -1;
+    if (d->ov) {
+        overlay_free(d->ov);        /* (the mods' files closed with it) */
+        d->ov = NULL;
+    }
+}
+
+void nc_disc_abort(void)
+{
+    nc_nbd_abort();
+    nc_gdox_abort_wait();
+}
+
+void nc_disc_end(void)
+{
+    nc_ram_image_end();
+    g_trimmed_told = false;
+    g_cut_logged = 0;
 }
 
 static bool name_eq(const uint8_t *a, size_t alen, const char *b, size_t blen)
@@ -480,8 +510,7 @@ static bool disc_find(const NcDisc *d, const char *path, NcDiscFile *out)
         bool ok = read && nc_disc_dir_each(dir, cur.size, find_entry, &f);
         if (read && !ok && f.len > FATX_NAME_MAX && nc_disc_dir_each(dir, cur.size, find_cut, &f)) {
             ok = true;
-            static unsigned s_logged;
-            if (s_logged++ < 4) {
+            if (g_cut_logged++ < 4) {
                 nc_log("xbased-native", "disc: %.*s found by its first %d characters (the copy's name was cut)",
                        (int)f.len, f.name, FATX_NAME_MAX);
             }
@@ -550,6 +579,22 @@ static void norm_case(const char *in, char *out, size_t cap, bool lower)
 static void norm_path(const char *in, char *out, size_t cap)
 {
     norm_case(in, out, cap, true);
+}
+
+static void overlay_free(NcDiscOverlay *o)
+{
+    for (unsigned i = 0; i < o->n; i++) {
+        if (o->e[i].fd >= 0) {
+            close(o->e[i].fd);
+        }
+        free(o->e[i].host);
+    }
+    for (unsigned i = 0; i < o->np; i++) {
+        free(o->p[i].bytes);
+    }
+    free(o->e);
+    free(o->p);
+    free(o);
 }
 
 static NcDiscOverlay *ov_of(NcDisc *d)

@@ -135,9 +135,8 @@ typedef struct HlePshKey {
 #define HLE_PSH_TPOINT(k) (((k)->dot_map >> 12) & 15)
 /* HlePshKey.input_tex bits 0-3 (PSInputTexture uses 16, 20-21): a signed
  * stage (bit = stage) whose texture was defined with its signed bytes
- * flipped (hle_tex_sign_xor): read centred on 0x80, filtered as signed. */
-#define HLE_PSH_TFLIP(k) ((k)->input_tex & 15)
-/* HlePshKey.input_tex bits 22-29: stage s's cylinder wrap of u (22 + 2s) and v
+ * flipped (hle_tex_sign_xor): read centred on 0x80, filtered as signed.
+ * HlePshKey.input_tex bits 22-29: stage s's cylinder wrap of u (22 + 2s) and v
  * (23 + 2s), SET_TEXTURE_ADDRESS's: its coordinates interpolated the short way
  * round. The vertex stage writes them again wrapped into 0..1 and half a unit
  * on (vCyl0..3, locations 24-27, vk/draw.c cylwrap_text), and the pixel stage
@@ -161,7 +160,29 @@ typedef struct HlePshKey {
  * cube under PROJECT2D. */
 #define HLE_PSH_TKIND(k, s) (((k)->compare >> (16 + (s))) & 1u)
 #define HLE_PSH_TKIND_BIT(s) (1u << (16 + (s)))
-#define HLE_PSH_RECT 0x10u              /* HlePshKey.vol: a linear texture kept to its size */
+/* HlePshKey.compare bits 20-24: SET_CONTROL0's colour-space conversion on
+ * (bit 24): the stages work in YCbCr, the output turned to RGB (HLE_YUV_GLSL);
+ * bits 20-23, the stages whose texture is YUY2 or UYVY, held as RGB (pbres.c
+ * yuv_define): taken back to YCbCr as fetched. Y in red, Cb in green, Cr in
+ * blue, where WWF Raw's fog colours have them (#761: the arena's, by the XDK's
+ * formulas); the XDK's text puts Cr in red and Y in green, which made that fog
+ * green. From the render state HLE_RS_NV_YUV (pb/kelvin.c), not D3D's. */
+#define HLE_RS_NV_YUV 163
+#define HLE_PSH_YUV(k) (((k)->compare >> 20) & 0x1Fu)
+#define HLE_YUV_GLSL \
+    "const vec3 kYuvOff = vec3(16.0, 128.0, 128.0) / 255.0;\n" \
+    "vec3 nvycc(vec3 c) {\n" \
+    "  return kYuvOff + mat3(0.256633511, -0.148210826, 0.438932063, 0.504630318, -0.291433788,\n" \
+    "                        -0.367676858, 0.097796573, 0.439644615, -0.071255205) * c;\n" \
+    "}\n" \
+    "vec3 nvrgb(vec3 v) {\n" \
+    "  vec3 d = v - kYuvOff;\n" \
+    "  float y = 1.1640625 * d.x;\n" \
+    "  return vec3(y + 1.59765625 * d.z, y - 0.390625 * d.y - 0.8125 * d.z, y + 2.015625 * d.y);\n" \
+    "}\n"
+#define HLE_PSH_RECT 0x10u              /* HlePshKey.vol: a linear texture kept to its size, the
+                                           stage fog.w names (no draw asks for it now: the
+                                           generators keep it, so their shaders stay the same) */
 #define HLE_PSH_RECT4 0x20u             /* HlePshKey.vol: each stage's in pc.scr (programs) */
 #define HLE_PSH_ZCUT 0x40u              /* HlePshKey.vol: a D24 buffer held as a float image
                                            (no D24S8, vk/draw.c): the depth stored cut to its

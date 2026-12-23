@@ -60,6 +60,22 @@ bool nc_xbe_host_read(int fd, uint64_t off, void *buf, size_t len)
 /* The XBE's bytes: from its host file, or the disc. */
 static bool xbe_read(const NcDisc *disc, const NcXbe *x, uint64_t off, void *buf, size_t len)
 {
+#if defined(__aarch64__)
+    if (g_nc_grp > 1 && len) {
+        /* (host pages larger than the guest's: one whose neighbour is closed
+         * fails a read into it, a copy's stores are made by the host) */
+        uint8_t *tmp = malloc(len);
+        bool ok = false;
+        if (tmp) {
+            ok = x->fd >= 0 ? nc_xbe_host_read(x->fd, off, tmp, len) : nc_disc_read(disc, &x->file, off, tmp, len);
+            if (ok) {
+                memcpy(buf, tmp, len);
+            }
+            free(tmp);
+        }
+        return ok;
+    }
+#endif
     if (x->fd >= 0) {
         return nc_xbe_host_read(x->fd, off, buf, len);
     }
@@ -70,6 +86,7 @@ bool nc_xbe_load(NcVm *vm, const NcDisc *disc, const char *path, NcKernel *k, Nc
 {
     memset(out, 0, sizeof(*out));
     out->fd = -1;
+    g_host[0] = 0;                  /* (an earlier XBE's, an earlier run's: not this one's) */
     static const char cd[] = "\\Device\\CdRom0";
     char host[512];
     struct stat st;

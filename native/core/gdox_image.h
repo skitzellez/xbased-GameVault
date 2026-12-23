@@ -75,7 +75,9 @@ enum {
 int nc_gdox_last_error(char *msg, size_t n);
 
 /* Every drive this process has open given back (its state restored), the
- * reads waiting for a disc let go: before the process ends. */
+ * reads waiting for a disc let go: at a run's end (after nc_core_end), and
+ * before the process ends. A later attach opens the drive again, as the
+ * first did. */
 void nc_gdox_shutdown(void);
 
 #ifdef __cplusplus

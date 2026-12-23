@@ -1,11 +1,28 @@
 /*
  * xbased (xbased for PC) — the dev tools' control of a run (win_devctl.h).
- * Dev builds only (XBASED_DEVCTL).
+ * Dev builds only (XBASED_DEVCTL). On Windows and the Xbox over Winsock, on
+ * Linux and Android over POSIX's sockets and threads (a phone's dev build,
+ * reached through the dev app's host: android/app/src/dev).
  */
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE                     /* (cpu_set_t: the host threads' cores) */
+#endif
 #ifdef XBASED_DEVCTL
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include "native/app/desk.h"
+#include "nc_winapi.h"                  /* (compat/linux: Sleep, GetTickCount64, LONG) */
+#endif
 
 #include "native/app/win_devctl.h"
 #include "native/app/win_auto.h"
@@ -30,6 +47,92 @@
 
 void nc_audio_set_paused(bool on);
 void nc_present_stats(float *fps, float *avg_ms, float *last_ms);
+
+#ifdef _WIN32
+#define SEND_FLAGS 0
+#else
+/* the Windows calls this file makes, over POSIX's */
+typedef pthread_mutex_t CRITICAL_SECTION;
+typedef pthread_cond_t CONDITION_VARIABLE;
+typedef int SOCKET;
+#define INVALID_SOCKET (-1)
+#define closesocket close
+#define WSAGetLastError() errno
+#define GetCurrentProcessId() ((unsigned long)getpid())
+#define EnterCriticalSection pthread_mutex_lock
+#define LeaveCriticalSection pthread_mutex_unlock
+#define WakeAllConditionVariable pthread_cond_broadcast
+#define CloseHandle(h) ((void)(h))
+#define SEND_FLAGS MSG_NOSIGNAL         /* (a client gone: an error, not SIGPIPE) */
+
+static void InitializeCriticalSection(CRITICAL_SECTION *m)
+{
+    pthread_mutex_init(m, NULL);
+}
+
+static void InitializeConditionVariable(CONDITION_VARIABLE *c)
+{
+    pthread_cond_init(c, NULL);
+}
+
+/* false when ms passed first */
+static bool SleepConditionVariableCS(CONDITION_VARIABLE *c, CRITICAL_SECTION *m, unsigned ms)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    return pthread_cond_timedwait(c, m, &ts) == 0;
+}
+
+static LONG InterlockedExchange(volatile LONG *p, LONG v)
+{
+    return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST);
+}
+
+/* the value before: x stored when it was c */
+static LONG InterlockedCompareExchange(volatile LONG *p, LONG x, LONG c)
+{
+    __atomic_compare_exchange_n(p, &c, x, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return c;
+}
+
+typedef struct DcStart {
+    DWORD (*fn)(void *);
+    void *arg;
+} DcStart;
+
+static void *dc_start(void *p)
+{
+    const DcStart s = *(DcStart *)p;
+    free(p);
+    s.fn(s.arg);
+    return NULL;
+}
+
+/* a detached thread running fn(arg) */
+static HANDLE CreateThread(void *sa, size_t stack, DWORD (*fn)(void *), void *arg, DWORD flags, DWORD *id)
+{
+    (void)sa, (void)stack, (void)flags, (void)id;
+    DcStart *s = malloc(sizeof(*s));
+    pthread_t t;
+    if (!s) {
+        return NULL;
+    }
+    s->fn = fn;
+    s->arg = arg;
+    if (pthread_create(&t, NULL, dc_start, s)) {
+        free(s);
+        return NULL;
+    }
+    pthread_detach(t);
+    return (HANDLE)(uintptr_t)t;
+}
+#endif
 
 #define REPLY_MAX (300u << 10)
 #define WATCH_MAX 16
@@ -78,6 +181,9 @@ static struct {
     CRITICAL_SECTION wmu;
     /* clients: each on a thread of its own, their commands one at a time */
     CRITICAL_SECTION cmu;
+    /* a game's run up (its memory, threads): between runs no command reads them */
+    volatile bool live;
+    bool last;                          /* the loop's pause at the last tick */
 } g_dc;
 
 /* ---- the reply ---------------------------------------------------------------- */
@@ -196,7 +302,7 @@ static DWORD WINAPI watch_main(void *arg)
     for (;;) {
         Sleep(1);
         EnterCriticalSection(&g_dc.wmu);
-        for (unsigned i = 0; i < g_dc.nwt; i++) {
+        for (unsigned i = 0; g_dc.live && i < g_dc.nwt; i++) {
             uint8_t now[16];
             if (!mem_get(g_dc.wt[i].va, now, g_dc.wt[i].len, false)) {
                 continue;
@@ -363,8 +469,7 @@ void nc_devctl_tick(bool *paused, bool minimized)
         return;
     }
     /* the loop's own pause (the hotkey's) seen first */
-    static bool last = false;
-    if (*paused != last) {
+    if (*paused != g_dc.last) {
         g_dc.paused = *paused;
     }
     EnterCriticalSection(&g_dc.mu);
@@ -384,7 +489,56 @@ void nc_devctl_tick(bool *paused, bool minimized)
         nc_audio_set_paused(*paused || minimized);
         nc_log("xbased-dev", "%s (dev control)", *paused ? "paused" : "resumed");
     }
-    last = *paused;
+    g_dc.last = *paused;
+}
+
+void nc_devctl_idle(void)
+{
+    if (!g_dc.core) {
+        return;
+    }
+    EnterCriticalSection(&g_dc.mu);
+    if (g_dc.wstate == 1) {
+        const char *c = g_dc.wcmd;
+        if (!strncmp(c, "shot ", 5) || !strcmp(c, "act quit")) {
+            run_window(c, g_dc.wreply, sizeof(g_dc.wreply));
+        } else {
+            snprintf(g_dc.wreply, sizeof(g_dc.wreply), "{\"ok\":false,\"error\":\"no game running\"}");
+        }
+        g_dc.wstate = 2;
+        WakeAllConditionVariable(&g_dc.cv);
+    }
+    LeaveCriticalSection(&g_dc.mu);
+}
+
+/* the commands that read the game's run (its memory, threads, code) */
+static bool reads_run(const char *c)
+{
+    return !strncmp(c, "mem ", 4) || !strncmp(c, "watch", 5) || !strncmp(c, "freeze ", 7) ||
+           !strcmp(c, "threads") || !strncmp(c, "disasm ", 7);
+}
+
+void nc_devctl_run(bool live)
+{
+    if (!g_dc.core) {
+        return;
+    }
+    if (live) {
+        g_dc.live = true;
+        return;
+    }
+    /* (a command in flight finishes first; its window part waits 5 s at most) */
+    EnterCriticalSection(&g_dc.cmu);
+    EnterCriticalSection(&g_dc.wmu);
+    g_dc.live = false;
+    g_dc.nwt = 0;
+    g_dc.nfz = 0;
+    InterlockedExchange(&g_dc.w_state, 0);
+    g_dc.paused = false;
+    g_dc.step_to = 0;
+    g_dc.last = false;
+    LeaveCriticalSection(&g_dc.wmu);
+    LeaveCriticalSection(&g_dc.cmu);
 }
 
 /* (the server's thread) a window command, waited for */
@@ -515,6 +669,130 @@ static void cmd_watch(Out *o, const char *a)
     LeaveCriticalSection(&g_dc.wmu);
 }
 
+#ifndef _WIN32
+/* a cpu_set_t as a list (0-3,7) */
+static void cpus_text(const cpu_set_t *set, char *t, size_t n)
+{
+    t[0] = 0;
+    for (int c = 0; c < CPU_SETSIZE && c < 256; c++) {
+        if (!CPU_ISSET(c, set)) {
+            continue;
+        }
+        int e = c;
+        while (e + 1 < CPU_SETSIZE && CPU_ISSET(e + 1, set)) {
+            e++;
+        }
+        const size_t at = strlen(t);
+        snprintf(t + at, n - at, e > c ? "%s%d-%d" : "%s%d", at ? "," : "", c, e);
+        c = e;
+    }
+}
+
+/* The host's threads of this process (Linux, Android): each one's name, state,
+ * CPU time (clock ticks), the core it last ran on and the cores it may run on. */
+static void cmd_hostthreads(Out *o)
+{
+    out(o, "{\"ok\":true,\"tick_hz\":%ld,\"cores\":%ld,\"threads\":[", sysconf(_SC_CLK_TCK),
+        sysconf(_SC_NPROCESSORS_CONF));
+    DIR *d = opendir("/proc/self/task");
+    bool first = true;
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') {
+            continue;
+        }
+        char p[64], b[1024];
+        snprintf(p, sizeof(p), "/proc/self/task/%s/stat", e->d_name);
+        FILE *f = fopen(p, "r");
+        if (!f) {
+            continue;
+        }
+        const size_t n = fread(b, 1, sizeof(b) - 1, f);
+        fclose(f);
+        b[n] = 0;
+        char *l = strchr(b, '('), *r = strrchr(b, ')');
+        if (!l || !r || r[1] != ' ') {
+            continue;
+        }
+        *r = 0;
+        /* after the name: state (field 3), utime 14, stime 15, processor 39 */
+        char state = '?', *save = NULL;
+        unsigned long ut = 0, st = 0;
+        int cpu = -1, field = 3;
+        for (char *t = strtok_r(r + 2, " ", &save); t; t = strtok_r(NULL, " ", &save), field++) {
+            if (field == 3) {
+                state = t[0];
+            } else if (field == 14) {
+                ut = strtoul(t, NULL, 10);
+            } else if (field == 15) {
+                st = strtoul(t, NULL, 10);
+            } else if (field == 39) {
+                cpu = atoi(t);
+                break;
+            }
+        }
+        cpu_set_t set;
+        char allowed[160] = "?";
+        if (sched_getaffinity((pid_t)atoi(e->d_name), sizeof(set), &set) == 0) {
+            cpus_text(&set, allowed, sizeof(allowed));
+        }
+        out(o, "%s{\"tid\":%s,\"name\":", first ? "" : ",", e->d_name);
+        out_str(o, l + 1);
+        out(o, ",\"state\":\"%c\",\"ticks\":%lu,\"cpu\":%d,\"allowed\":\"%s\"}", state, ut + st, cpu,
+            allowed);
+        first = false;
+    }
+    if (d) {
+        closedir(d);
+    }
+    out(o, "]}");
+}
+
+/* affinity <tid> <cores: 4-6, 4,5,6, all>: a thread of this process on those cores */
+static void cmd_affinity(Out *o, const char *a)
+{
+    char *end = NULL;
+    const long tid = strtol(a, &end, 10);
+    while (end && *end == ' ') {
+        end++;
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (end && !strcmp(end, "all")) {
+        for (long c = 0; c < sysconf(_SC_NPROCESSORS_CONF) && c < CPU_SETSIZE; c++) {
+            CPU_SET((int)c, &set);
+        }
+    } else {
+        for (const char *q = end; q && *q;) {
+            char *e2 = NULL;
+            const long lo = strtol(q, &e2, 10);
+            long hi = lo;
+            if (e2 == q) {
+                break;
+            }
+            if (*e2 == '-') {
+                hi = strtol(e2 + 1, &e2, 10);
+            }
+            for (long c = lo; c <= hi && c >= 0 && c < CPU_SETSIZE; c++) {
+                CPU_SET((int)c, &set);
+            }
+            q = *e2 == ',' ? e2 + 1 : e2;
+            if (*q && *q != ',' && (*q < '0' || *q > '9')) {
+                break;
+            }
+        }
+    }
+    if (tid <= 0 || !CPU_COUNT(&set)) {
+        out(o, "{\"ok\":false,\"error\":\"affinity <tid> <cores>\"}");
+        return;
+    }
+    const int r = sched_setaffinity((pid_t)tid, sizeof(set), &set);
+    char t[160];
+    cpus_text(&set, t, sizeof(t));
+    out(o, r == 0 ? "{\"ok\":true,\"tid\":%ld,\"allowed\":\"%s\"}" :
+                    "{\"ok\":false,\"tid\":%ld,\"error\":\"not set (%s)\"}", tid, t);
+}
+#endif
+
 static void command(char *c, Out *o)
 {
     if (!strcmp(c, "ping")) {
@@ -551,6 +829,12 @@ static void command(char *c, Out *o)
         out(o, "{\"ok\":true}");
     } else if (!strcmp(c, "threads")) {
         cmd_threads(o);
+#ifndef _WIN32
+    } else if (!strcmp(c, "hostthreads")) {
+        cmd_hostthreads(o);
+    } else if (!strncmp(c, "affinity ", 9)) {
+        cmd_affinity(o, c + 9);
+#endif
     } else if (!strncmp(c, "disasm ", 7)) {
         unsigned long va = 0, n = 16;
         sscanf(c + 7, "%lx %lu", &va, &n);
@@ -587,7 +871,7 @@ static void command(char *c, Out *o)
 }
 
 /* (a client's thread) its lines, each command's reply sent back */
-static DWORD WINAPI client_main(LPVOID arg)
+static DWORD WINAPI client_main(void *arg)
 {
     const SOCKET s = (SOCKET)(uintptr_t)arg;
     char *reply = malloc(REPLY_MAX);
@@ -618,12 +902,16 @@ static DWORD WINAPI client_main(LPVOID arg)
                 out(&o, authed ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"auth\"}");
             } else {
                 EnterCriticalSection(&g_dc.cmu);
-                command(line, &o);
+                if (!g_dc.live && reads_run(line)) {
+                    out(&o, "{\"ok\":false,\"error\":\"no game running\"}");
+                } else {
+                    command(line, &o);
+                }
                 LeaveCriticalSection(&g_dc.cmu);
             }
             out(&o, "\n");
             for (size_t sent = 0; sent < o.n;) {
-                const int w = send(s, reply + sent, (int)(o.n - sent), 0);
+                const int w = send(s, reply + sent, (int)(o.n - sent), SEND_FLAGS);
                 if (w <= 0) {
                     break;
                 }
@@ -645,22 +933,31 @@ static DWORD WINAPI client_main(LPVOID arg)
 static DWORD WINAPI server_main(void *arg)
 {
     (void)arg;
+#ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
-    sa.sin_port = htons((u_short)g_dc.port);
+    sa.sin_port = htons((uint16_t)g_dc.port);
     if (g_dc.lan && !g_dc.token[0]) {
         nc_log("xbased-dev", "dev control: not on the network without XBASED_DEVCTL_TOKEN, 127.0.0.1 only");
         g_dc.lan = false;
     }
     sa.sin_addr.s_addr = htonl(g_dc.lan ? INADDR_ANY : INADDR_LOOPBACK);
-    /* (a run started again, a savestate's load: the run before holds the port
-     * until it hands the window over, then exits; taken once it lets go) */
+    /* (an xbased the dev tools just closed may hold the port a moment longer:
+     * taken once it lets go) */
     SOCKET ls = INVALID_SOCKET;
     for (int tries = 0; tries < 120; tries++) {
         ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#ifndef _WIN32
+        /* (the xbased before's connections in TIME_WAIT hold no claim on it) */
+        const int one = 1;
+        if (ls != INVALID_SOCKET) {
+            setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        }
+#endif
         if (ls != INVALID_SOCKET && !bind(ls, (struct sockaddr *)&sa, sizeof(sa)) && !listen(ls, 2)) {
             break;
         }

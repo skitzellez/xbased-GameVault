@@ -49,11 +49,6 @@ static inline int ctz64(uint64_t v)
     return v ? __builtin_ctzll(v) : 64;
 }
 
-static inline int clz32(uint32_t v)
-{
-    return v ? __builtin_clz(v) : 32;
-}
-
 /* ---- atomics: plain loads / stores relaxed, read-modify-writes ordered */
 #define apu_ld(p) __atomic_load_n(p, __ATOMIC_RELAXED)
 #define apu_ld_acq(p) __atomic_load_n(p, __ATOMIC_ACQUIRE)
@@ -87,8 +82,16 @@ static inline bool apu_spin_trylock(ApuSpin *s)
 static inline void apu_spin_lock(ApuSpin *s)
 {
     while (__atomic_exchange_n(&s->v, 1, __ATOMIC_ACQUIRE)) {
+#if defined(__aarch64__)
+        unsigned v;
+        __asm__ __volatile__("sevl" ::: "memory");
+        do {
+            __asm__ __volatile__("wfe\n\tldaxr %w0, [%1]" : "=&r"(v) : "r"(&s->v) : "memory");
+        } while (v);
+#else
         while (__atomic_load_n(&s->v, __ATOMIC_RELAXED)) {
         }
+#endif
     }
 }
 
@@ -211,6 +214,17 @@ extern ApuConfig g_apu_config;
 #include "native/core/irq.h"   /* nc_irq_set, nc_paused, nc_pause_register */
 #include "native/core/nc.h"    /* nc_log */
 
+/* The run the APU is in (apu.c: 1 for the first, one more after each run's
+ * end), and a log made once a run: true the first time in this run for the
+ * flag (a static of the log's own, 0 at first), which keeps the run it was
+ * last made in. */
+extern unsigned g_apu_run;
+static inline bool apu_once(unsigned *flag)
+{
+    const unsigned run = __atomic_load_n(&g_apu_run, __ATOMIC_RELAXED);
+    return __atomic_exchange_n(flag, run, __ATOMIC_RELAXED) != run;
+}
+
 /* A value from the guest (a register, a method's argument, its tables, its
  * DSP code) that the device indexes host memory with. xemu asserted these
  * and refused builds without assertions; the core is built with NDEBUG, so
@@ -219,8 +233,8 @@ extern ApuConfig g_apu_config;
     __extension__({                                                           \
         const bool apu_ok_ = (cond);                                          \
         if (unlikely(!apu_ok_)) {                                             \
-            static bool apu_said_;                                            \
-            if (!__atomic_exchange_n(&apu_said_, true, __ATOMIC_RELAXED)) {   \
+            static unsigned apu_said_;                                        \
+            if (apu_once(&apu_said_)) {                                       \
                 nc_log("xbased-apu", "%s: a guest value fails %s; dropped",    \
                        __func__, #cond);                                      \
             }                                                                 \

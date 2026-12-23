@@ -6,7 +6,11 @@
 #define HW_XBOX_HLE_UTIL_THREAD_H
 
 #include <pthread.h>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>  /* (macOS: no unnamed POSIX semaphores) */
+#else
 #include <semaphore.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
@@ -20,7 +24,11 @@ typedef struct HleCond {
 } HleCond;
 
 typedef struct HleSem {
+#ifdef __APPLE__
+    dispatch_semaphore_t s;
+#else
     sem_t s;
+#endif
 } HleSem;
 
 /* Set / reset by hand; waiters wait for "set". */
@@ -40,10 +48,6 @@ enum { HLE_THREAD_JOINABLE, HLE_THREAD_DETACHED };
 static inline void hle_mutex_init(HleMutex *m)
 {
     pthread_mutex_init(&m->m, NULL);
-}
-static inline void hle_mutex_destroy(HleMutex *m)
-{
-    pthread_mutex_destroy(&m->m);
 }
 static inline void hle_mutex_lock(HleMutex *m)
 {
@@ -107,5 +111,8 @@ typedef struct HleTimer HleTimer;
 HleTimer *hle_timer_new(void (*cb)(void *), void *opaque);
 /* Fires once at deadline_ms (hle_now_ms's clock); re-arm from the callback. */
 void hle_timer_mod(HleTimer *t, int64_t deadline_ms);
+/* t disarmed and freed, its callback waited for if it runs now (not from
+ * the callback itself). NULL: nothing. */
+void hle_timer_free(HleTimer *t);
 
 #endif

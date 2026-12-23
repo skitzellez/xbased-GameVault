@@ -461,6 +461,16 @@ static uint64_t NtQueryTimer(NcKernel *k, NcFrame *f, const uint32_t *a)
     return NC_STATUS_SUCCESS;
 }
 
+void nc_timer_end(void)
+{
+    memset(g_timers, 0, sizeof(g_timers));
+    g_ntimers = 0;
+    memset(g_dpcs, 0, sizeof(g_dpcs));
+    memset(g_dpc_t, 0, sizeof(g_dpc_t));
+    g_dpc_head = g_ndpcs = 0;
+    memset(&g_dpc_run, 0, sizeof(g_dpc_run));
+}
+
 void nc_timer_register(NcKernel *k)
 {
     nc_kernel_impl(k, "KeInitializeTimerEx", KeInitializeTimerEx);

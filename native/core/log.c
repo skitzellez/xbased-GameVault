@@ -25,17 +25,25 @@ void nc_log_set_mirror(FILE *f)
     g_mirror_left = 2L << 20;
 }
 
+/* A line in one write: fprintf to the unbuffered stream wrote it a byte at
+ * a time, each byte a write at the end of the file and a trip to the server
+ * from a network folder, 300,000 of them in a boot (#770); and the dashboard
+ * and the game, both writing the file, mixed each other's lines. */
 void nc_log(const char *tag, const char *fmt, ...)
 {
-    char buf[1024];
+    char buf[1200];
+    int n = snprintf(buf, 160, "%s: ", tag);
+    n = n < 0 ? 0 : n < 160 ? n : 159;
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
+    const int m = vsnprintf(buf + n, 1024, fmt, ap);
     va_end(ap);
-    fprintf(g_log_file ? g_log_file : stderr, "%s: %s\n", tag, buf);
+    n += m < 0 ? 0 : m < 1024 ? m : 1023;
+    buf[n++] = '\n';
+    fwrite(buf, 1, (size_t)n, g_log_file ? g_log_file : stderr);
     if (g_log_mirror && g_mirror_left > 0) {
-        const int n = fprintf(g_log_mirror, "%s: %s\n", tag, buf);
-        g_mirror_left -= n > 0 ? n : 0;
+        fwrite(buf, 1, (size_t)n, g_log_mirror);
+        g_mirror_left -= n;
     }
 }
 

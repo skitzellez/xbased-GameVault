@@ -22,6 +22,12 @@ void hle_disp_setup(void);
 /* Render thread. */
 int hle_disp_init(uint32_t w, uint32_t h);
 int hle_disp_begin_write(uint32_t swap_id, uint64_t value);
+/* ... its copy submitted: the presenter may take the slot from now on (the
+ * one queue puts its reads after the copy). Made front before that (a
+ * flip handled while the render thread was still writing it), a slot
+ * picked up at once was read before the copy and showed the frame last in
+ * it, two swaps old (#790). */
+void hle_disp_end_write(int slot);
 void hle_disp_size(uint32_t *w, uint32_t *h);
 /* Watcher thread. */
 void hle_disp_on_complete(uint64_t completed);
@@ -40,6 +46,11 @@ void hle_disp_present_late(bool on);
  * and submitted its last read of: the render thread may write it again (the
  * one queue puts the write after the read). */
 void hle_disp_release(int slot);
+/* Render thread, the run's end (nc_hle_end): the front picture kept on
+ * screen as swap 0, the other slots free. */
+void hle_disp_run_end(void);
+/* Between runs (the app's thread): no picture, black from the next refresh. */
+void hle_disp_blank(void);
 
 typedef struct HleDispStats {
     uint64_t written, presented, dropped, write_waits;
@@ -59,12 +70,18 @@ void hle_disp_set_gamma(const uint8_t rgb[3][256], bool identity);
 bool hle_disp_gamma(uint8_t rgb[3][256], bool *identity, uint32_t *gen);
 /* The ramp's sequence number now (what *gen becomes): a look, no copy. */
 uint32_t hle_disp_gamma_seq(void);
+/* Identity again (between runs) */
+void hle_disp_gamma_reset(void);
 /* The front frame's generation and swap id, without taking it (the
  * presenter's look for a new frame); false: none. */
 bool hle_disp_front(uint32_t *gen, uint32_t *swap_id);
 /* Frames made front so far, and a wait of up to ms for one more than seen
  * (true: one came). The presenter's, to show a frame as it comes. */
 uint32_t hle_disp_fronts(void);
+/* The presenter, at each look: frames are to come as they are written, not
+ * as they are flipped, once the GPU ends each one ns or more after its flip
+ * (display.c gpu_ended; 0: always as flipped). */
+void hle_disp_early_after(int64_t ns);
 bool hle_disp_wait_front(uint32_t seen, int ms);
 
 #endif

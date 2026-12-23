@@ -30,27 +30,44 @@
 #define ASSET_SUFFIX "-xbox-x64.appx"     /* (installed from a PC, the Device Portal's) */
 #elif defined(_WIN32)
 #define ASSET_SUFFIX "-windows-x64.zip"
+#elif defined(__ANDROID__)
+#define ASSET_SUFFIX "-android-arm64.apk"   /* (the system's installer puts it over this one) */
+#elif defined(__APPLE__)
+#define ASSET_SUFFIX "-macos-arm64.zip"     /* (the release's page: an app bundle isn't replaced) */
+#elif defined(__aarch64__)
+#define ASSET_SUFFIX "-aarch64.AppImage"
 #else
 #define ASSET_SUFFIX "-x86_64.AppImage"
+#endif
+#ifdef __ANDROID__
+#include "native/compat/android/android_app.h"
 #endif
 
 static struct {
     SDL_AtomicInt state;
+    SDL_AtomicInt loading, seen;    /* the package on its way (U.part is set); the percent last seen */
     SDL_Thread *thread;
     char current[32];
     char version[32];  /* the release's, without its "v" */
     char page[256];
     char asset[512];   /* its package's download URL */
+    long long size;    /* and its bytes (0: not said) */
+    char part[1300];   /* the file it downloads to (install) */
 } U;
+#ifdef __ANDROID__
+/* The APK where the installer can be handed it (the activity's shared
+ * folder); upd_relaunch hands it over. */
+static char g_apk[1200];
+#endif
 
 static bool run(const char *const *args)
 {
     return cfg_run(args);
 }
 
-#ifdef XBASED_UWP
-/* (the Xbox: no curl, the system's HTTP; the same arguments, so the
- * callers stay as they are) */
+#if defined(XBASED_UWP) || defined(__ANDROID__)
+/* (the Xbox, Android: no curl, the system's HTTP; the same arguments, so
+ * the callers stay as they are) */
 static bool curl(const char *url, const char *to, const char *max_time)
 {
     return cfg_fetch(url, to, atoi(max_time), "application/vnd.github+json");
@@ -120,9 +137,15 @@ static int check_thread(void *arg)
         const char *v = tag[0] == 'v' || tag[0] == 'V' ? tag + 1 : tag;
         snprintf(U.version, sizeof(U.version), "%s", v);
         snprintf(U.page, sizeof(U.page), "https://github.com/" REPO "/releases/tag/%s", tag);
-        for (const char *p = body; (p = json_str(p, "browser_download_url", U.asset, sizeof(U.asset)));) {
+        U.size = 0;
+        for (const char *p = body, *from = body; (p = json_str(p, "browser_download_url", U.asset, sizeof(U.asset))); from = p) {
             const size_t al = strlen(U.asset), sl = strlen(ASSET_SUFFIX);
             if (al > sl && !strcmp(U.asset + al - sl, ASSET_SUFFIX)) {
+                /* (an asset's size comes before its URL) */
+                for (const char *q = from; (q = strstr(q, "\"size\":")) && q < p;) {
+                    q += 7;
+                    U.size = strtoll(q, NULL, 10);
+                }
                 break;
             }
             U.asset[0] = 0;
@@ -189,6 +212,32 @@ const char *upd_page(void)
 
 /* ------------------------------------------------------------ the install */
 
+/* The package into file to, which upd_progress looks at meanwhile */
+static bool download(const char *to)
+{
+    snprintf(U.part, sizeof(U.part), "%s", to);
+    SDL_SetAtomicInt(&U.loading, 1);
+    const bool ok = curl(U.asset, to, "600");
+    if (!ok) {
+        nc_log("xbased-app", "update: the download failed");
+    }
+    return ok;
+}
+
+int upd_progress(void)
+{
+    if (!SDL_GetAtomicInt(&U.loading) || U.size <= 0) {
+        return -1;
+    }
+    SDL_PathInfo pi;
+    if (!SDL_GetPathInfo(U.part, &pi)) {
+        return SDL_GetAtomicInt(&U.seen);       /* (not begun: 0; renamed: as it was) */
+    }
+    const int pc = (int)((long long)pi.size >= U.size ? 100 : (long long)pi.size * 100 / U.size);
+    SDL_SetAtomicInt(&U.seen, pc);
+    return pc;
+}
+
 #ifdef _WIN32
 /* The portable folder, written where it is (cfg_data_dir chose it). */
 static const char *install_dir(void)
@@ -211,6 +260,10 @@ bool upd_can_install(void)
 #ifdef XBASED_UWP
     /* the Xbox: a package installed from a PC, through the Device Portal
      * (the release's page shown instead) */
+    return false;
+#elif defined(__ANDROID__)
+    return true;    /* (the system's installer asks the user) */
+#elif defined(__APPLE__)
     return false;
 #elif defined(_WIN32)
     return install_dir() != NULL;
@@ -421,8 +474,7 @@ static bool install(void)
     snprintf(zip, sizeof(zip), "%s/xbased.zip", tmp);
     snprintf(unpacked, sizeof(unpacked), "%s/files", tmp);
     SDL_CreateDirectory(unpacked);
-    if (!curl(U.asset, zip, "600")) {
-        nc_log("xbased-app", "update: the download failed");
+    if (!download(zip)) {
         return false;
     }
     /* Windows' own tar (bsdtar) unpacks zips; not another one on the PATH */
@@ -449,14 +501,36 @@ static bool install(void)
     remove_tree(tmp);
     return ok;
 }
+#elif defined(__ANDROID__)
+static bool install(void)
+{
+    char dir[1100];
+    if (!nc_android_string("xbasedSharedDir", dir, sizeof(dir))) {
+        return false;
+    }
+    snprintf(g_apk, sizeof(g_apk), "%sxbased-update.apk", dir);
+    char part[1300];
+    snprintf(part, sizeof(part), "%s.part", g_apk);
+    if (!download(part)) {
+        SDL_RemovePath(part);
+        return false;
+    }
+    SDL_PathInfo pi;
+    if (!SDL_GetPathInfo(part, &pi) || pi.size < 1024 * 1024) {
+        nc_log("xbased-app", "update: the download is too small for an APK");
+        SDL_RemovePath(part);
+        return false;
+    }
+    SDL_RemovePath(g_apk);
+    return SDL_RenamePath(part, g_apk);
+}
 #else
 static bool install(void)
 {
     const char *a = appimage();
     char part[1200];
     snprintf(part, sizeof(part), "%s.new", a);
-    if (!curl(U.asset, part, "600")) {
-        nc_log("xbased-app", "update: the download failed");
+    if (!download(part)) {
         SDL_RemovePath(part);
         return false;
     }
@@ -490,6 +564,8 @@ void upd_install_start(void)
         SDL_WaitThread(U.thread, NULL);
         U.thread = NULL;
     }
+    SDL_SetAtomicInt(&U.loading, 0);
+    SDL_SetAtomicInt(&U.seen, 0);
     SDL_SetAtomicInt(&U.state, UPD_INSTALLING);
     U.thread = SDL_CreateThread(install_thread, "update-install", NULL);
     if (!U.thread) {
@@ -499,6 +575,10 @@ void upd_install_start(void)
 
 bool upd_relaunch(void)
 {
+#ifdef __ANDROID__
+    /* the system's installer over the app; xbased closes meanwhile */
+    return nc_android_install_apk(g_apk);
+#endif
     char exe[1200];
 #ifdef _WIN32
     snprintf(exe, sizeof(exe), "%sxbased.exe", cfg_exe_dir());

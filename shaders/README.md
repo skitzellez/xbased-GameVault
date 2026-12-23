@@ -24,6 +24,16 @@ display at 120, 180 or 240 Hz (100, 150 or 200 Hz for 50 Hz games), or full
 screen at a multiple of 60 Hz, with G-Sync and FreeSync off. Elsewhere it
 can't be chosen, and it turns itself off if the refresh stops fitting.
 
+## Their options
+
+Press A on the CRT filter or Video signal row to tune the one chosen. Guest's,
+Lottes' and the others' options are the ones RetroArch shows, in the same
+order and sections, and the built-in filters have scanlines, phosphor mask,
+curvature and dark corners. In a game's menu the picture beside them changes
+as you go. What you change is kept for every game in
+`settings/shaders/<filter>.ini`, one `name=value` line for each option that
+differs from the shader's own value.
+
 ## Your own presets
 
 Put a `.slangp` at the top of this folder and it shows up at the end of the

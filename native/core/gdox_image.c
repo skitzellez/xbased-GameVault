@@ -4,6 +4,7 @@
  * time per process, its reads one at a time (a lock), the game partition's
  * sectors through a 64 KiB read-ahead.
  */
+#include "native/core/devenv.h"
 #include "native/core/gdox_image.h"
 #include "native/core/nc.h"
 
@@ -43,6 +44,9 @@ typedef struct Drive {
     uint64_t ahead_lba;
     uint32_t ahead_n;
     int refs;
+    int readers;                /* nc_gdox_read's inside (g_mu) */
+    volatile int quit;          /* given back (nc_gdox_shutdown): its reads fail, its waits end */
+    bool orphan;                /* ... and freed by its last reader */
     pthread_mutex_t mu;
 } Drive;
 
@@ -53,9 +57,10 @@ static struct {
 } g_fds[MAX_FDS];
 static Drive *g_drive;          /* the one open (a disc at a time) */
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static volatile int g_waiting, g_quit, g_abort;
+static volatile int g_waiting, g_abort;
 static int g_err;
 static char g_err_msg[400];
+static char g_list_told[200];   /* (the drive list's last failure, logged once) */
 
 bool nc_gdox_built(void)
 {
@@ -86,7 +91,7 @@ static void nap_ms(unsigned ms)
 
 static const char *fake_path(void)
 {
-    const char *p = getenv("XBASED_GDOX_FAKE");
+    const char *p = nc_devenv("XBASED_GDOX_FAKE");
     return p && *p ? p : NULL;
 }
 
@@ -143,9 +148,8 @@ int nc_gdox_list(NcGdoxDrive *out, int max, bool query, const char *skip_id)
     const char *skip[1] = {skip_id};
     const gdox_optical_media_query q = {query, skip_id && *skip_id ? skip : NULL, skip_id && *skip_id ? 1u : 0u};
     if (!gdox_optical_list_devices_filtered(devs, GDOX_OPTICAL_MAX_DEVICES, &cnt, &q, &e)) {
-        static char told[200];
-        if (strcmp(told, e.message)) {
-            snprintf(told, sizeof(told), "%s", e.message);
+        if (strcmp(g_list_told, e.message)) {
+            snprintf(g_list_told, sizeof(g_list_told), "%s", e.message);
             nc_log("xbased-native", "drives: GDOX's list failed: %s", e.message);
         }
         free(devs);
@@ -276,7 +280,7 @@ static bool open_source(Drive *d)
             return false;
         }
         total = (uint64_t)st.st_size / SECTOR;
-        const char *mb = getenv("XBASED_GDOX_FAKE_MBPS");
+        const char *mb = nc_devenv("XBASED_GDOX_FAKE_MBPS");
         d->mbps = mb ? atof(mb) : 0;
     } else {
         gdox_optical_device dev;
@@ -354,7 +358,7 @@ static bool disc_there(Drive *d)
 
 /* A read failed: the disc out, the read waits for the same disc to come
  * back (the drive opened again); false: it's there (a read error), or the
- * process is ending. */
+ * drive was given back (the run's or the process's end) or the wait let go. */
 static bool wait_for_disc(Drive *d)
 {
     if (!d->fake) {
@@ -372,9 +376,9 @@ static bool wait_for_disc(Drive *d)
     uint8_t vd[SECTOR];
     memcpy(vd, d->vd, SECTOR);
     bool back = false;
-    while (!g_quit && !g_abort && !back) {
+    while (!d->quit && !g_abort && !back) {
         nap_ms(500);
-        if (g_quit || g_abort || !disc_there(d)) {
+        if (d->quit || g_abort || !disc_there(d)) {
             continue;
         }
         if (!open_source(d)) {
@@ -526,7 +530,12 @@ void nc_gdox_detach(int fd)
                 if (g_drive == d) {
                     g_drive = NULL;
                 }
-                gone = d;
+                if (d->readers) {
+                    d->quit = 1;        /* (freed by the last read inside) */
+                    d->orphan = true;
+                } else {
+                    gone = d;
+                }
             }
             break;
         }
@@ -561,7 +570,7 @@ static bool part_read(Drive *d, uint64_t lba, uint32_t n, uint8_t *buf)
         if (raw_read(d, d->base + lba, n, buf)) {
             return true;
         }
-        if (g_quit || g_abort || !wait_for_disc(d)) {
+        if (d->quit || g_abort || !wait_for_disc(d)) {
             return false;
         }
     }
@@ -571,12 +580,15 @@ bool nc_gdox_read(int fd, void *buf, size_t len, uint64_t off)
 {
     pthread_mutex_lock(&g_mu);
     Drive *d = drive_of(fd);
+    if (d) {
+        d->readers++;
+    }
     pthread_mutex_unlock(&g_mu);
     if (!d) {
         return false;
     }
     uint8_t *p = buf;
-    bool ok = true;
+    bool ok = !d->quit;
     pthread_mutex_lock(&d->mu);
     const uint64_t end = d->sectors * SECTOR;
     while (len && ok) {
@@ -618,25 +630,43 @@ bool nc_gdox_read(int fd, void *buf, size_t len, uint64_t off)
         }
     }
     pthread_mutex_unlock(&d->mu);
+    pthread_mutex_lock(&g_mu);
+    const bool last = --d->readers == 0 && d->orphan;
+    pthread_mutex_unlock(&g_mu);
+    if (last) {
+        drive_free(d);              /* (given back while this read ran) */
+    }
     return ok;
 }
 
 void nc_gdox_shutdown(void)
 {
-    g_quit = 1;
     pthread_mutex_lock(&g_mu);
     Drive *d = g_drive;
     g_drive = NULL;
     for (int i = 0; i < MAX_FDS; i++) {
         g_fds[i].d = NULL;
     }
+    bool now = false;
+    if (d) {
+        /* its reads fail from here and a wait for its disc lets go; freed
+         * here, or by the last read still inside */
+        d->quit = 1;
+        d->orphan = true;
+        now = d->readers == 0;
+    }
+    g_abort = 0;
+    g_err = 0;
+    g_err_msg[0] = 0;
+    g_list_told[0] = 0;
     pthread_mutex_unlock(&g_mu);
     if (d) {
-        /* given back once a read waiting for the disc lets go (g_quit);
-         * left allocated: a reader may hold it yet (its reads fail now) */
         pthread_mutex_lock(&d->mu);
-        close_source(d);
+        close_source(d);            /* (given back now, its reader or not) */
         pthread_mutex_unlock(&d->mu);
+    }
+    if (now) {
+        drive_free(d);
     }
 }
 

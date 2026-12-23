@@ -23,6 +23,8 @@
 #include "native/core/irq.h"
 #include "hw/xbox/hle/pb/pbmode.h"
 #include "hw/xbox/hle/pb/pbdraw.h"
+#include "hw/xbox/hle/pb/pbres.h"
+#include "hw/xbox/hle/pb/kelvin.h"
 #include "hw/xbox/hle/host.h"
 
 #include <dlfcn.h>
@@ -30,12 +32,18 @@
 #include <signal.h>
 #include <time.h>
 #include <ucontext.h>
+#if defined(__aarch64__)
+#include "native/core/fault_a64.h"
+#endif
 
 void nc_hle_dirty_init(NcVm *vm);
+void nc_hle_dirty_open(void);
+void nc_hle_dirty_end(void);
 
 static NcCpu *g_cpu;
 static uint32_t g_fs_base;
 static bool g_active;
+static bool g_booted, g_stopped;   /* a run to end (nc_hle_stop, nc_hle_end) */
 
 void nc_hle_set_pipeline_options(bool async, bool prebuild, bool hybrid)
 {
@@ -61,6 +69,7 @@ void nc_hle_set_fatal(int kind, const char *why)
 }
 
 static void smp_setup(void);
+static void smp_end(void);
 
 /* Memory kept for the next title (native/kernel/mm.c): push-buffer mode's
  * images over it go back into guest RAM first. */
@@ -107,6 +116,8 @@ void nc_hle_boot(NcKernel *k, NcVm *vm, NcCpu *cpu, const NcCpuContext *boot)
         }
     }
     g_active = true;
+    g_booted = true;
+    g_stopped = false;
 
     /* The registers the diagnostics read (hle_host_cpu) start as the boot
      * thread's. */
@@ -116,6 +127,12 @@ void nc_hle_boot(NcKernel *k, NcVm *vm, NcCpu *cpu, const NcCpuContext *boot)
     env->eip = nc_context_eip(boot);
     env->eflags = 0x202;
     env->fs_base = g_fs_base;
+    if (nc_hle_gpu_lost_why()) {
+        /* lost in an earlier run of this process: there is no device to draw with */
+        nc_hle_set_fatal(NC_FATAL_GPU_LOST, nc_hle_gpu_lost_why());
+        nc_log("xbased-native-hle", "can't run the title: the GPU %s", g_fatal);
+        return;
+    }
     hle_title_start();
     nc_hle_host_flush_discard(); /* nothing translated yet */
     if (hle_pb_active()) {
@@ -131,6 +148,91 @@ void nc_hle_boot(NcKernel *k, NcVm *vm, NcCpu *cpu, const NcCpuContext *boot)
     }
 }
 
+/* Phase 1 of the run's end (core.c nc_core_end: the vCPU thread returned,
+ * the devices and the VM still there): the kernel's last kept-memory
+ * requests served, the decoder stopped (the barrier's callbacks with it),
+ * the run's GPU work done with its landings and reports in guest memory,
+ * every page the tracking or the barrier closed opened again. Nothing of
+ * the run runs on a host thread after it, and nothing writes guest RAM for
+ * it. */
+void nc_hle_stop(void)
+{
+    if (!g_booted || g_stopped) {
+        return;
+    }
+    g_stopped = true;
+    g_active = false;                       /* the probes' hooks inert */
+    if (hle_pb_active()) {
+        hle_pbd_keep_wait(2000000000ull);
+    }
+    hle_title_stop();
+    hle_back_run_stop();
+    hle_hitch_pause();
+    nc_hle_dirty_open();
+    smp_end();
+}
+
+/* Phase 2 (nc_core_end, first of the parts, before nc_vm_end): the run's
+ * objects on the render thread let go of and the title's caches written,
+ * the VM's hooks off, every front-end table as a new process has it, the
+ * run counted (hle_run_next: the function statics start again). The device,
+ * the presenter with the last picture, the overlay and the back end's
+ * threads stay for the next run and the app's screens. */
+void nc_hle_end(void)
+{
+    if (!g_booted) {
+        /* a boot that failed before the GPU's: its reason gone with the
+         * run, as a booted one's below (the next run's fall showed it) */
+        memset(g_fatal, 0, sizeof(g_fatal));
+        g_fatal_kind = NC_FATAL_NONE;
+        return;
+    }
+    nc_hle_stop();
+    hle_back_run_end();
+    nc_hle_dirty_end();
+    if (nc_vm_grow_hooks[0] == hle_grow) {
+        nc_vm_grow_hooks[0] = NULL;
+    }
+    hle_pb_end();
+    hle_pbd_end();
+    hle_kelvin_end();
+    hle_res_end();
+    hle_title_end();
+    hle_hitch_end();
+    hle_end();
+    hle_guestmem_end();
+    nc_hle_host_end();
+    g_cpu = NULL;
+    g_fs_base = 0;
+    g_active = false;
+    g_booted = g_stopped = false;
+    memset(g_fatal, 0, sizeof(g_fatal));
+    g_fatal_kind = NC_FATAL_NONE;
+    hle_run_next();
+}
+
+/* At the app's start, once, before the first nc_hle_boot: the GPU device,
+ * its queues and the presenter's readiness, kept for the process (the app's
+ * own screens draw through the presenter's overlay, with no run too).
+ * False: no usable Vulkan device (or it was lost), why says so. */
+bool nc_hle_gpu_init(char *why, size_t n)
+{
+    const char *lost = nc_hle_gpu_lost_why();
+    const int r = lost ? -1 : hle_back_init();
+    if (r && why && n) {
+        snprintf(why, n, "%s", lost ? lost : g_hle_unavailable[0] ? g_hle_unavailable :
+                 "no usable Vulkan device");
+    }
+    return r == 0;
+}
+
+void nc_hle_warm(void)
+{
+    if (!g_active && !nc_hle_gpu_lost_why()) {
+        hle_back_warm();
+    }
+}
+
 const char *nc_hle_fatal(void)
 {
     return __atomic_load_n(&g_fatal[0], __ATOMIC_ACQUIRE) ? g_fatal : NULL;
@@ -143,7 +245,7 @@ int nc_hle_fatal_kind(void)
 
 void nc_hle_save_caches(void)
 {
-    if (nc_hle_fatal_kind() != NC_FATAL_GPU_LOST) {
+    if (nc_hle_fatal_kind() != NC_FATAL_GPU_LOST && !nc_hle_gpu_lost_why()) {
         hle_back_save_caches();
     }
 }
@@ -196,7 +298,7 @@ static bool smp_sample(uint32_t *pc)
     }
     bool ok = false;
     pthread_mutex_lock(&g_smp_mu);
-    if (SuspendThread(g_smp_handle) != (DWORD)-1) {
+    if (g_smp_ready && SuspendThread(g_smp_handle) != (DWORD)-1) {   /* (smp_end: under the lock) */
         CONTEXT ctx;
         memset(&ctx, 0, sizeof(ctx));
         ctx.ContextFlags = CONTEXT_CONTROL;
@@ -208,6 +310,19 @@ static bool smp_sample(uint32_t *pc)
     }
     pthread_mutex_unlock(&g_smp_mu);
     return ok;
+}
+
+/* The run's end: no samples of a vCPU thread that's gone, its handle closed */
+static void smp_end(void)
+{
+    pthread_mutex_lock(&g_smp_mu);
+    g_smp_ready = false;
+    g_hle_pc_sampler = NULL;
+    if (g_smp_handle) {
+        CloseHandle(g_smp_handle);
+        g_smp_handle = NULL;
+    }
+    pthread_mutex_unlock(&g_smp_mu);
 }
 
 /* On the vCPU thread, before it runs the title. */
@@ -229,7 +344,11 @@ static void smp_setup(void)
 #else
 static void smp_signal(int sig, siginfo_t *si, void *uc)
 {
+#if defined(__aarch64__)
+    const uintptr_t pc = (uintptr_t)nc_a64_mc(uc)->pc;
+#else
     const uintptr_t pc = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
+#endif
     uint32_t eip;
     uint32_t v;
     if (g_nc_idle_waiting) {
@@ -253,7 +372,7 @@ static bool smp_sample(uint32_t *pc)
     bool ok = false;
     pthread_mutex_lock(&g_smp_mu);
     const uint32_t seq = __atomic_load_n(&g_smp_seq, __ATOMIC_ACQUIRE);
-    if (pthread_kill(g_smp_thread, SMP_SIGNAL) == 0) {
+    if (g_smp_ready && pthread_kill(g_smp_thread, SMP_SIGNAL) == 0) {   /* (smp_end: under the lock) */
         /* the handler runs at the vCPU thread's next instruction: microseconds */
         for (int i = 0; i < 200 && !ok; i++) {
             if (__atomic_load_n(&g_smp_seq, __ATOMIC_ACQUIRE) != seq) {
@@ -267,6 +386,16 @@ static bool smp_sample(uint32_t *pc)
     }
     pthread_mutex_unlock(&g_smp_mu);
     return ok;
+}
+
+/* The run's end: no signal to a vCPU thread that's gone (the handler stays
+ * installed: SIGPROF is ours, the next run's vCPU thread takes it again) */
+static void smp_end(void)
+{
+    pthread_mutex_lock(&g_smp_mu);
+    g_smp_ready = false;
+    g_hle_pc_sampler = NULL;
+    pthread_mutex_unlock(&g_smp_mu);
 }
 
 /* On the vCPU thread, before it runs the title. */

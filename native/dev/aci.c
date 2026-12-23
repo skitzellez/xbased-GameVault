@@ -12,6 +12,7 @@
  * and does not here.
  */
 #include "native/dev/dev.h"
+#include "native/core/devenv.h"
 #include "native/core/irq.h"
 #include "native/core/mmio.h"
 #include "native/core/vm.h"
@@ -112,6 +113,10 @@ typedef struct Aci {
 
 static Aci g_aci;
 static int g_trace; /* NC_TRACE_ACI: descriptor fetches, completions, interrupts (first 200) */
+/* the run's PCM thread, and its end asked for (nc_dev_aci_stop) */
+static pthread_t g_pcm_thread;
+static bool g_pcm_on, g_pcm_stop;
+static bool g_made;                     /* g_aci's lock made (nc_dev_aci_init) */
 
 #define TRACE(...)                                                                                                         do {                                                                                                                       if (g_trace > 0) {                                                                                                         g_trace--;                                                                                                             nc_log("xbased-native-aci", __VA_ARGS__);                                                                           }                                                                                                                  } while (0)
 
@@ -433,10 +438,11 @@ static void *pcm_thread(void *arg)
     nc_pause_register("ac97");
     struct timespec next;
     clock_gettime(CLOCK_MONOTONIC, &next);
-    for (;;) {
+    while (!__atomic_load_n(&g_pcm_stop, __ATOMIC_ACQUIRE)) {
         if (nc_paused()) {
             nc_pause_wait();                /* the emulation paused: no samples played */
             clock_gettime(CLOCK_MONOTONIC, &next);
+            continue;                       /* (the run's end, or paused again) */
         }
         next.tv_nsec += 5000000; /* 5 ms: 240 frames */
         if (next.tv_nsec >= 1000000000) {
@@ -449,6 +455,7 @@ static void *pcm_thread(void *arg)
         transfer_po(a, 240 * 4);
         pthread_mutex_unlock(&a->lock);
     }
+    nc_pause_idle(true);                    /* (gone: nothing waits for it to park) */
     return NULL;
 }
 
@@ -497,8 +504,9 @@ void nc_dev_aci_init(struct NcVm *vm)
 {
     Aci *a = &g_aci;
     a->vm = vm;
-    g_trace = getenv("NC_TRACE_ACI") ? 200 : 0;
+    g_trace = nc_devenv("NC_TRACE_ACI") ? 200 : 0;
     pthread_mutex_init(&a->lock, NULL);
+    g_made = true;
     mixer_reset(a);
     for (unsigned i = 0; i < NCH; i++) {
         a->ch[i].sr = SR_DCH;
@@ -512,9 +520,32 @@ void nc_dev_aci_init(struct NcVm *vm)
         .opaque = &g_aci,
     };
     nc_mmio_register(&dev);
-    pthread_t t;
-    pthread_create(&t, NULL, pcm_thread, a);
-    pthread_detach(t);
+    g_pcm_stop = false;
+    g_pcm_on = pthread_create(&g_pcm_thread, NULL, pcm_thread, a) == 0;
+}
+
+/* The run's end, phase 1 (nc_dev_stop): the PCM thread ends (within its
+ * 5 ms) and is joined. */
+void nc_dev_aci_stop(void)
+{
+    if (g_pcm_on) {
+        __atomic_store_n(&g_pcm_stop, true, __ATOMIC_RELEASE);
+        pthread_join(g_pcm_thread, NULL);
+        g_pcm_on = false;
+    }
+}
+
+/* Phase 2 (nc_dev_end): the controller as before the first run (its lock
+ * made again by the next init). */
+void nc_dev_aci_end(void)
+{
+    if (g_made) {
+        pthread_mutex_destroy(&g_aci.lock);
+        g_made = false;
+    }
+    memset(&g_aci, 0, sizeof(g_aci));
+    g_trace = 0;
+    g_pcm_stop = false;
 }
 
 /* ---------------------------------------------------------- savestates */

@@ -53,6 +53,12 @@ void ui_begin(void);
  * "ui43"); ui_ox: that area's left edge in window pixels (0: the window). */
 void ui_set_frame43(bool on);
 int ui_ox(void);
+/* Drawing over the whole window until ui_whole_end, the 4:3 area's sides
+ * too: ui_w() and the coordinates the window's (the touch screen's
+ * controller, which the 4:3 area doesn't squeeze). Everything else is kept
+ * inside the 4:3 area. */
+void ui_whole_begin(void);
+void ui_whole_end(void);
 void ui_end(void);
 /* The overlay's frame drawn so far set as the presenter's, without
  * presenting (the window's loop presents); cover: it draws the whole
@@ -80,8 +86,19 @@ void ui_rect(float x, float y, float w, float h, UiColor c);
 void ui_rect_grad(float x, float y, float w, float h, UiColor top, UiColor bottom);
 void ui_rect_hgrad(float x, float y, float w, float h, UiColor left, UiColor right);
 void ui_round(float x, float y, float w, float h, float r, UiColor c);
+/* The same, its colour from top at its top to bottom at its bottom. */
+void ui_round_grad(float x, float y, float w, float h, float r, UiColor top, UiColor bottom);
 void ui_round_outline(float x, float y, float w, float h, float r, float t, UiColor c);
+/* A button as the main menu's: a glassy capsule h tall (its ends round),
+ * its shadow under it, lit from above, a sheen on its top half; lit: the
+ * chosen one's bright green. a: its opacity. */
+void ui_capsule(float x, float y, float w, float h, bool lit, float a);
+/* Words on one, a shadow under them (as ui_text_fit). */
+void ui_capsule_text(float x, float y, const char *s, float size, int font, UiColor c, int align, float max_w);
 void ui_line(float x0, float y0, float x1, float y1, float t, UiColor c);
+/* A line through n points (xy: x, y pairs), t wide, its colour from c0 at
+ * the first to c1 at the last. */
+void ui_polyline(const float *xy, int n, float t, UiColor c0, UiColor c1);
 /* A soft radial glow (additive), radius r. */
 void ui_glow(float cx, float cy, float r, UiColor c);
 void ui_circle(float cx, float cy, float r, UiColor c);
@@ -90,11 +107,18 @@ void ui_ring(float cx, float cy, float rx, float ry, float rot, float t, UiColor
 void ui_image(UiTex *t, float x, float y, float w, float h, float alpha);
 UiTex *ui_texture_rgba(const uint8_t *rgba, int w, int h);
 UiTex *ui_texture_surface(SDL_Surface *s);
+/* The picture the window shows now, kept as a texture of its own (overlay
+ * only: a game's last frame under the next run's start); NULL: none. */
+UiTex *ui_texture_screen(void);
 void ui_texture_free(UiTex *t);
 void ui_texture_size(const UiTex *t, float *w, float *h);
 /* A texture over the whole window (the 4:3 area's sides too), its colour
  * modulated by c; ui_fill_grad: a gradient over it. */
 void ui_fill(UiTex *t, UiColor c);
+/* A picture where the window had it: r its corners and cx, cy the half of the
+ * window it is seen in, as hle_present_frame_rect and _clip give them; the
+ * rest of the window black, both as opaque as c. */
+void ui_fill_at(UiTex *t, const float r[4], float cx, float cy, UiColor c);
 void ui_fill_grad(UiColor top, UiColor bottom);
 /* The game's picture under the overlay, as the window would show it, or
  * that blurred (overlay only, while covering: NULL otherwise). */
@@ -116,8 +140,10 @@ void ui_layer_draw3d(UiTex *layer, float angle, float depth, float alpha);
 void ui_fx_shatter(UiTex *t, float k);
 void ui_fx_flash_in(UiTex *t, float k, UiColor from);
 
-/* The console's animated backdrop: a green fog and drifting light. */
-void ui_backdrop(float intensity);
+/* The console's animated backdrop: green smoke and rising specks of light
+ * on black; one still moment of it; or a plain dark green (#862). */
+enum { UI_BG_STILL, UI_BG_MOVING, UI_BG_DARK };
+void ui_backdrop(int kind);
 /* The dashboard's orb (its centre and size). */
 void ui_orb(float cx, float cy, float r, float pulse);
 

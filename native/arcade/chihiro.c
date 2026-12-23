@@ -6,11 +6,21 @@
  */
 #include "native/arcade/chihiro.h"
 #include "native/arcade/arcstate.h"
+#include "native/arcade/baseboard.h"
+#include "native/arcade/card.h"
+#include "native/arcade/jvs.h"
 #include "native/core/irq.h"
 #include "native/core/nc.h"
 
+#include "native/kernel/kernel.h"
+
+#include <dirent.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #define MB_IRQ 10           /* the media board's interrupt line */
 
@@ -29,15 +39,15 @@
 
 /* The newer media board (port 0x40F0's high byte 1), the one the games that
  * check its network part's firmware need (11.01 or later: OutRun 2 SP, Sega
- * Golf 2006). Its CPU's memory and its network part are behind a window on
- * the ports, 0x4004 an address and 0x4000 the data (0x4008 bit 7: the
- * address steps a word each access); the CPU's memory behind a second window
- * in it (0xA0000020 an address, 0xA0000000 the data, 0xA0000040 bit 31 the
- * steps). Commands as the communication area's, 32 bytes: the board's at
- * 0x84000020, answered at 0x84000000, rung by a 1 at 0x84000040; the network
- * part's at 0x91000200, answered at 0x91000000, rung by a read of
- * 0x90000000. Port 0x40E0 says which answered (bit 0 the board, bit 2 the
- * network part); a bit written there clears it. */
+ * Golf 2006; 12.09 G-B.O.S.). Its CPU's memory and its network part are
+ * behind a window on the ports, 0x4004 an address and 0x4000 the data
+ * (0x4008 bit 7: the address steps a word each access); the CPU's memory
+ * behind a second window in it (0xA0000020 an address, 0xA0000000 the
+ * data, 0xA0000040 bit 31 the steps). Commands as the communication area's,
+ * 32 bytes: the board's at 0x84000020, answered at 0x84000000, rung by a 1
+ * at 0x84000040; the network part's at 0x91000200, answered at 0x91000000,
+ * rung by a read of 0x90000000. Port 0x40E0 says which answered (bit 0 the
+ * board, bit 2 the network part); a bit written there clears it. */
 #define NB_WIN_STEP      0x80
 #define NB_IND_DATA      0xA0000000u
 #define NB_IND_ADDR      0xA0000020u
@@ -57,15 +67,23 @@
 #define NB_CAUSE_NET     4
 #define NB_AREA          NC_MB_AREA
 
-/* the games that need the newer board, by boot.id */
-static const char *const k_newer_board[] = {
-    "SBJE", /* OutRun2 Special Tours */
-    "SBLF", /* SEGA GOLFCLUB Next Tours (Sega Golf 2006) */
-    "SBHQ", /* Maximum Tune ver.B */
-    "SBKD", /* Maximum Tune 2, both */
+/* the games that need the newer board, by boot.id, and the network part's
+ * firmware they want */
+static const struct {
+    const char *id;
+    uint16_t net_firmware;
+} k_newer_board[] = {
+    {"SBJE", NB_NET_FIRMWARE},  /* OutRun2 Special Tours */
+    {"SBLF", NB_NET_FIRMWARE},  /* SEGA GOLFCLUB Next Tours (Sega Golf 2006) */
+    {"SBHQ", NB_NET_FIRMWARE},  /* Maximum Tune ver.B */
+    {"SBKD", NB_NET_FIRMWARE},  /* Maximum Tune 2, both */
+    /* G-B.O.S.: its test program waits for the network part's version, the
+     * game wants 12.09 or later (its error 14) (#783) */
+    {"SBJK", 0x1209},
 };
 
 static NcMbState g_mb;
+static uint16_t g_net_firmware = NB_NET_FIRMWARE;
 
 static void field(char *out, size_t cap, const uint8_t *b, size_t n)
 {
@@ -117,12 +135,66 @@ bool nc_chihiro_bootid(const uint8_t *b, size_t n, NcChihiroBootId *out)
     return out->exe[0] != 0;
 }
 
+bool nc_arc_path(const char *dir, const char *rel, char *out, size_t cap)
+{
+    const size_t n = strlen(dir);
+    const bool sep = n && (dir[n - 1] == '/' || dir[n - 1] == '\\');
+    while (*rel == '\\' || *rel == '/') {
+        rel++;
+    }
+    const int len = snprintf(out, cap, "%s%s%s", dir, sep ? "" : "/", rel);
+    if (len < 0 || (size_t)len >= cap) {
+        return false;
+    }
+    for (char *c = out + n; *c; c++) {
+        *c = *c == '\\' ? '/' : *c;
+    }
+    struct stat st;
+    if (!stat(out, &st)) {
+        return true;
+    }
+#ifdef _WIN32
+    return false;
+#else
+    /* each name of rel in the folder before it, its spelling there */
+    size_t at = n + (sep ? 0 : 1);      /* (after a '/': at >= 1) */
+    while (out[at]) {
+        char *end = strchr(out + at, '/');
+        const size_t k = end ? (size_t)(end - (out + at)) : strlen(out + at);
+        const char keep = out[at + k];
+        out[at + k] = 0;
+        const bool there = !stat(out, &st);
+        out[at + k] = keep;
+        if (!there) {
+            out[at - 1] = 0;
+            DIR *d = opendir(out[0] ? out : "/");
+            out[at - 1] = '/';
+            bool found = false;
+            for (struct dirent *de; d && !found && (de = readdir(d));) {
+                if (strlen(de->d_name) == k && !strncasecmp(de->d_name, out + at, k)) {
+                    memcpy(out + at, de->d_name, k);
+                    found = true;
+                }
+            }
+            if (d) {
+                closedir(d);
+            }
+            if (!found) {
+                return false;
+            }
+        }
+        at += k + (end ? 1 : 0);
+    }
+    return !stat(out, &st);
+#endif
+}
+
 bool nc_chihiro_bootid_file(const char *dir, NcChihiroBootId *out)
 {
     char p[1024];
-    const size_t n = strlen(dir);
-    const bool sep = n && (dir[n - 1] == '/' || dir[n - 1] == '\\');
-    snprintf(p, sizeof(p), "%s%sboot.id", dir, sep ? "" : "/");
+    if (!nc_arc_path(dir, "boot.id", p, sizeof(p))) {
+        return false;
+    }
     FILE *f = fopen(p, "rb");
     if (!f) {
         return false;
@@ -156,8 +228,12 @@ void nc_chihiro_start(const NcChihiroBootId *id)
     memset(&g_mb, 0, sizeof(g_mb));
     g_mb.on = true;
     g_mb.id = *id;
+    g_net_firmware = NB_NET_FIRMWARE;
     for (size_t i = 0; i < sizeof(k_newer_board) / sizeof(k_newer_board[0]); i++) {
-        g_mb.newer |= !strcmp(id->game_id, k_newer_board[i]);
+        if (!strcmp(id->game_id, k_newer_board[i].id)) {
+            g_mb.newer = true;
+            g_net_firmware = k_newer_board[i].net_firmware;
+        }
     }
     /* its network part running, its firmware loaded at power on: the games
      * that bring their own (OutRun 2 SP, Golf) load it again only if not */
@@ -182,9 +258,27 @@ bool nc_chihiro_test_run(void)
     return g_mb.test_run;
 }
 
+static void sys_end(void);
+static void com_end(void);
+
+/* The run ended (native/dev nc_dev_end: no device thread, the USB devices
+ * let go of): the machine as before the first run. Only a Chihiro game's
+ * boot starts it again (nc_chihiro_start), so a console game after one
+ * finds no media board, no boards and no card reader. */
+void nc_arc_end(void)
+{
+    nc_baseboard_end();
+    nc_jvs_end();
+    nc_card_end();
+    memset(&g_mb, 0, sizeof(g_mb));
+    g_net_firmware = NB_NET_FIRMWARE;
+    sys_end();
+    com_end();
+}
+
 const char *nc_chihiro_save_name(void)
 {
-    static char name[64];
+    static char name[64];       /* (made again at each call) */
     if (!g_mb.on || !g_mb.id.game_id[0]) {
         return NULL;
     }
@@ -208,21 +302,192 @@ const NcChihiroBootId *nc_chihiro_game(void)
     return g_mb.on ? &g_mb.id : NULL;
 }
 
+/* The media board's storage: the parts the game wrote (its offsets reach
+ * far, the board's memory is up to a GiB), kept in memory and in the game's
+ * file, "XBMS" then each part's offset, length and bytes */
+typedef struct {
+    uint64_t off;
+    uint32_t len;
+    uint8_t *data;
+} SysPart;
+#define SYS_MAX (64u << 20)                     /* what a game may keep there */
+static SysPart *g_sys;
+static int g_nsys;
+static bool g_sys_loaded;
+static char g_sys_path[1024];
+
+static void sys_load(void)
+{
+    if (g_sys_loaded) {
+        return;
+    }
+    g_sys_loaded = true;
+    const char *name = nc_chihiro_save_name();
+    const char *hdd = nc_io_hdd_root();
+    if (!name || !hdd || !hdd[0]) {
+        return;
+    }
+    snprintf(g_sys_path, sizeof(g_sys_path), "%s/chihiro", hdd);
+    mkdir(g_sys_path, 0755);
+    snprintf(g_sys_path, sizeof(g_sys_path), "%s/chihiro/%s.mbsys", hdd, name);
+    FILE *f = fopen(g_sys_path, "rb");
+    if (!f) {
+        return;
+    }
+    char magic[4];
+    uint64_t total = 0;
+    if (fread(magic, 1, 4, f) == 4 && !memcmp(magic, "XBMS", 4)) {
+        uint8_t h[12];
+        while (fread(h, 1, sizeof(h), f) == sizeof(h)) {
+            SysPart p = {0};
+            memcpy(&p.off, h, 8);
+            memcpy(&p.len, h + 8, 4);
+            total += p.len;
+            SysPart *grown = total <= SYS_MAX ? realloc(g_sys, (size_t)(g_nsys + 1) * sizeof(*g_sys)) : NULL;
+            p.data = grown && p.len ? malloc(p.len) : NULL;
+            if (!p.data || fread(p.data, 1, p.len, f) != p.len) {
+                free(p.data);
+                if (grown) {
+                    g_sys = grown;
+                }
+                break;
+            }
+            g_sys = grown;
+            g_sys[g_nsys++] = p;
+        }
+    }
+    fclose(f);
+    nc_log("xbased-arcade", "media board: storage from %s (%d parts)", g_sys_path, g_nsys);
+}
+
+/* the storage's parts freed (each written to its file as it came) */
+static void sys_end(void)
+{
+    for (int i = 0; i < g_nsys; i++) {
+        free(g_sys[i].data);
+    }
+    free(g_sys);
+    g_sys = NULL;
+    g_nsys = 0;
+    g_sys_loaded = false;
+    g_sys_path[0] = 0;
+}
+
+static void sys_save(void)
+{
+    if (!g_sys_path[0]) {
+        return;
+    }
+    char tmp[1040];
+    snprintf(tmp, sizeof(tmp), "%s.new", g_sys_path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        return;
+    }
+    bool ok = fwrite("XBMS", 1, 4, f) == 4;
+    for (int i = 0; ok && i < g_nsys; i++) {
+        uint8_t h[12];
+        memcpy(h, &g_sys[i].off, 8);
+        memcpy(h + 8, &g_sys[i].len, 4);
+        ok = fwrite(h, 1, sizeof(h), f) == sizeof(h) && fwrite(g_sys[i].data, 1, g_sys[i].len, f) == g_sys[i].len;
+    }
+    ok = fclose(f) == 0 && ok;
+    if (ok) {
+        remove(g_sys_path);
+        ok = rename(tmp, g_sys_path) == 0;
+    }
+    if (!ok) {
+        remove(tmp);
+    }
+}
+
+void nc_chihiro_sys_read(uint64_t off, uint8_t *buf, uint32_t len)
+{
+    memset(buf, 0, len);                        /* never written: zeros */
+    sys_load();
+    for (int i = 0; i < g_nsys; i++) {
+        const SysPart *p = &g_sys[i];
+        const uint64_t a = off > p->off ? off : p->off;
+        const uint64_t b = off + len < p->off + p->len ? off + len : p->off + p->len;
+        if (a < b) {
+            memcpy(buf + (a - off), p->data + (a - p->off), (size_t)(b - a));
+        }
+    }
+}
+
+void nc_chihiro_sys_write(uint64_t off, const uint8_t *buf, uint32_t len)
+{
+    sys_load();
+    if (!len || !g_sys_path[0]) {
+        return;
+    }
+    /* the parts it touches or meets, one with the new bytes */
+    uint64_t lo = off, hi = off + len, total = 0;
+    for (int i = 0; i < g_nsys; i++) {
+        const SysPart *p = &g_sys[i];
+        if (p->off <= hi && off <= p->off + p->len) {
+            lo = p->off < lo ? p->off : lo;
+            hi = p->off + p->len > hi ? p->off + p->len : hi;
+        } else {
+            total += p->len;
+        }
+    }
+    if (total + (hi - lo) > SYS_MAX) {
+        return;
+    }
+    SysPart n = {lo, (uint32_t)(hi - lo), malloc((size_t)(hi - lo))};
+    if (!n.data) {
+        return;
+    }
+    memset(n.data, 0, n.len);
+    int kept = 0;
+    for (int i = 0; i < g_nsys; i++) {
+        SysPart *p = &g_sys[i];
+        if (p->off <= hi && off <= p->off + p->len) {
+            memcpy(n.data + (p->off - lo), p->data, p->len);
+            free(p->data);
+        } else {
+            g_sys[kept++] = *p;
+        }
+    }
+    memcpy(n.data + (off - lo), buf, len);
+    SysPart *grown = realloc(g_sys, (size_t)(kept + 1) * sizeof(*g_sys));
+    if (!grown) {
+        free(n.data);
+        g_nsys = kept;
+        return;
+    }
+    g_sys = grown;
+    g_sys[kept] = n;
+    g_nsys = kept + 1;
+    sys_save();
+}
+
+/* the ports the board was used through, the first accesses of each logged;
+ * the unknown accesses, commands, reads and writes logged (the first few) */
+static struct {
+    uint16_t port;
+    bool out;
+    unsigned n;
+} g_port_seen[48];
+static unsigned g_unknown_logged, g_read_logged, g_cmd_logged, g_write_logged;
+
+static void com_end(void)
+{
+    memset(g_port_seen, 0, sizeof(g_port_seen));
+    g_unknown_logged = g_read_logged = g_cmd_logged = g_write_logged = 0;
+}
+
 static void note_port(uint16_t port, bool out, uint32_t v)
 {
-    static struct {
-        uint16_t port;
-        bool out;
-        unsigned n;
-    } seen[48];
-    for (unsigned i = 0; i < sizeof(seen) / sizeof(seen[0]); i++) {
-        if (seen[i].n && (seen[i].port != port || seen[i].out != out)) {
+    for (unsigned i = 0; i < sizeof(g_port_seen) / sizeof(g_port_seen[0]); i++) {
+        if (g_port_seen[i].n && (g_port_seen[i].port != port || g_port_seen[i].out != out)) {
             continue;
         }
-        if (!seen[i].n) {
-            seen[i].port = port, seen[i].out = out;
+        if (!g_port_seen[i].n) {
+            g_port_seen[i].port = port, g_port_seen[i].out = out;
         }
-        if (seen[i].n++ < 3) {
+        if (g_port_seen[i].n++ < 3) {
             nc_log("xbased-arcade", "media board port %04x %s %08x", port, out ? "<-" : "->", v);
         }
         return;
@@ -234,8 +499,7 @@ static bool command(const uint8_t *in, uint32_t len, uint8_t *o, bool part, uint
 
 static void unknown_at(const char *what, uint32_t addr, bool out, uint32_t v)
 {
-    static unsigned logged;
-    if (logged++ < 24) {
+    if (g_unknown_logged++ < 24) {
         nc_log("xbased-arcade", "media board: %s %08x %s %08x, unknown", what, addr, out ? "<-" : "->", v);
     }
 }
@@ -363,7 +627,11 @@ bool nc_chihiro_port_in(uint16_t port, unsigned bytes, uint32_t *value)
     case 0x4024: v = 0x4D41; break;
     case 0x4026: v = g_mb.handshake; break;
     case 0x40F0: v = g_mb.newer ? 0x0100 : 0; break;   /* which board */
-    case 0x40F4: v = 3; break;                  /* its memory's size */
+    /* its memory: the size in bits 0-1 (3, a GiB), and in bits 4-6 a kind
+     * the 2004 library wants 4 to 6 in before it reads or writes there
+     * with the newer board (OutRun 2 SP's test program: its rankings, and
+     * the settings it clears when it can't read them, #759) */
+    case 0x40F4: v = 0x43; break;
     default: break;
     }
     if (bytes < 4) {
@@ -421,8 +689,7 @@ void nc_chihiro_com_read(uint32_t off, uint8_t *buf, uint32_t len)
     } else if (off == 0x900000 || off == 0x900200) {
         memcpy(buf, g_mb.sys, len < sizeof(g_mb.sys) ? len : sizeof(g_mb.sys));
     } else if (off != 0xD00000) {
-        static unsigned logged;
-        if (logged++ < 10) {
+        if (g_read_logged++ < 10) {
             nc_log("xbased-arcade", "mbcom: read of %u at %06x, unknown", len, off);
         }
     }
@@ -444,7 +711,7 @@ static bool command(const uint8_t *in, uint32_t len, uint8_t *o, bool part, uint
     switch (cmd) {
     case MB_CMD_DIMM_SIZE: wr32(o + 4, 1024u << 20); break;
     case MB_CMD_STATUS: wr32(o + 4, MB_STATUS_READY), wr32(o + 8, 100); break;
-    case MB_CMD_FIRMWARE_VERSION: wr32(o + 4, part ? NB_NET_FIRMWARE : MB_FIRMWARE); break;
+    case MB_CMD_FIRMWARE_VERSION: wr32(o + 4, part ? g_net_firmware : MB_FIRMWARE); break;
     case MB_CMD_SYSTEM_TYPE: wr32(o + 4, MB_SYSTEM_DEVELOPER | MB_SYSTEM_GDROM); break;
     case MB_CMD_SERIAL_NUMBER: memcpy(o + 4, "A89E-25A47354512", 16); break;
     case MB_CMD_HARDWARE_TEST: {
@@ -477,8 +744,7 @@ static bool command(const uint8_t *in, uint32_t len, uint8_t *o, bool part, uint
     case 0x0606:
     case 0x0607: break;
     default: {
-        static unsigned logged;
-        if (logged++ < 20) {
+        if (g_cmd_logged++ < 20) {
             nc_log("xbased-arcade", "mbcom: command %04x, unknown", cmd);
         }
         break;
@@ -493,8 +759,7 @@ static bool command(const uint8_t *in, uint32_t len, uint8_t *o, bool part, uint
 void nc_chihiro_com_write(uint32_t off, const uint8_t *buf, uint32_t len, uint8_t *(*host)(void *ctx, uint32_t va),
                           void *ctx)
 {
-    static unsigned logged;
-    if (logged++ < 40) {
+    if (g_write_logged++ < 40) {
         nc_log("xbased-arcade", "mbcom: write of %u at %06x (%02x %02x %02x %02x)", len, off, len > 0 ? buf[0] : 0,
                len > 1 ? buf[1] : 0, len > 2 ? buf[2] : 0, len > 3 ? buf[3] : 0);
     }

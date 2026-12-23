@@ -392,7 +392,7 @@ const char *nc_state_load(const char *path)
     }
     /* the devices hold still while their state is replaced */
     snprintf(g_path, sizeof(g_path), "%s", path);
-    nc_pause_set(true);
+    nc_pause_load(true);
     const char *who = NULL;
     if (!nc_pause_quiesce(1000000000ull, &who)) {
         nc_log("xbased-native-state", "load: the %s device did not stop", who ? who : "?");
@@ -409,8 +409,28 @@ const char *nc_state_load(const char *path)
          * for the GPU). */
         hle_pb_kick();
     }
-    nc_pause_set(false);
+    nc_pause_load(false);
     nc_log("xbased-native-state", "load %s: %s in %.0f ms (made by %s %s, guest time %.1f s)", path, err ? err : "done",
            (mono_ns() - t0) / 1e6, info.core_version, info.core_git, info.guest_ns / 1e9);
     return err;
+}
+
+void nc_state_end(void)
+{
+    if (g_img) {
+        nc_state_save_finish();
+    }
+    g_core = NULL;
+    g_path[0] = 0;
+    g_img_path[0] = 0;
+    pthread_mutex_lock(&g_req.mu);
+    g_req.pending = false;
+    g_req.taking = false;
+    g_req.done = false;
+    g_req.result = NULL;
+    g_req.path[0] = 0;
+    g_req.why[0] = 0;
+    pthread_mutex_unlock(&g_req.mu);
+    nc_cache_end();
+    nc_state_reset();
 }

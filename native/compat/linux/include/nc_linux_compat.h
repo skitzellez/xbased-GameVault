@@ -9,6 +9,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef __GLIBC_PREREQ
+#define __GLIBC_PREREQ(major, minor) 1  /* (not glibc: Android's bionic has them all) */
+#endif
+
 #if defined(__GLIBC__) && !__GLIBC_PREREQ(2, 36)
 #ifdef __cplusplus
 extern "C" {

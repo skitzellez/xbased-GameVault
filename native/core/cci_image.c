@@ -217,6 +217,18 @@ static bool split_name(const char *path, char *stem, size_t cap, unsigned *n)
     return true;
 }
 
+bool nc_cci_part_name(const char *path, unsigned n, char *out, size_t cap)
+{
+    char stem[1024];
+    unsigned k;
+    if (!split_name(path, stem, sizeof(stem), &k) || k != 1 || n < 1 || n > MAX_PARTS) {
+        return false;
+    }
+    /* (.cci written as the first's is) */
+    const int l = snprintf(out, cap, "%s.%u%s", stem, n, path + strlen(path) - 4);
+    return l > 0 && (size_t)l < cap;
+}
+
 bool nc_cci_later_part(const char *name)
 {
     char stem[1024];
@@ -246,7 +258,7 @@ static void cci_free(Cci *c)
 /* A split image: its parts from the first on, each its own descriptor (fd
  * is the one opened, whichever it is). False: they can't all be read, and
  * the image is fd's part alone. */
-static bool split_parts(Cci *c, int fd, const char *stem)
+static bool split_parts(Cci *c, int fd, const char *stem, const char *ext)
 {
     struct stat mine;
     bool met = false;
@@ -255,7 +267,7 @@ static bool split_parts(Cci *c, int fd, const char *stem)
     }
     for (unsigned n = 1; n <= MAX_PARTS; n++) {
         char p[1100];
-        snprintf(p, sizeof(p), "%s.%u.cci", stem, n);
+        snprintf(p, sizeof(p), "%s.%u%s", stem, n, ext);
         const int pfd = open(p, O_RDONLY | O_BINARY);
         if (pfd < 0) {
             break;
@@ -306,7 +318,7 @@ bool nc_cci_attach(int fd)
     char path[1024], stem[1024];
     unsigned n = 0;
     const bool split = nc_fold_fd_path(fd, path, sizeof(path)) && split_name(path, stem, sizeof(stem), &n) &&
-                       split_parts(c, fd, stem);
+                       split_parts(c, fd, stem, path + strlen(path) - 4);
     if (!split) {
         if (!part_open(&c->part[0], fd, 0)) {
             c->fd = -1;

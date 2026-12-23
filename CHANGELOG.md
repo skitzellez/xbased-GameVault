@@ -1,5 +1,503 @@
 # xbased changelog
 
+## 1.4.6 (2026-12)
+
+### New
+- On Android, front ends can start a game directly (#843, #850).
+- Settings > Interface > Background has a third choice, Dark green, the
+  plain static background from before 1.4.0 (#862).
+- On Android, L3 and R3 can be two buttons of their own on the touch
+  controller instead of a double tap on the sticks. It's Stick clicks in
+  Settings > Controls (#854).
+- The update notice shows the percentage and a bar while it downloads
+  (#863).
+- Text fields have undo and redo, with Ctrl+Z and Ctrl+Shift+Z or Ctrl+Y
+  (#837).
+- On Android, custom graphics drivers work on Mali phones too.
+
+### Changes
+- The first time a game shows something new it stutters less. What draws
+  it while its shader builds is lighter and ready before the first game.
+- Steadier frame pacing on variable refresh rate displays, also when the
+  graphics card is near its limit.
+- On Android, games keep time with the phone's screen.
+- On Android, Mac and Linux ARM64, games play with their own sound mix
+  and effects, as on PC.
+- The window shows up right away and the dashboard's first picture comes
+  sooner (#831).
+- The dashboard needs less power, and so do games that keep the
+  processor waiting, like Unreal II. A handheld's battery lasts longer.
+- The games list keeps the covers of the whole library loaded, so they
+  don't come late when you scroll back (#838).
+- The Android icon fits every launcher's shape.
+
+### Fixes
+- Fireblade and Reign of Fire closed while the first mission loaded
+  (#221, #153).
+- Metal Slug 3 dropped to 30 fps in its busier scenes on slower computers
+  (#846).
+- In IndyCar Series a blurry copy of the track covered the road and the
+  walls (#803). Driver Parallel Lines had blurry buildings over the
+  streets and ground in the sky for the same reason (#704).
+- In Group S Challenge the harbour's water covered the road in Monaco and
+  the smoke came out in front of the car (#462).
+- In Thrillville models turned into spikes or weren't there (#217, #651).
+- In Silent Hill 2 the picture behind the pause menu shrank above 1x
+  (#167).
+- In Star Wars: Obi-Wan shadows left jagged marks on the characters (#49).
+- The intros of AFL Live 2003 couldn't be skipped. GTA III, Vice City and
+  Max Payne 2 wait for the controllers the same way (#194).
+- The black textures, missing text and invisible characters some Intel
+  graphics had with drivers from 2021 on should be gone. xbased no longer
+  uses the part of those drivers that caused them (#111, #333, #714, #745,
+  #762).
+- The black dots along the car's shadow in OutRun 2006 on some Intel
+  graphics should be gone too (#831).
+- Savestates of online games didn't load after clearing Xbox Live's
+  tickets in Insignia's Setup Assistant.
+- A savestate loaded from the menu could leave the game stopped once in a
+  while.
+- The dashboard stopped for a moment every second with some USB
+  controllers (#864).
+- The last picture of the boot animation came out stretched while the
+  game started (#860).
+- The in-game menu showed keyboard keys instead of the controller's
+  buttons as it closed (#839).
+- With the interface in 4:3, parts of the menus showed past its sides and
+  Android's touch controls were cut.
+- On Xbox Series, points like rain and glows weren't drawn in 1.4.5, and
+  sparks like Ninja Gaiden Black's were thinner than they should be
+  (#856).
+- On Xbox Series, Teenage Mutant Ninja Turtles had no backgrounds in its
+  menus (#849).
+- On Android, USB drives weren't listed in the file picker (#851).
+- On Android with Mali graphics, shapes stretched across the screen, like
+  the hint ring in Sonic Heroes, should be gone (#824).
+- On a Mac, Jet Set Radio Future, Conker and Fable could draw black
+  textures, and textures looked blurrier than they should on M1 to M4.
+- On a Mac, Far Cry stopped for a moment at each of its videos.
+
+## 1.4.5 (2026-12)
+
+### New
+- A boot animation can play before each game. Copy the one from Cerbios 3
+  or Cerbios 2 into the emulated hard disk and turn on Boot animation in
+  Settings > System. Without the file, or with it off, games start as
+  before (#819).
+- On Android, Device vibration in Settings > Controls can play player 1's
+  rumble on the device with any controller, for handhelds like the Odin 3
+  whose motors Android sees as the device's own (#836).
+
+### Changes
+- 2D smoothing has no setting anymore. It's always on when the picture is
+  scaled up with bilinear or FSR, costs a fraction of what it did, and
+  small text packed into large textures keeps its strokes apart at high
+  resolutions (#835).
+- The window shows its first picture sooner, closer to 1.3.x. The covers'
+  files are checked in the background, and on Windows the GPU is set up
+  while the rest of the app starts (#831).
+
+### Fixes
+- The Xbox dashboard's menus and other 2D drawn through the console's
+  convolution filters came out sharp and jagged. They're soft now, as on
+  the console (#833).
+- The frame counter showed 0 from the second game started in a session
+  (#823).
+- In Jedi Academy, shards of polygons stuck out of the characters' clothes,
+  faces and hands (#822).
+- Max Payne showed stripes over the screen for a moment as its intro
+  started. A game that turns the TV picture off while it sets its screen
+  up again now shows black, as on the console.
+- The saves list could come up empty after opening a game's saved games
+  page.
+
+## 1.4.4 (2026-12)
+
+### New
+- The rows of the game list slide into place when it scrolls (#828).
+
+### Fixes
+- On a Mac, Halo, Halo 2, Dead or Alive 3 and Munch's Oddysee showed
+  logos, menus and text cut diagonally. Every square drawn as a triangle
+  fan lost one of its two triangles (#821).
+- On Android, controllers whose L2 and R2 send plain button presses had
+  no triggers. Those buttons work as LT and RT now, fully pressed while
+  held (#829).
+- On Android, the menus had no text with the system in Chinese, Japanese
+  or Korean (#830).
+
+## 1.4.3 (2026-12)
+
+### New
+- Pedals on a USB cable of their own, like a G27's on a Leo Bodnar
+  adapter, can be set on the wheel's page (#801). Pick Accelerator or
+  Brake, press A and push the pedal.
+
+### Fixes
+- In Gundam Battle Operating Simulator only the left lever moved. One
+  controller plays both now, the sticks are the levers, LT and RT their
+  triggers, a click of each stick the button on its top and LB or RB the
+  pedal (#783).
+- In the Maximum Tunes nothing worked as Intrude Change, so the card
+  options and retiring couldn't be reached. It's on X now, on a
+  controller and on a wheel (#807).
+- On Linux, Chihiro games dumped as cue or gdi didn't show up in the game
+  list (#792).
+- On a Mac, shaders were compiled with Metal's fast math, which drops the
+  infinities and NaNs Xbox graphics count on. That could be behind the
+  broken picture in Halo on a Mac.
+
+## 1.4.2 (2026-12)
+
+### New
+- The CRT filter and the video signal can be tuned. Press A on their row
+  in the settings or in a game's menu (#805). RetroArch presets show
+  their own options in the same order and sections, and the built-in
+  filters get scanlines, mask, curvature and corners.
+- A shortcut can go on one button alone when the games don't use it,
+  like a handheld's M1 and M2, the back paddles or the Share button
+  (#813). Pick the shortcut's controller row, press A and then the button.
+- Two xbased windows on the same PC can play System Link games together
+  (#738).
+- On Android, SD cards and USB drives show up in Add games.
+
+### Fixes
+- Importing saves from xemu didn't sign them when the folder had no BIOS,
+  as on the Xbox, or when the BIOS was a modified one like Cerbios, so
+  games said the save was damaged (#806, #800). Scarface and Nightfire
+  saves came up damaged too (#646). Import them again after updating.
+- Some covers were saved as a broken file that came back every time they
+  were downloaded (#812). They download again by themselves.
+- With transitions off, the dashboard's last picture stayed over the game
+  until F1 was pressed (#814).
+- The on-screen keyboard went off the screen at 4:3 (#811).
+- On Android handhelds the Back key worked as Select in games. Now it
+  opens the menu in a game and goes back in the dashboard (#813).
+- With V-Sync off, the in-game menu lagged by several seconds on the
+  Steam Deck (#818).
+- A copied xbased folder has the same console identity as the original,
+  so the two couldn't see each other on the network. xbased notices it
+  and gives the copy its own the next time the game starts.
+
+## 1.4.1 (2026-12)
+
+### Fixes
+- Covers stopped loading after scrolling through a long list of games and
+  showed a green X instead, and a cover picked by hand didn't show either
+  (#810). The covers you already have show up again after updating.
+- Halo's lake had a lilac grain on the water seen from the cliffs when
+  anisotropic filtering was forced in the settings. Games now keep their
+  own filtering on the textures they use to shape water and other
+  surfaces, and the setting still sharpens everything else.
+
+## 1.4.0 (2026-12)
+
+### New
+- xbased runs on ARM64 now, in three new versions that are still
+  experimental (#735).
+  - Linux on ARM64, as an AppImage, for ARM computers with Ubuntu 22.04
+    or newer, or any distribution of the same age.
+  - Mac with Apple Silicon (M1 or newer) and macOS 13 or newer, as an app.
+    The [Mac guide](docs/MAC.md) shows how to open it the first time.
+  - Android 10 or newer on 64-bit ARM phones and tablets, as an APK. It
+    has touch controls on the screen that you can move, resize and fade,
+    and the game's rumble goes to the phone's vibration while you play by
+    touch. The [Android guide](docs/ANDROID.md) has the steps.
+
+    The touch controls show in the menus too while no controller is
+    connected, or only in games, or only in the menus. Touch can be a
+    player's controller of its own, so one plays by touch and another
+    with a controller. A tap just beside a button does nothing, so a
+    near miss doesn't press the menu behind it.
+
+    Phones with an Adreno GPU can use a Vulkan driver of their own, like
+    Turnip, installed from its .zip in Settings, Graphics. A new choice
+    is used the next time xbased starts. Turnip is highly recommended on
+    these phones. With Qualcomm's own driver many games draw wrong, as in
+    other emulators. A driver that can't start leaves xbased on the
+    phone's own. xbased also works around known bugs of Qualcomm's,
+    Turnip, Mali and older PowerVR and ARM drivers.
+
+  The Xbox's x86 code goes through a translator to AArch64 and a portable
+  interpreter. Flags stay right when a store faults, the GPU's and the
+  audio's handoffs are ordered on processors that reorder memory, x87
+  registers that hold MMX values are converted after a saved state is
+  loaded, and the FPU's exception flags and the x87's rounding modes work
+  as on the console. Systems with 16 KB memory pages work too, like
+  Apple Silicon Macs.
+- Debug options that only go in the ini files, xbased.ini or a game's own,
+  for narrowing a bug down (#794). While any of them is on, the dashboard
+  says so each time it opens and the game as it starts, and the log lists
+  them, so none gets forgotten.
+  - `debug.nocache=1` builds every shader and pipeline again instead of
+    using the saved ones
+  - `debug.interpreters=0`, `1` or `2` turns the shader interpreters off,
+    uses them only while a draw's own shader is built, or for every draw
+    they can take
+  - `debug.asyncbuild=0` builds each pipeline before its draw instead of
+    in the background
+  - `debug.caps=` hides GPU features, each with a minus and separated by
+    commas, like `debug.caps=-bc,-eds2`. The names are `bc`, `4444`,
+    `d24s8`, `v3`, `vids`, `eds1`, `eds2`, `push`, `pushdesc`,
+    `bindless`, `cbc`, `dclamp`, `dynrender`, `sync2`, `fbfetch`,
+    `fbloop` and `vk13`
+  - `debug.quirks=` turns driver workarounds on with a plus or off with a
+    minus, like `debug.quirks=-present_cpu_wait,+no_gpl`. The names are
+    `no_gpl`, `vb_align`, `present_cpu_wait`, `state_after_pipeline`,
+    `vi_after_pipeline`, `eq_depth_step`, `lrz_clear`,
+    `blend_const_reset`, `no_push_desc`, `ds_same_load`, `z_eq_w`,
+    `fresh_clear`, `swap_w32`, `no_timestamps`, `no_wbuf` and
+    `no_sem_wait`, and `all` stands for every one
+  - `debug.gpu=` picks the graphics card by its number, as the log lists
+    them in its `vk: GPU` lines
+  - `debug.gamma=0` leaves out the game's own gamma ramp
+  - `debug.visible=1` makes every visibility test pass
+  - `debug.dsprec=0` runs the audio DSP on its interpreter
+  - `debug.audiostats=1` writes the audio's stats to the log
+- Each Duke input can have a second controller button or axis (#760). On
+  the controls screen, Start on a row adds one and keeps the first, so A
+  can be your controller's A and a back paddle at the same time. X clears
+  both.
+- The four screen crops are together in one Screen crop submenu, in
+  Settings and in the in-game menu.
+
+### Changes
+- On Windows and Linux xbased stays one program from start to end now, as
+  it already was on the Xbox. When a game switches to another of its own
+  programs, like Call of Duty 2: Big Red One going into multiplayer or
+  Unreal Championship starting a match, and after Restart, a loaded
+  state, a new internal resolution or the way back to the dashboard,
+  nothing starts over. The window stays where it is and the game's last
+  picture stays up until the next one. Frontends like LaunchBox keep
+  track of xbased through those switches too, like the one Half-Life 2
+  makes after loading when there's a save (#618).
+- The sticks are round by default now, with a 5% dead zone. Square sticks
+  made diagonals up to 1.41 times faster, like the aim in Halo 2. Square
+  is still an option, and a saved square shape or 10% dead zone goes back
+  to the new defaults once.
+- Windows takes xbased for a game now, so its Game Mode stays on, Alt+Tab
+  included (#737). On handhelds like the ROG Xbox Ally the processor runs
+  at much lower clocks for the same frame rate (Halo 2 went from 3.4 to
+  1.4 GHz). A game waiting in a loop for its next interrupt also lets the
+  host's core rest instead of running it flat out.
+- The dashboard has a new look. Its background is black with green smoke
+  drifting over it and specks of light rising through it, the orb in the
+  middle is a lit sphere, the lines from it to the menu curve out with a
+  light running along the chosen one, and every button has some depth.
+  Lines and edges stay smooth at any resolution. Starting a game breaks
+  the menu into shards for as long as its sound lasts, and coming back
+  from one runs it in reverse, the shards flying back together as the
+  sound plays backwards.
+- SDL 3.4.22, with fixes for Flydigi controllers, like the Vader 5 Pro
+  going quiet while Flydigi Space Station runs (#760).
+
+### Fixes
+- On AMD processors, the Xbox Series X's included, RSQRTSS and RSQRTPS
+  give the Pentium III's results now, as RCPSS and RCPPS already did
+  (#636). Their own differ from Intel's on about half of the positive
+  numbers, and a game whose physics replays recorded inputs can drift off
+  them.
+- ESPN Winter X Games Snowboarding 2002 stayed on a black screen at its
+  first start (#723). It copies a big archive to the hard disk cache and
+  waits for each write to finish at once, which a write that makes a file
+  bigger always does on the console.
+- NBA Jam stretched the players' shadows into long dark wedges, all over
+  the screen during dunks (#292, #753). The small program that works out
+  the shadows ran without one of its registers.
+- WWF Raw's Titantron videos came out green, with a red flash (#761). The
+  game switches the graphics chip to YUV colours for them, and xbased read
+  the arena's blue fog as an RGB colour.
+- Midtown Madness 3 showed a black square in the top left corner (#789).
+  After the game measured the picture's brightness, that corner of the
+  depth buffer got an old copy back.
+- Blinx had a double outline around everything above native resolution
+  (#799). It softens the picture as it copies it to the screen, and at a
+  higher resolution its two samples ended up a whole pixel apart.
+- The shadows under a flickering lamp in Halo 2 broke into speckles and
+  bands with AMD graphics cards, the Xbox Series X|S included (#319).
+- Unreal Championship froze on its loading screen when a match or the
+  tutorial started, since 1.3.10 (#804). The picture it keeps for its
+  next part had moved, but the game still drew to the old place, which
+  by then held its own code.
+- A split CCI game showed only its first part's size in the list (#785).
+- On Linux with X11, stopping xbased from a frontend left it running.
+- On displays faster than 60 Hz the dashboard's animations ran too fast,
+  the swing from one screen to the next over in a blink at 240 Hz. They
+  keep the same pace at any refresh rate now.
+- The first time the Games screen opened it stood still a moment while it
+  read the covers. It reads them in the background now on every system,
+  as it already did on the Xbox.
+- On a controller's page the row with its device covered the header's
+  line, and the three rows over the picture sat too close together.
+- A direction still held on the controller as a game's menu closed kept
+  moving the selection by itself in the next menu or on the dashboard,
+  when it was let go while the game played.
+- A game's picture or sound option put back to Global in its settings kept
+  the game's own value until the next start whenever the global one had
+  never been changed. After going through the upscaling modes, integer
+  scaling or downsampling stayed on with the settings showing bilinear, so
+  the picture stayed small and overscan only hid its edges. Aspect ratio,
+  overscan, FXAA, upscaling, downsampling, vertical sync, the frame rate
+  counter, volume, HRTF filtering and mute in background all go back now.
+
+## 1.3.10 (2026-12)
+
+### New
+- A size for the E: drive in Settings, System: 16, 64 or 256 GB besides
+  the console's 4.5 GB, for lots of downloaded content and Xbox Live
+  Arcade games (#777). Its free space stays within what the drive it's
+  kept on has free.
+- Settings: Video is split into Display and Graphics, and the tabs go
+  from what's changed most to what's set once, Display first and
+  Shortcuts last (#787).
+- Y, or Tab on the keyboard, in a game's settings puts all of them back
+  to the global ones after asking, on the same tab (#787). It takes the
+  place of the reset in System. The game's mods and cheats stay.
+- The frame rate shortcut goes through each of the counter's modes and
+  then off, instead of only on and off (#787).
+- In the game list, RT on the last group goes back to the first and LT
+  on the first game goes to the last (#795). The date under the clock in
+  English follows the system's region now, with the day first where it
+  writes it that way (Friday, 18 December).
+- Settings files have a note above each line on what it does and the
+  values it takes, and a game's own file says at the top that its lines
+  win over xbased.ini (#794).
+
+### Fixes
+- Screenshots taken one after another had the last one's "Screenshot
+  saved" notice in them, and the frame rate counter (#787). They're the
+  game's picture alone now.
+- Deleting everything of a game in Memory left its settings behind when
+  the game had been opened in the library (#787).
+- Capcom Fighting Jam had thin lines through the fighters facing left and
+  their effects (#784). Flipped sprites read the pixel next to their edge.
+- Area 51 lost its HUD and pause menu with a monitor in view, and the
+  monitor's transmission showed in the top left corner instead (#765).
+- Gundam Battle Operating Simulator hung on the Test button (#783). It
+  gets the newer media board and the network firmware it asks for now.
+- The save import's message said any BIOS that boots in xemu gives the
+  key, and EvoX M8 doesn't (#776). It names the ones that do now.
+- With xemu installed, importing saves from a folder used the BIOS and
+  boot ROM in xemu's settings and ignored the ones put in the folder
+  (#487). If xemu's were moved or gone, the saves were copied without
+  being signed again. The folder's come first now, and if they can't give
+  the key the message says which file and why.
+- Wallace & Gromit: The Curse of the Were-Rabbit drew spiky geometry,
+  a white sheet over the lawn and flickering frames with a washed out
+  glow or a black band over the sky (#768). The game moves its vertices
+  and its blur pictures around the same memory, and old pictures went
+  over the new data.
+- Call of Duty 2: Big Red One crashed going from the single player menu
+  to multiplayer (#779). The picture the game keeps between its two
+  programs went back in the middle of the memory, and the multiplayer
+  side ran out of room around it.
+- Maximum Tune and Maximum Tune 2 stopped at "Please clean the card R/W"
+  about a week after their first boot, and only a cleaning from the test
+  mode let them start again. xbased cleans the card reader every time
+  they start now, so the message no longer shows up.
+- Rolling's skater and other things in the park were invisible (#791).
+  The game sets values the console's graphics chip refuses, and xbased
+  took them as written instead of keeping the last good ones.
+- Chihiro games weren't found on Linux and a picked one wasn't an Xbox
+  game (#792). Their files are found whatever their upper and lower case
+  now, as on Windows.
+- Far Cry Instincts had dark specks and streaks on its water (#786).
+- Shrek's picture jumped back for a moment now and then while running
+  (#790). A frame flipped while xbased was still copying it could reach
+  the window first, which then showed the picture from two frames before.
+- Carve started in English with the console in French (#788). It offers
+  its other languages only outside North America, and discs for both
+  North America and Europe always ran with North America's region. With
+  a European language they get Europe's now, still at 60 Hz.
+- On Linux, an original Xbox controller's white and black buttons now work
+  as LB and RB in the menus too, to switch tabs (#793).
+- The command line takes pick and online as switches wherever they go
+  (before, they were read as the disc), and --help is up to date.
+- After the first friendly ghost in Fatal Frame II, an old blurred picture
+  stayed over the screen for good (#144). The game draws its glow into two
+  buffers stacked in memory, and the lower one took old rows of the upper.
+
+## 1.3.9 (2026-12)
+
+### New
+- Ctrl and the mouse wheel make the game list's covers bigger or smaller
+  (#772), from the big cards down to six rows of small covers.
+- With a controller connected as xbased starts, the dashboard and the
+  in-game menu show its buttons from the start (#772), until the keyboard
+  or the mouse is used.
+- Two options only in xbased.ini. pointer=system uses the system's own
+  pointer (#772), and gun.aim=point makes a stick point a light gun's
+  sight at the spot, the middle of the screen at rest (#771).
+
+### Fixes
+- An Export Chihiro board was stored with the wrong region (#771). The
+  House of the Dead 3 took it for a USA board and hid its language
+  setting, which is in its Game Assignments now.
+- Games in a folder with an = in its name, as -=xbased=-, went back to the
+  dashboard (#769).
+- Run from a network folder, a game crawled (#770). xbased asked the
+  server about its files about 318,000 times in a boot, most of it its
+  own log written a byte at a time. It's around 6,900 now.
+- Big's tail in Sonic Heroes cast a dark streak across the ground (#747).
+- The far crowd in NBA Inside Drive 2004 showed people sitting or facing
+  the other way for a few frames (#712).
+- Buffy the Vampire Slayer saves imported from xemu kept xemu's
+  signature, and the game said it was unable to load them (#320).
+- A few minutes into an Unreal Championship match, walls, floors and
+  other parts flickered or went missing (#766). xbased had room for 1024
+  of a game's vertex programs and dropped the rest.
+
+### Xbox Series X|S
+- On a TV set to 720p, the dashboard sat smaller in the middle of the
+  screen with black around it (#767). It fills the screen now, as at
+  1080p and 4K.
+
+## 1.3.8 (2026-12)
+
+### New
+- Each stick has a response curve (#356), in Controls, Stick range:
+  linear, relaxed, aggressive, very aggressive, or four points of your own.
+- Chihiro games have a Board region setting (#750), Japan, USA or Export.
+  Some of them, as Ghost Squad, show their text in English on an Export or
+  USA board.
+- Overscan goes from 1 % and the crops from 1 pixel (#756). Each edge has
+  a crop of its own now, left, right, top and bottom, so a game with a bad
+  line at one edge only, as Tomb Raider at the bottom, keeps the other three.
+- Saves from an Xbox or an Xbox 360 can be imported from a folder without
+  xemu (#487). Put a BIOS and the MCPX 1.0 boot ROM in the folder and the
+  saves are signed again for xbased. Without them, xbased now says how many
+  files keep a signature it can't use.
+
+### Fixes
+- The CRT beam simulator stayed off on displays faster than 240 Hz, as
+  360 Hz ones (#729). It works up to 480 Hz.
+- Games on the 10x11 pixel modes, as Grand Theft Auto San Andreas and
+  Hitman Blood Money, came out 10 % too wide (#754). They're as narrow as on
+  a TV now, with a strip of black at each side.
+- On a processor without SSE4.1 or POPCNT, as a Core 2, xbased closed with
+  no word. It says what it needs now (#757).
+- A restart of xbased ended halfway could leave a broken handoff.bmp in its
+  folder (#746). The picture is written whole first and removed after.
+- OutRun 2 Special Tours forgot what its test menu changed, as the 15 course
+  mode (#759). The game also keeps its rankings in the media board's own
+  storage, and without it the game put its settings back at every start.
+  That storage is kept now next to the game's settings.
+- Games that list their saves with a date, as Blade II and Max Payne,
+  showed every save as made on January 1st 2001 (#237). They show the day
+  each save was made now.
+- Knights of the Old Republic saves brought in from xemu or a console
+  folder still said they were damaged (#132). Their main save file is
+  signed in three parts, each kept in a file of its own, and the importer
+  now signs all three anew. The sequel saves the same way.
+- WWE WrestleMania 21 froze when a match ended (#474). The game reads and
+  writes its cache in the background and checks on it in a way that, on a
+  console, leaves the finished reads waiting. xbased finished them right
+  there, and one of them had nothing to call.
+- Morrowind stopped with the GPU lost when it built its world map, as on
+  leaving the Census and Excise Office (#415). It copies each tile of the
+  map as a run of bytes, and xbased took that copy for a picture four times
+  wider than its memory.
+
 ## 1.3.7 (2026-12)
 
 ### New

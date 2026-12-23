@@ -99,6 +99,7 @@ void hle_host_mem_set_dirty(uint32_t pa, uint32_t len) { (void)pa; (void)len; g_
 uint64_t nc_dev_nv2a_vblanks(void) { return g_vblanks; }
 void nc_dev_nv2a_vblank_multiply(unsigned n) { (void)n; }
 void nc_memscan_poll(const NcVm *vm) { (void)vm; }
+void nc_memscan_end(void) {}
 
 /* ---- the test ---- */
 

@@ -31,6 +31,10 @@ uint64_t nc_cci_size(int fd);
 /* A file name of a split image's part past its first (name.2.cci...): a
  * game list shows the first alone */
 bool nc_cci_later_part(const char *name);
+/* Part n's file name of the split image whose first part is path
+ * (name.1.cci: name.<n>.cci). False: path isn't a first part, or n is
+ * past the parts an image can have. */
+bool nc_cci_part_name(const char *path, unsigned n, char *out, size_t cap);
 
 /* LZ4's block format into dst (cap bytes at most): the bytes written, -1 a
  * block that isn't one (a damaged image). For the tests too. */

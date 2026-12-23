@@ -40,6 +40,8 @@ DSPState *dsp_init(void *rw_opaque,
                    dsp_scratch_rw_func scratch_rw,
                    dsp_fifo_rw_func fifo_rw);
 void dsp_destroy(DSPState* dsp);
+/* the run ended: the settings read once a run, read again by the next */
+void dsp_end_run(void);
 void dsp_reset(DSPState* dsp);
 
 void dsp_run(DSPState* dsp, int cycles);
@@ -49,12 +51,5 @@ void dsp_start_frame(DSPState* dsp);
 
 uint32_t dsp_read_memory(DSPState* dsp, char space, uint32_t addr);
 void dsp_write_memory(DSPState* dsp, char space, uint32_t address, uint32_t value);
-
-void dsp_info(DSPState* dsp);
-void dsp_print_registers(DSPState* dsp);
-int dsp_get_register_address(DSPState* dsp, const char *arg, uint32_t **addr, uint32_t *mask);
-uint32_t dsp_disasm_memory(DSPState* dsp, uint32_t dsp_memdump_addr, uint32_t dsp_memdump_upper, char space);
-uint32_t dsp_disasm_address(DSPState* dsp, FILE *out, uint32_t lowerAdr, uint32_t UpperAdr);
-bool dsp_disasm_set_register(DSPState* dsp, const char *arg, uint32_t value);
 
 #endif /* DSP_H */

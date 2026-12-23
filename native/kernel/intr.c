@@ -122,6 +122,9 @@ static struct {
     uint32_t thread;
 } g_hold[NC_IRQ_LINES];
 static uint8_t g_isr_line = 0xFF;
+/* hold_report's: lines delivered late, up to 10 a second logged */
+static uint64_t g_late_window;
+static unsigned g_late_logged;
 
 uint8_t nc_intr_isr_line(void)
 {
@@ -164,14 +167,12 @@ static void hold_report(unsigned l)
     const uint64_t rise = nc_irq_rise_ns(l);
     const uint64_t lat = rise ? nc_irq_now_ns() - rise : 0;
     if (lat > 8000000ull) {
-        static uint64_t window;
-        static unsigned logged;
         const uint64_t now = nc_irq_now_ns();
-        if (now - window > 1000000000ull) {
-            window = now;
-            logged = 0;
+        if (now - g_late_window > 1000000000ull) {
+            g_late_window = now;
+            g_late_logged = 0;
         }
-        if (logged++ < 10) {
+        if (g_late_logged++ < 10) {
             const bool same = g_hold[l].rise == rise && g_hold[l].refusals;
             const uint64_t c0 = nc_irq_rise_cpu_ns(l), c1 = c0 ? nc_irq_cpu_ns() : 0;
             const uint64_t d0 = nc_irq_rise_delay_ns(l), d1 = d0 ? nc_irq_delay_ns() : 0;
@@ -260,6 +261,14 @@ void nc_intr_return(NcKernel *k)
     }
     k->isr_interrupted = NULL;
     k->resched = true;
+}
+
+void nc_intr_end(void)
+{
+    memset(g_hold, 0, sizeof(g_hold));
+    g_isr_line = 0xFF;
+    g_late_window = 0;
+    g_late_logged = 0;
 }
 
 void nc_intr_register(NcKernel *k)

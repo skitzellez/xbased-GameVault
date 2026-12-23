@@ -1,5 +1,5 @@
 /*
- * xbased — the Xbox build's (XBASED_UWP) app: its folders, its runs (uwp.h),
+ * xbased — the Xbox build's (XBASED_UWP) app: its folders, its start (uwp.h),
  * and the few system functions the program's libraries import that an app
  * may not (defined here with their __imp_ pointers, as in uwp_fs.c): a
  * missing import stops the app from loading at all.
@@ -78,11 +78,10 @@ struct Insp {
     const InspVtbl *v;
 };
 
-/* Windows.ApplicationModel.Core.ICoreApplication3, ICoreApplicationExit;
- * Windows.Foundation.IAsyncInfo */
-static const GUID k_iid_app3 = {0xfeec0d39, 0x598b, 0x4507, {0x8a, 0x67, 0x77, 0x26, 0x32, 0x58, 0x0a, 0x57}};
+/* Windows.ApplicationModel.Core.ICoreApplicationExit */
 static const GUID k_iid_exit = {0xcf86461d, 0x261e, 0x4b72, {0x9a, 0xcd, 0x44, 0xed, 0x2a, 0xce, 0x6a, 0x29}};
-static const GUID k_iid_async = {0x00000036, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+
+static const GUID k_iid_async = {0x00000036, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};   /* IAsyncInfo */
 
 static Insp *core_app(const GUID *iid)
 {
@@ -347,7 +346,7 @@ const char *uwp_local_dir(void)
     return g_local;
 }
 
-/* ------------------------------------------------------------- runs */
+/* ------------------------------------------------------------- the start's arguments */
 
 static void note_path(char *out, size_t n)
 {
@@ -363,21 +362,6 @@ static int64_t now_ms(void)
 
 /* one value a line: "arg <value>", "env <NAME>=<value>", newlines in a value
  * as \n and backslashes doubled */
-static void put_value(FILE *f, const char *key, const char *v)
-{
-    fprintf(f, "%s ", key);
-    for (; *v; v++) {
-        if (*v == '\\') {
-            fputs("\\\\", f);
-        } else if (*v == '\n') {
-            fputs("\\n", f);
-        } else if (*v != '\r') {
-            fputc(*v, f);
-        }
-    }
-    fputc('\n', f);
-}
-
 static void get_value(char *s)
 {
     char *o = s;
@@ -390,37 +374,6 @@ static void get_value(char *s)
         }
     }
     *o = 0;
-}
-
-void uwp_note_next(int argc, const char *const *argv, int valid_s)
-{
-    char p[1200], tmp[1220];
-    note_path(p, sizeof(p));
-    snprintf(tmp, sizeof(tmp), "%s.new", p);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) {
-        return;
-    }
-    fprintf(f, "xbased-next-run 1\nuntil %lld\n", (long long)(now_ms() + (int64_t)valid_s * 1000));
-    for (int i = 0; i < argc; i++) {
-        if (argv[i]) {
-            put_value(f, "arg", argv[i]);
-        }
-    }
-    wchar_t *env = GetEnvironmentStringsW();
-    for (const wchar_t *e = env; e && *e; e += wcslen(e) + 1) {
-        if (!_wcsnicmp(e, L"XBASED_", 7)) {
-            char u[8192];
-            if (WideCharToMultiByte(CP_UTF8, 0, e, -1, u, sizeof(u), NULL, NULL)) {
-                put_value(f, "env", u);
-            }
-        }
-    }
-    if (env) {
-        FreeEnvironmentStringsW(env);
-    }
-    fclose(f);
-    MoveFileExA(tmp, p, MOVEFILE_REPLACE_EXISTING);
 }
 
 int uwp_next_run(const char *argv0, char ***argv)
@@ -486,75 +439,6 @@ int uwp_next_run(const char *argv0, char ***argv)
     v[n] = NULL;
     *argv = v;
     return n;
-}
-
-void uwp_note_clear(void)
-{
-    char p[1200];
-    note_path(p, sizeof(p));
-    remove(p);
-}
-
-bool uwp_restart(int argc, const char *const *argv)
-{
-    uwp_note_next(argc, argv, 60);
-    fflush(NULL);
-    Insp *app = core_app(&k_iid_app3);
-    Insp *op = NULL;
-    bool pending = false;
-    if (app) {
-        static const wchar_t arg[] = L"next-run";
-        HSTRING_HEADER hh;
-        HSTRING hs;
-        if (SUCCEEDED(WindowsCreateStringReference(arg, (UINT32)(sizeof(arg) / sizeof(arg[0]) - 1), &hh, &hs))) {
-            /* RequestRestartAsync(launch_arguments, operation) */
-            typedef HRESULT(STDMETHODCALLTYPE * RestartFn)(Insp *, HSTRING, Insp **);
-            if (FAILED(((RestartFn)app->v->m[0])(app, hs, &op))) {
-                op = NULL;
-            }
-        }
-        app->v->Release(app);
-    }
-    if (op) {
-        /* its answer (IAsyncInfo's status, then the operation's result), the
-         * window's events taken meanwhile: Windows ends this process as it
-         * restarts the app, so an answer that comes is a refusal */
-        Insp *info = NULL;
-        op->v->QueryInterface(op, &k_iid_async, (void **)&info);
-        const uint64_t t0 = SDL_GetTicks();
-        int status = 0;     /* AsyncStatus: 0 started, 1 completed, 2 canceled, 3 error */
-        while (info && SDL_GetTicks() - t0 < 15000) {
-            typedef HRESULT(STDMETHODCALLTYPE * StatusFn)(Insp *, int *);
-            if (FAILED(((StatusFn)info->v->m[1])(info, &status)) || status != 0) {    /* get_Status */
-                break;
-            }
-            SDL_PumpEvents();
-            SDL_Delay(10);
-        }
-        int reason = 3;
-        if (status == 1) {
-            typedef HRESULT(STDMETHODCALLTYPE * ResultFn)(Insp *, int *);
-            ((ResultFn)op->v->m[2])(op, &reason);  /* GetResults */
-        }
-        pending = status == 0 || (status == 1 && reason == 0);  /* still waiting, or RestartPending */
-        if (info) {
-            info->v->Release(info);
-        }
-        op->v->Release(op);
-        if (pending) {
-            /* the restart on its way: this process ends with it */
-            for (int i = 0; i < 1000; i++) {
-                SDL_PumpEvents();
-                SDL_Delay(10);
-            }
-        }
-        if (status == 1 && reason != 0) {
-            SDL_Log("restart refused (%d)", reason);
-        }
-    }
-    /* not restarted: the note kept for the next start (the console's menu) */
-    uwp_note_next(argc, argv, 600);
-    return false;
 }
 
 #endif /* XBASED_UWP */

@@ -17,31 +17,35 @@
 
 #include "native/core/core.h"
 
+/* The run's core (nc_core_fault_install), NULL between runs: the handler,
+ * installed once for the process, passes every fault on then. */
 static NcCore *g_fault_core;
+static void *g_fault_handler;
 
 static LONG CALLBACK on_exception(PEXCEPTION_POINTERS ep)
 {
     const EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    NcCore *const core = __atomic_load_n(&g_fault_core, __ATOMIC_ACQUIRE);
     siginfo_t info;
     memset(&info, 0, sizeof(info));
 #ifdef _WIN32
-    if (g_fault_core && (er->ExceptionCode == EXCEPTION_INT_DIVIDE_BY_ZERO || er->ExceptionCode == EXCEPTION_INT_OVERFLOW)) {
+    if (core && (er->ExceptionCode == EXCEPTION_INT_DIVIDE_BY_ZERO || er->ExceptionCode == EXCEPTION_INT_OVERFLOW)) {
         /* a guest DIV/IDIV's #DE in translated code */
         info.si_signo = SIGFPE;
         info.si_code = er->ExceptionCode == EXCEPTION_INT_OVERFLOW ? NC_FPE_OVERFLOW : 0;
 #ifdef XBASED_UWP
-        if (!nc_core_fault(g_fault_core, SIGFPE, &info, ep->ContextRecord)) {
+        if (!nc_core_fault(core, SIGFPE, &info, ep->ContextRecord)) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         nc_cpu_code_ready();
         return EXCEPTION_CONTINUE_EXECUTION;
 #else
-        return nc_core_fault(g_fault_core, SIGFPE, &info, ep->ContextRecord) ? EXCEPTION_CONTINUE_EXECUTION
-                                                                             : EXCEPTION_CONTINUE_SEARCH;
+        return nc_core_fault(core, SIGFPE, &info, ep->ContextRecord) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                     : EXCEPTION_CONTINUE_SEARCH;
 #endif
     }
 #endif
-    if (!g_fault_core || er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2) {
+    if (!core || er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     info.si_signo = SIGSEGV;
@@ -51,14 +55,14 @@ static LONG CALLBACK on_exception(PEXCEPTION_POINTERS ep)
 #endif
     nc_cpu_fault_note_write(er->ExceptionInformation[0] == 1);
 #ifdef XBASED_UWP
-    if (!nc_core_fault(g_fault_core, SIGSEGV, &info, ep->ContextRecord)) {
+    if (!nc_core_fault(core, SIGSEGV, &info, ep->ContextRecord)) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     nc_cpu_code_ready();    /* (the fault may have invalidated code: jit_mem.h) */
     return EXCEPTION_CONTINUE_EXECUTION;
 #else
-    return nc_core_fault(g_fault_core, SIGSEGV, &info, ep->ContextRecord) ? EXCEPTION_CONTINUE_EXECUTION
-                                                                           : EXCEPTION_CONTINUE_SEARCH;
+    return nc_core_fault(core, SIGSEGV, &info, ep->ContextRecord) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                   : EXCEPTION_CONTINUE_SEARCH;
 #endif
 }
 
@@ -72,7 +76,7 @@ static LONG WINAPI on_crash(PEXCEPTION_POINTERS ep)
     HMODULE self = (HMODULE)&__ImageBase;     /* this module (also when it is not the .exe) */
     CONTEXT c = *ep->ContextRecord;
     if (nc_crash_hook) {
-        nc_crash_hook();                /* a driver crash in a shader build: noted (precision.h) */
+        nc_crash_hook();                /* a driver crash in a shader build: noted (drvcrash.h) */
     }
     nc_log("xbased-native", "crash: exception %08lx at %p (exe+%llx), address %p, thread %lu",
            er->ExceptionCode, er->ExceptionAddress, (unsigned long long)((uintptr_t)er->ExceptionAddress - (uintptr_t)self),
@@ -108,13 +112,15 @@ static LONG WINAPI on_crash(PEXCEPTION_POINTERS ep)
 
 #endif
 
+/* c's run from now; NULL at a run's end (before its CPU and memory go):
+ * faults are nobody's until the next run's install. The handler itself is
+ * installed by the first call and kept for the process. */
 void nc_core_fault_install(NcCore *c)
 {
-    static void *handler;
-    g_fault_core = c;
-    if (!handler) {
+    __atomic_store_n(&g_fault_core, c, __ATOMIC_RELEASE);
+    if (c && !g_fault_handler) {
         /* behind the translator's own (the interrupt poll), in front of the rest */
-        handler = AddVectoredExceptionHandler(1, on_exception);
+        g_fault_handler = AddVectoredExceptionHandler(1, on_exception);
 #ifdef _WIN32
         SetUnhandledExceptionFilter(on_crash);
 #ifdef XBASED_UWP

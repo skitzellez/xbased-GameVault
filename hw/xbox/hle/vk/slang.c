@@ -10,6 +10,7 @@
 #include "hw/xbox/hle/vk/slang.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if !defined(_WIN32)
@@ -19,6 +20,11 @@
 #include <dlfcn.h>
 #include <limits.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#define LIBRA_FILE "librashader.dylib"  /* (macOS: beside the program in the app's MacOS) */
+#else
+#define LIBRA_FILE "librashader.so"
+#endif
 static void *slang_dlopen(void)
 {
     char p[PATH_MAX];
@@ -27,14 +33,14 @@ static void *slang_dlopen(void)
         p[n] = 0;
         char *s = strrchr(p, '/');
         if (s) {
-            strcpy(s + 1, "librashader.so");
+            strcpy(s + 1, LIBRA_FILE);
             void *h = dlopen(p, RTLD_LAZY);
             if (h) {
                 return h;
             }
         }
     }
-    return dlopen("librashader.so", RTLD_LAZY);
+    return dlopen(LIBRA_FILE, RTLD_LAZY);
 }
 #define _LIBRASHADER_LOAD slang_dlopen()
 #endif
@@ -44,9 +50,16 @@ static void *slang_dlopen(void)
 
 #define T (g_hvk.t)
 
+typedef struct SlParam {
+    char name[48];
+    float def;                          /* the preset's own value */
+} SlParam;
+
 struct HleSlang {
     libra_vk_filter_chain_t chain;
     bool told;                          /* a frame's error logged */
+    SlParam *param;                     /* its parameters (hle_slang_set_params) */
+    int nparam;
 };
 
 static libra_instance_t g_libra;
@@ -101,6 +114,23 @@ HleSlang *hle_slang_new(const char *path, char *why, size_t n)
         libra_why(e, "the preset", why, n);
         return NULL;
     }
+    /* its parameters' names (their values the chain's, once it's made) */
+    SlParam *param = NULL;
+    int nparam = 0;
+    libra_preset_param_list_t pl = { 0 };
+    e = g_libra.preset_get_runtime_params(&preset, &pl);
+    if (e) {
+        g_libra.error_free(&e);
+    } else {
+        param = g_new0(SlParam, pl.length ? pl.length : 1);
+        for (uint64_t i = 0; i < pl.length; i++) {
+            const libra_preset_param_t *q = &pl.parameters[i];
+            if (q->name && strlen(q->name) < sizeof(param[0].name)) {
+                snprintf(param[nparam++].name, sizeof(param[0].name), "%s", q->name);
+            }
+        }
+        g_libra.preset_free_runtime_params(pl);
+    }
     /* the chain's own first commands (its textures, its history) in a
      * command buffer of ours, submitted and waited for here */
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -119,6 +149,7 @@ HleSlang *hle_slang_new(const char *path, char *why, size_t n)
         T.vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) {
         snprintf(why, n, "no command buffer for the preset's setup");
         g_libra.preset_free(&preset);
+        g_free(param);
         if (fence) {
             T.vkDestroyFence(g_hvk.dev, fence, NULL);
         }
@@ -156,10 +187,23 @@ HleSlang *hle_slang_new(const char *path, char *why, size_t n)
         if (chain) {
             g_libra.vk_filter_chain_free(&chain);
         }
+        g_free(param);
         return NULL;
     }
     HleSlang *s = g_new0(HleSlang, 1);
     s->chain = chain;
+    s->param = param;
+    /* each one's value as made: the source's, or the preset's over it */
+    for (int i = 0; i < nparam; i++) {
+        float v;
+        e = g_libra.vk_filter_chain_get_param(&s->chain, param[i].name, &v);
+        if (e) {
+            g_libra.error_free(&e);
+            continue;
+        }
+        param[s->nparam] = param[i];
+        param[s->nparam++].def = v;
+    }
     return s;
 }
 
@@ -197,5 +241,31 @@ void hle_slang_free(HleSlang *s)
     if (s->chain) {
         g_libra.vk_filter_chain_free(&s->chain);
     }
+    g_free(s->param);
     g_free(s);
+}
+
+static void set_param(HleSlang *s, const char *name, float v)
+{
+    libra_error_t e = g_libra.vk_filter_chain_set_param(&s->chain, name, v);
+    if (e) {
+        g_libra.error_free(&e);
+    }
+}
+
+void hle_slang_set_params(HleSlang *s, const char *params)
+{
+    for (int i = 0; i < s->nparam; i++) {
+        set_param(s, s->param[i].name, s->param[i].def);
+    }
+    for (const char *p = params ? params : ""; *p;) {
+        const char *eq = strchr(p, '='), *end = strchr(p, ';');
+        end = end ? end : p + strlen(p);
+        if (eq && eq < end && eq - p < 48) {
+            char name[48];
+            snprintf(name, sizeof(name), "%.*s", (int)(eq - p), p);
+            set_param(s, name, strtof(eq + 1, NULL));
+        }
+        p = *end ? end + 1 : end;
+    }
 }

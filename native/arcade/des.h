@@ -17,17 +17,14 @@ typedef struct NcArcDes {
     uint8_t k[16][8];       /* each round's 48 key bits, 6 at a time */
 } NcArcDes;
 
-/* key and blocks as FIPS 46 numbers them, bit 1 the top of the uint64 */
+/* key as FIPS 46 numbers it, bit 1 the top of the uint64 */
 void nc_arc_des_key(NcArcDes *d, uint64_t key);
-uint64_t nc_arc_des_encrypt(const NcArcDes *d, uint64_t block);
-uint64_t nc_arc_des_decrypt(const NcArcDes *d, uint64_t block);
 
 /* The DIMM board's way: its key's 8 bytes as the security chip gives
  * them (native/arcade/pic.c), each block read little-endian; n bytes of
  * buf (a multiple of 8) decrypted in place. */
 void nc_arc_des_board_key(NcArcDes *d, const uint8_t key[8]);
 void nc_arc_des_board_decrypt(const NcArcDes *d, void *buf, size_t n);
-void nc_arc_des_board_encrypt(const NcArcDes *d, void *buf, size_t n);
 
 #ifdef __cplusplus
 }

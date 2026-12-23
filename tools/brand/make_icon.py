@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """make_icon.py OUT_DIR: xbased's icon (xbased.ico, 16-256 px) and logo
 (logo.png, a wordmark beside the orb) drawn with Pillow: a glowing green
-orb with three tilted orbit rings, as the dashboard draws it (ui.c ui_orb)."""
+orb with three tilted orbit rings, as the dashboard draws it (ui.c ui_orb).
+make_icon.py --android RES_DIR: Android's adaptive icon's layers (the orb
+inside the circle every launcher's mask leaves, over ic_launcher_background)."""
 import math
 import os
 import sys
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 
 def orb(size):
@@ -50,7 +52,47 @@ def orb(size):
     return im.resize((size, size), Image.LANCZOS)
 
 
+# Android's adaptive icon: its layers are 108 dp, of which a launcher's mask
+# (a circle, a square, a drop) always leaves the 66 dp circle in the middle;
+# the orb's longest ring ends 0.465 of its size from the centre
+ANDROID = (('mdpi', 1), ('hdpi', 1.5), ('xhdpi', 2), ('xxhdpi', 3), ('xxxhdpi', 4))
+ANDROID_ORB = 66 / 108 / (2 * 0.475)
+
+
+def mono(size):
+    """the one-colour icon (Android 13's themed icons): the orb's edge and rings, alpha only"""
+    s = size * 4
+    c, r = s / 2, s * 0.30
+    a = Image.new('L', (s, s), 0)
+    w = max(2, int(s * 0.026))
+    ImageDraw.Draw(a).ellipse((c - r, c - r, c + r, c + r), fill=110)
+    for rx, ry, rot in ((1.42, 0.46, 0.5), (1.55, 0.52, -0.6), (1.30, 0.40, 1.6)):
+        ring = Image.new('L', (s, s), 0)
+        ImageDraw.Draw(ring).ellipse((c - r * rx, c - r * ry, c + r * rx, c + r * ry), outline=255, width=w)
+        a = ImageChops.lighter(a, ring.rotate(math.degrees(rot), resample=Image.BICUBIC, center=(c, c)))
+    im = Image.new('RGBA', (s, s), (255, 255, 255, 0))
+    im.putalpha(a)
+    return im.resize((size, size), Image.LANCZOS)
+
+
+def android(res):
+    for name, k in ANDROID:
+        n = round(108 * k)
+        m = round(n * ANDROID_ORB)
+        m += (n - m) % 2
+        for draw, f in ((orb, 'ic_launcher_foreground.png'), (mono, 'ic_launcher_monochrome.png')):
+            layer = Image.new('RGBA', (n, n), (0, 0, 0, 0))
+            layer.alpha_composite(draw(m), ((n - m) // 2, (n - m) // 2))
+            d = os.path.join(res, 'mipmap-' + name)
+            os.makedirs(d, exist_ok=True)
+            layer.save(os.path.join(d, f), optimize=True)
+    print("Android's icon layers in", res)
+
+
 def main():
+    if len(sys.argv) > 2 and sys.argv[1] == '--android':
+        android(sys.argv[2])
+        return
     out = sys.argv[1] if len(sys.argv) > 1 else '.'
     os.makedirs(out, exist_ok=True)
     big = orb(256)

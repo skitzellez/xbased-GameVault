@@ -27,12 +27,18 @@ extern HleRuntime g_hle;
 extern char g_hle_unavailable[256];
 
 void hle_init(void);
+/* The run's end (native/hle/glue.c nc_hle_end): the diagnostics' timers
+ * freed, the barrier's tables, the runtime's state cleared */
+void hle_end(void);
+/* The run counted as over: HLE_RUN_STATIC's statics start again (base.h) */
+void hle_run_next(void);
 void hle_log(const char *tag, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
 
 /* Title lifecycle (core/title.c): the XBE mapped now, in push-buffer mode
  * (vCPU thread, before its code runs). */
 void hle_title_start(void);
 void hle_title_stop(void);
+void hle_title_end(void);
 bool hle_title_in_lib(uint32_t va);
 
 #endif

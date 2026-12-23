@@ -130,6 +130,10 @@ extern int16_t g_apu_frame6[256][6];
 int apu_out_open(int capacity_bytes, int samples, pthread_cond_t *wake);
 /* Before it: 5.1 on a stereo or mono device turned to the APU's stereo */
 void apu_out_fit_channels(void);
+/* The run's end (nc_dev_apu_stop / _end): the ring let go of, the stream
+ * paused and kept for the next run (stop), the ring freed (end) */
+void apu_out_stop(void);
+void apu_out_end(void);
 /* the bytes queued */
 int apu_out_queued(void);
 /* the most bytes one callback asked for, past the device's first fills */

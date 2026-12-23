@@ -60,7 +60,6 @@ static struct {
     GHashTable *passes;             /* RpKey -> VkRenderPass */
     GHashTable *fbs;                /* FbKey -> VkFramebuffer */
     GHashTable *att;                /* VkImageView -> framebuffers using it */
-    uint64_t npass, nfb;
 } g_c;
 
 /* the caches' keys: zeroed, then filled, so their bytes say all */
@@ -151,7 +150,6 @@ static VkRenderPass pass_get(const RpKey *k)
         return VK_NULL_HANDLE;
     }
     g_hash_table_insert(g_c.passes, g_memdup2(k, sizeof(*k)), rp);
-    g_c.npass++;
     return rp;
 }
 
@@ -176,7 +174,6 @@ static VkFramebuffer fb_get(const FbKey *k)
         uintptr_t n = (uintptr_t)g_hash_table_lookup(g_c.att, k->v[i]);
         g_hash_table_insert(g_c.att, k->v[i], (gpointer)(n + 1));
     }
-    g_c.nfb++;
     return fb;
 }
 
@@ -193,7 +190,7 @@ static void VKAPI_CALL c_begin_rendering(VkCommandBuffer cb, const VkRenderingIn
     memset(&k, 0, sizeof(k));
     memset(&f, 0, sizeof(f));
     if (ri->flags || ri->viewMask || ri->colorAttachmentCount > MAX_COLORS) {
-        static bool said;
+        static bool said;               /* (once a process: the device's) */
         if (!said) {
             said = true;
             hle_log("xbased-hle-back", "compat: rendering flags %x, view mask %x, %u colours "

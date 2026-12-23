@@ -15,6 +15,11 @@ const char *cfg_data_dir(void) { return "cover_test/"; }
 bool cfg_run(const char *const *args) { (void)args; return false; }
 int nc_arc_key(const char *path, NcGdrom *g, NcArcKey *out) { (void)path; (void)g; (void)out; return 0; }
 bool nc_cci_later_part(const char *name) { (void)name; return false; }
+bool nc_cci_part_name(const char *path, unsigned n, char *out, size_t cap)
+{
+    (void)path, (void)n, (void)out, (void)cap;
+    return false;
+}
 bool nc_fatx_image_name(const char *path) { (void)path; return false; }
 bool nc_fold_attached_image(const char *path, char *out, size_t cap) { (void)path; (void)out; (void)cap; return false; }
 bool nc_fold_xbe_path(const char *path, char *out, size_t cap) { (void)path; (void)out; (void)cap; return false; }
@@ -22,6 +27,8 @@ NcGdrom *nc_gdrom_open(const char *path) { (void)path; return NULL; }
 void nc_gdrom_close(NcGdrom *g) { (void)g; }
 UiTex *ui_texture_rgba(const uint8_t *rgba, int w, int h) { (void)rgba; (void)w; (void)h; return NULL; }
 void ui_texture_free(UiTex *t) { (void)t; }
+float ui_scale(void) { return 1; }
+double ui_time(void) { return 0; }
 void xd_clean_name(const char *path, char *out, size_t n) { snprintf(out, n, "%s", path); }
 void xd_free_game(XdGame *g) { (void)g; }
 bool xd_is_arcade(const XdGame *g) { (void)g; return false; }

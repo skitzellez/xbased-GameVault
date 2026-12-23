@@ -1,0 +1,96 @@
+plugins {
+    id 'com.android.application'
+}
+
+// the repository's folders: this one's parent; SDL3's Java beside it
+// (fetch_deps.sh's deps), libmain.so per ABI where package_android.sh put it
+def repo = rootProject.projectDir.parentFile
+def sdlJava = project.findProperty('xbased.sdlJava') ?: new File(repo.parentFile, 'deps/SDL3/android-project/app/src/main/java').path
+def libs = project.findProperty('xbased.libs') ?: new File(repo.parentFile, 'build/android-libs').path
+// the GPU drivers' hooks (libhook_impl.so, libmain_hook.so: package_android.sh),
+// into the assets: XbasedSetup copies them out, where the linker loads them by path
+def gpuhooks = project.findProperty('xbased.gpuhooks')
+def version = project.findProperty('xbased.version') ?: '0.0.0'
+def parts = version.tokenize('.').collect { it as int }
+
+android {
+    namespace = 'com.crazyriddler.xbased'
+    compileSdk = 36
+    buildToolsVersion = '36.1.0'
+    ndkVersion = '29.0.14206865'
+
+    defaultConfig {
+        applicationId = 'com.crazyriddler.xbased'
+        minSdk = 29
+        targetSdk = 35
+        versionCode = parts[0] * 10000 + parts[1] * 100 + parts[2]
+        versionName = version
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    sourceSets.main {
+        java.srcDirs += [sdlJava]
+        jniLibs.srcDirs = [libs]
+        assets.srcDirs = [layout.buildDirectory.dir('xbased-assets')]
+    }
+
+    // the release's key: its file and passwords in a properties file outside
+    // the repository (xbased.signing=<path>); none, the debug key
+    signingConfigs {
+        release {
+            def p = project.findProperty('xbased.signing')
+            if (p) {
+                def s = new Properties()
+                new File(p).withInputStream { s.load(it) }
+                storeFile = file(s['storeFile'])
+                storePassword = s['storePassword']
+                keyAlias = s['keyAlias']
+                keyPassword = s['keyPassword']
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled = false
+            signingConfig = project.findProperty('xbased.signing') ? signingConfigs.release : signingConfigs.debug
+        }
+        // the dev app (tools/dev/android_dev_pkg.sh, never a release): "xbased dev",
+        // installed beside xbased, libmain.so a dev build (XBASED_DEVCTL), with
+        // its host for the dev tools on the network (src/dev) and the token
+        // they sign in with (xbased.devtoken, kept outside the repository)
+        dev {
+            initWith release
+            applicationIdSuffix = '.dev'
+            signingConfig = signingConfigs.debug
+            resValue 'string', 'devhost_token', (project.findProperty('xbased.devtoken') ?: '')
+        }
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false  // libmain.so stored, 16 KB aligned, loaded from the APK
+        }
+    }
+    lint {
+        abortOnError = false
+    }
+}
+
+// the files xbased reads beside its executable (cfg_exe_dir): the fonts, the
+// mods, the cheats, into the APK's assets (XbasedSetup copies them out); the
+// licenses with them (docs, left in the APK)
+tasks.register('xbasedAssets', Sync) {
+    into layout.buildDirectory.dir('xbased-assets')
+    from(new File(repo, 'native/app/ui/fonts')) { into 'fonts' }
+    from(new File(repo, 'mods')) { into 'mods' }
+    from(new File(repo, 'cheats')) { into 'cheats' }
+    from(repo) { include 'README.md', 'COPYING', 'LICENSE'; into 'docs' }
+    from(new File(repo, 'licenses')) { into 'docs/licenses' }
+    if (gpuhooks) {
+        from(gpuhooks) { include '*.so'; into 'gpuhooks' }
+    }
+}
+preBuild.dependsOn 'xbasedAssets'

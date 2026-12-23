@@ -20,8 +20,6 @@ typedef struct XiReport {
     int resigned;           /* signatures replaced */
     int unsigned_files;     /* files whose signature wasn't found (left as they were) */
     int no_key;             /* titles whose game isn't in the library (left as they were) */
-    bool no_cert;           /* no BIOS key: only the console-locked part could change */
-    char key_why[400];      /* no_cert: why (its boot ROM or BIOS) */
     bool folder;            /* from a folder (xi_start_folder), not xemu's disk */
     bool content;           /* downloads and title updates (xi_start_content) */
     bool mu, mu_out;        /* a memory unit's image brought in (xi_start_mu_import), made (_export) */
@@ -44,10 +42,11 @@ void xi_start_title(const char *toml, const char *hdd, uint32_t title_id, const 
  * menu; up to max, the count) */
 void xi_start_titles(const char *toml, const char *hdd, const uint32_t *ids, int n, const char *disc);
 int xi_disc_titles(const char *disc, uint32_t *ids, int max);
-/* Saves copied from an Xbox or xemu into a folder (its UDATA / TDATA, or
- * title folders), copied in and re-signed with the keys of xemu's files
- * (toml) and, for saves locked to another console, that console's
- * eeprom.bin in the folder. The outcome as xi_take_report's. */
+/* Saves copied from an Xbox, xemu or another xbased into a folder (its
+ * UDATA / TDATA, or title folders), copied in and re-signed: the key of a
+ * BIOS in the folder or xemu's (toml), else the retail one, and for saves
+ * locked to another console, that console's eeprom.bin in the folder. The
+ * outcome as xi_take_report's. */
 void xi_start_folder(const char *folder, const char *toml, const char *hdd);
 /* Downloads and title updates from a folder (E:\TDATA, a title's folder in
  * it or its $c / $u, one download's folder) copied into hdd's

@@ -18,7 +18,7 @@ target_link_libraries(nc_zydis INTERFACE Zydis)
 
 set(NC_XXHASH_DIR "${NC_DEPS}/xxhash")
 
-# The guest's 4 GiB live at host address 0 (core/vm_win.c): the process must
+# The guest's 4 GiB live at host address 0 (core/vm_win.cpp): the process must
 # keep its own allocations above 4 GiB (high-entropy ASLR), and translated
 # code adds no base to guest addresses. Pointer arithmetic on that null base
 # is the core's everyday business: no optimization may assume otherwise.

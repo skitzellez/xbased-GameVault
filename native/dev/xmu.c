@@ -56,7 +56,10 @@ typedef struct Xmu {
     bool read, write;
     uint8_t sense, asc;             /* the last failure, for REQUEST SENSE */
     uint8_t *img;
+    struct Xmu *next;               /* the run's memory units (nc_xmu_end) */
 } Xmu;
+
+static Xmu *g_xmus;
 
 static uint32_t be32(const uint8_t *p)
 {
@@ -291,5 +294,19 @@ NcUsbDev *nc_xmu_new(void)
     m->dev.reset = reset;
     m->dev.opaque = m;
     m->dev.pending_addr = -1;
+    m->next = g_xmus;
+    g_xmus = m;
     return &m->dev;
+}
+
+/* The run ended (ohci.c nc_dev_ohci_end): its memory units and their
+ * images freed */
+void nc_xmu_end(void)
+{
+    while (g_xmus) {
+        Xmu *m = g_xmus;
+        g_xmus = m->next;
+        free(m->img);
+        free(m);
+    }
 }

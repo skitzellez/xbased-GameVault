@@ -3,7 +3,9 @@
  */
 #include <stdio.h>
 #include "native/net/net.h"
+#include "native/core/devenv.h"
 #include "native/core/nc.h"
+#include "native/kernel/kernel.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -39,6 +41,11 @@ static struct {
     NcNetConfig cfg;
     const NcNetBackend *be;
     bool running;
+    bool quit;                          /* nc_net_run_stop: the network thread ends */
+    bool thread_on;                     /* the network thread started (joined at the run's stop) */
+    pthread_t thread;
+    bool stopped;                       /* nc_net_stop done (once a run) */
+    bool cond_made;                     /* rx_cond made by nc_net_start (destroyed at the run's end) */
     pthread_mutex_t lock;               /* both rings */
     pthread_cond_t rx_cond;
     Ring tx, rx;
@@ -48,11 +55,16 @@ static struct {
     uint64_t tx_ms, rx_ms;              /* the last frame sent, received for the NIC's address (nc_net_in_play) */
     char pcap_path[128];                /* pcap=: "" none */
     FILE *pcap;                         /* under lock */
+    bool twin;                          /* nc_net_found_twin: the run's */
 } g_net = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
     .wake_fd = -1,
     .cfg = { .lan_port = 3075, .kai_port = 34523 },
 };
+
+/* the options' defaults, the run's end puts them back (the next run's come
+ * after it, as a new process has them) */
+static const NcNetConfig k_cfg_default = { .lan_port = 3075, .kai_port = 34523 };
 
 static bool ring_init(Ring *r, unsigned n)
 {
@@ -298,6 +310,25 @@ bool nc_net_mac(uint8_t mac[6])
     return memcmp(mac, none, 6) != 0;
 }
 
+void nc_net_found_twin(void)
+{
+    if (__atomic_exchange_n(&g_net.twin, true, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    char p[330];
+    snprintf(p, sizeof(p), "%s/eeprom.renew", nc_io_hdd_root());
+    FILE *f = fopen(p, "wb");
+    if (f) {
+        fclose(f);
+    }
+    nc_log("xbased-native-net", "a new identity for this console the next time it starts (%s)", f ? "asked" : "can't ask");
+}
+
+bool nc_net_twin(void)
+{
+    return __atomic_load_n(&g_net.twin, __ATOMIC_ACQUIRE);
+}
+
 void nc_net_deliver(const uint8_t *frame, size_t len)
 {
     const uint64_t t = now_ms();
@@ -361,10 +392,10 @@ void nc_net_wait_rx(uint64_t timeout_ns)
 static void *net_thread(void *arg)
 {
     const NcNetBackend *be = g_net.be;
-    static Frame f;
+    static Frame f;                     /* (scratch: the one thread's) */
     struct pollfd fds[MAX_FDS];
     time_t last_log = 0;
-    for (;;) {
+    while (!__atomic_load_n(&g_net.quit, __ATOMIC_ACQUIRE)) {
         fds[0] = (struct pollfd){ .fd = g_net.wake_fd, .events = POLLIN };
         int timeout = 1000;
         const int n = be->fill(fds + 1, MAX_FDS - 1, &timeout);
@@ -411,12 +442,74 @@ static void *net_thread(void *arg)
 
 void nc_net_stop(void)
 {
-    static bool s_stopped;
     if (!__atomic_load_n(&g_net.running, __ATOMIC_ACQUIRE) || !g_net.be->stop ||
-        __atomic_exchange_n(&s_stopped, true, __ATOMIC_ACQ_REL)) {
+        __atomic_exchange_n(&g_net.stopped, true, __ATOMIC_ACQ_REL)) {
         return;
     }
     g_net.be->stop();
+}
+
+static void wake(void)
+{
+#ifdef _WIN32
+    nc_eventfd_write(g_net.wake_fd);
+#else
+    const uint64_t one = 1;
+    (void)!write(g_net.wake_fd, &one, sizeof(one));
+#endif
+}
+
+void nc_net_run_stop(void)
+{
+    if (g_net.thread_on) {
+        __atomic_store_n(&g_net.quit, true, __ATOMIC_RELEASE);
+        wake();                         /* out of its poll (a second at most otherwise) */
+        pthread_join(g_net.thread, NULL);
+        g_net.thread_on = false;
+    }
+    nc_net_stop();                      /* kai: the engine lets this run's client go */
+    __atomic_store_n(&g_net.running, false, __ATOMIC_RELEASE);
+    /* the NIC's thread may still wait for a frame (nvnet.c stops it first) */
+    pthread_mutex_lock(&g_net.lock);
+    if (g_net.cond_made) {
+        pthread_cond_broadcast(&g_net.rx_cond);
+    }
+    pthread_mutex_unlock(&g_net.lock);
+}
+
+void nc_net_run_end(void)
+{
+    if (g_net.be && g_net.be->end) {
+        g_net.be->end();                /* its sockets closed, libslirp freed */
+    }
+    if (g_net.wake_fd >= 0) {
+        nc_net_close(g_net.wake_fd);
+    }
+    if (g_net.pcap) {
+        fclose(g_net.pcap);
+    }
+    free(g_net.tx.slot);
+    free(g_net.rx.slot);
+    if (g_net.cond_made) {
+        pthread_cond_destroy(&g_net.rx_cond);
+    }
+    g_net.mode = NC_NET_OFF;
+    g_net.cfg = k_cfg_default;
+    g_net.be = NULL;
+    __atomic_store_n(&g_net.running, false, __ATOMIC_RELEASE);
+    g_net.quit = false;
+    g_net.thread_on = false;
+    g_net.stopped = false;
+    g_net.cond_made = false;
+    memset(&g_net.tx, 0, sizeof(g_net.tx));
+    memset(&g_net.rx, 0, sizeof(g_net.rx));
+    g_net.wake_fd = -1;
+    memset(g_net.mac, 0, sizeof(g_net.mac));
+    g_net.sent = g_net.received = 0;
+    g_net.tx_ms = g_net.rx_ms = 0;
+    g_net.pcap_path[0] = 0;
+    g_net.pcap = NULL;
+    __atomic_store_n(&g_net.twin, false, __ATOMIC_RELEASE);
 }
 
 void nc_net_start(void)
@@ -426,10 +519,13 @@ void nc_net_start(void)
     pthread_condattr_t attr;
     pthread_condattr_init(&attr);
     pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-    pthread_cond_init(&g_net.rx_cond, &attr);
+    if (!g_net.cond_made) {
+        pthread_cond_init(&g_net.rx_cond, &attr);
+        g_net.cond_made = true;
+    }
     pthread_condattr_destroy(&attr);
     /* debug: NC_NET="option option ..." over the front end's */
-    const char *env = getenv("NC_NET");
+    const char *env = nc_devenv("NC_NET");
     if (env) {
         char buf[256];
         snprintf(buf, sizeof(buf), "%s", env);
@@ -456,12 +552,11 @@ void nc_net_start(void)
     }
     g_net.be = be;
     pcap_open();
-    pthread_t t;
-    if (pthread_create(&t, NULL, net_thread, NULL) != 0) {
+    if (pthread_create(&g_net.thread, NULL, net_thread, NULL) != 0) {
         nc_log("xbased-native-net", "%s: no thread: the NIC has no link", be->name);
         return;
     }
-    pthread_detach(t);
+    g_net.thread_on = true;
     __atomic_store_n(&g_net.running, true, __ATOMIC_RELEASE);
     nc_log("xbased-native-net", "%s: started", be->name);
 }

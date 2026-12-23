@@ -38,6 +38,9 @@ static void edit(bool on)
     C.editing = on;
     D.typing = on;
     if (on) {
+#ifdef __ANDROID__
+        dash_phone_keyboard(true);  /* (a finger's: the phone's keyboard) */
+#endif
         SDL_StartTextInput(SDL_GetKeyboardFocus());
     } else {
         SDL_StopTextInput(SDL_GetKeyboardFocus());
@@ -157,7 +160,7 @@ static void hub(LibGame *g, float lx, float ly, float lw, float lh)
     if (list_row(&l, T(S_COVER_FILE), NULL, NULL)) {
         dash_cover_from_file();
     }
-#ifndef XBASED_UWP
+#if !defined(XBASED_UWP) && !defined(__ANDROID__)   /* (a phone: nothing opens a path) */
     const bool open_dir = list_row(&l, T(S_COVER_OPEN_DIR), NULL, NULL);
     if (list_selected(&l)) {
         dash_help(T(S_H_COVER_DIR), HELP_NOW);  /* what goes in it */
@@ -264,7 +267,11 @@ static void online(LibGame *g, float px, float py, float W, float H)
         D.in.pad = in.pad;
     }
     const float lx = C.editing ? px : px + cw + 40, ly = py;
-    const float lw = C.editing ? 560 : W - lx - 70, lh = H - ly - 110;
+    float lw = W - lx - 70, ks = 52;
+    if (C.editing) {
+        dash_osk_fit(lx, 560, 50, &lw, &ks);    /* (the keyboard beside it) */
+    }
+    const float lh = H - ly - 110;
     List l;
     list_begin(&l, lx, ly, lw, lh, 52);
     l.focused = !C.editing && !D.ask;
@@ -304,7 +311,7 @@ static void online(LibGame *g, float px, float py, float W, float H)
     }
     if (C.editing) {
         /* the keyboard beside the names */
-        const float ks = 52, kx = lx + lw + 50;
+        const float kx = lx + lw + 50;
         if (!was_editing) {
             /* started this frame (the search row chosen): the press isn't a key's */
             memset(&in, 0, sizeof(in));

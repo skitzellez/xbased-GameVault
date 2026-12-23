@@ -16,6 +16,9 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <vulkan/vulkan.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 
 HleCpu nc_hle_regs;
 
@@ -24,12 +27,37 @@ static NcVm *g_vm;
 static NcCpu *g_cpu;
 static bool g_flush;
 static unsigned g_flushes;
+static unsigned g_holds;            /* (hle_host_guest_hold) */
+static bool g_hold_on;
+static uint64_t g_hold_c0;
 
 void nc_hle_host_init(NcKernel *k, NcVm *vm, NcCpu *cpu)
 {
     g_k = k;
     g_vm = vm;
     g_cpu = cpu;
+}
+
+/* The run's end (nc_hle_end): nothing of the run's kernel, VM or CPU known
+ * any more, the render scale and anisotropy back to their defaults (the
+ * next game's options set them before its boot, when it has them). The
+ * Vulkan loader and the base path are the process's. */
+static int g_render_scale = 1;   /* nc_hle_set_render_scale */
+static int g_anisotropy;         /* nc_hle_set_anisotropy */
+
+void nc_hle_host_end(void)
+{
+    g_k = NULL;
+    g_vm = NULL;
+    g_cpu = NULL;
+    g_flush = false;
+    g_flushes = 0;
+    g_holds = 0;
+    g_hold_on = false;
+    g_hold_c0 = 0;
+    memset(&nc_hle_regs, 0, sizeof(nc_hle_regs));
+    g_render_scale = 1;     /* (the next game's own options, or none) */
+    g_anisotropy = 0;
 }
 
 /* ---------------------------------------------------------- the guest CPU */
@@ -50,10 +78,6 @@ void hle_host_kick(void)
  * kernel's time does (nc_ke_hold_end), the APU's sample count not (it
  * played on). Within a pause (its work storing into guest memory) a hold
  * has nothing to do. */
-static unsigned g_holds;
-static bool g_hold_on;
-static uint64_t g_hold_c0;
-
 void hle_host_guest_hold(bool on)
 {
     if (!g_cpu || !nc_irq_cpu_thread()) {
@@ -179,7 +203,6 @@ unsigned long long hle_host_mem_limit(void)
 #endif
 }
 
-static int g_render_scale = 1;
 
 void nc_hle_set_render_scale(int scale)
 {
@@ -191,7 +214,6 @@ int hle_host_render_scale(void)
     return g_render_scale;
 }
 
-static int g_anisotropy;
 
 void nc_hle_set_anisotropy(int level)
 {
@@ -208,10 +230,33 @@ int hle_host_anisotropy(void)
 WINBASEAPI HMODULE WINAPI LoadPackagedLibrary(LPCWSTR lpwLibFileName, DWORD Reserved);
 #endif
 
-/* The system driver's entry point. */
+static void *(*g_vk_loader)(void);
+static char g_vk_loader_name[160];
+static bool g_vk_custom;
+static void *g_vk_custom_gipa;
+
+void nc_hle_set_vk_loader(void *(*loader)(void), const char *name)
+{
+    g_vk_loader = loader;
+    snprintf(g_vk_loader_name, sizeof(g_vk_loader_name), "%s", name ? name : "");
+}
+
+/* The driver's entry point: the app's own loader's (a GPU driver of the
+ * user's, nc_hle_set_vk_loader) when it gives one, else the system's. */
 void *hle_host_vk_loader(void)
 {
     static PFN_vkGetInstanceProcAddr gipa;
+    static bool custom_tried;
+    if (g_vk_loader && !custom_tried) {
+        custom_tried = true;
+        g_vk_custom_gipa = g_vk_loader();
+        g_vk_custom = g_vk_custom_gipa != NULL;
+        nc_log("xbased-native", "vk: GPU driver %s %s", g_vk_loader_name,
+               g_vk_custom ? "loaded" : "didn't load: the system's");
+    }
+    if (g_vk_custom) {
+        return g_vk_custom_gipa;
+    }
 #ifdef XBASED_UWP
     /* the Xbox: no Vulkan loader, the package's own driver (Mesa's Dozen,
      * Vulkan on Direct3D 12) called as the loader would, through its ICD
@@ -233,14 +278,55 @@ void *hle_host_vk_loader(void)
         gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(m, "vk_icdGetInstanceProcAddr");
         nc_log("xbased-native", "vk: Dozen (vulkan_dzn.dll), ICD interface %u", ver);
     }
+#elif defined(__APPLE__)
+    /* macOS: MoltenVK in the app (or the one nc_vk_library_path finds),
+     * called as the loader would be; volk's own search doesn't look inside
+     * the app */
+    static bool tried;
+    if (!tried) {
+        tried = true;
+        const char *path = nc_vk_library_path();
+        void *lib = path ? dlopen(path, RTLD_NOW | RTLD_LOCAL) : NULL;
+        gipa = lib ? (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr") : NULL;
+        if (gipa) {
+            nc_log("xbased-native", "vk: %s", path);
+        } else {
+            nc_log("xbased-native", "vk: no MoltenVK (%s): %s", path ? path : "none found", lib ? "no vkGetInstanceProcAddr" : dlerror());
+        }
+    }
 #endif
     /* (desktop: none here, volk finds the system's loader, vulkan-1.dll or libvulkan.so.1) */
     return (void *)gipa;
 }
 
+bool hle_host_vk_custom(void)
+{
+    return g_vk_custom;
+}
+
+void hle_host_vk_custom_failed(void)
+{
+    if (g_vk_custom) {
+        nc_log("xbased-native", "vk: GPU driver %s gave no device: the system's", g_vk_loader_name);
+    }
+    g_vk_custom = false;
+}
+
+/* A lost device stays lost for the process (vkdev.c's flag, every timeline
+ * value reached, the presenter failed): there is no new device to make in
+ * its place. Its reason is kept on purpose for the runs after it
+ * (nc_hle_gpu_lost_why). */
+static char g_gpu_lost[160];
+
 /* The app tells the user and goes back to the library (nc_hle_fatal). */
 void hle_host_gpu_lost(const char *why)
 {
+    snprintf(g_gpu_lost, sizeof(g_gpu_lost), "%s", why && why[0] ? why : "?");
     nc_hle_set_fatal(NC_FATAL_GPU_LOST, why);
+}
+
+const char *nc_hle_gpu_lost_why(void)
+{
+    return g_gpu_lost[0] ? g_gpu_lost : NULL;
 }
 

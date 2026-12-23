@@ -12,6 +12,13 @@
 #define POOL_CHUNK 0x10000u
 
 static NcRange g_first;                 /* the initial range: it stays (nc_pool_give_back) */
+static unsigned g_given_logged;         /* nc_pool_give_back's: the first 4, then powers of two */
+
+void nc_pool_end(void)
+{
+    g_first = (NcRange){0, 0};
+    g_given_logged = 0;
+}
 
 void nc_pool_init(NcKernel *k, uint32_t va, uint32_t len)
 {
@@ -159,8 +166,7 @@ uint32_t nc_pool_give_back(NcKernel *k)
     }
     if (given) {
         k->pool_len -= k->pool_len >= g_first.len + given ? given : 0;
-        static unsigned s_logged;
-        const unsigned n = ++s_logged;
+        const unsigned n = ++g_given_logged;
         if (n <= 4 || !(n & (n - 1))) {
             nc_log("xbased-native", "pool: %u KiB with nothing in them back to RAM (#%u)", given >> 10, n);
         }

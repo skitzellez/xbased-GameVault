@@ -12,7 +12,8 @@
 int hle_tl_init(void (*on_complete)(uint64_t completed));
 VkSemaphore hle_tl_sem(void);
 void hle_tl_signaled(uint64_t value);
-/* Wait for a timeline semaphore's value (the driver's host wait). */
+/* Wait for a timeline semaphore's value: the driver's host wait, or with
+ * no_sem_wait a poll of the counter in userspace (quirks.c). */
 VkResult hle_tl_sem_wait(VkSemaphore sem, uint64_t value, uint64_t timeout_ns);
 
 /* Resolution scale (the surface_scale setting, 1-4, read at DEVICE_CREATE):
@@ -45,8 +46,12 @@ typedef struct HleVkSurf {
      * level / face views (d.parent): one image in GENERAL layout. */
     bool general;
     /* a draw read it as an input attachment (vk/draw.c hle_draw_fb_stages):
-     * passes on it render in RENDERING_LOCAL_READ from then on */
+     * passes on it render in RENDERING_LOCAL_READ from then on (a depth
+     * buffer: an EQUAL pass read it, vk/draw.c hle_draw_zeq) */
     bool local_read;
+    /* a depth buffer whose image can be read as an input attachment (made
+     * while HLE_QUIRK_EQ_DEPTH_STEP was on, vk/surf.c) */
+    bool zin;
     uint32_t nlevels, nfaces;   /* owners: the image's levels and layers */
     uint64_t dirty;            /* owners: subresources rendered since the last read barrier */
     uint32_t rendered_levels;   /* owners: levels 0..n-1 sampled (the highest rendered + 1) */
@@ -87,6 +92,8 @@ void hle_surf_stamp_parked(uint64_t value);
 void hle_surf_reap(uint64_t completed);
 /* Caller guarantees no open recording (back.c flush_idle). */
 void hle_surf_destroy_all(void);
+/* The run's end (render thread, the device idle): the surface table empty */
+void hle_surf_run_end(void);
 /* Recording generation tracking (debug check in destroy_now). */
 void hle_surf_rec_begin(void);
 void hle_surf_rec_end(void);
@@ -119,6 +126,8 @@ const char *hle_zwrite_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, H
                             bool stencil_only);
 const char *hle_zread_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, HleVkSurf *dst,
                            const uint8_t map[4]);
+/* Depth buffer s's depth-aspect view (VK_NULL_HANDLE: none). */
+VkImageView hle_zread_depth_view(HleVkSurf *s);
 /* zread.c: colour surface src (SHADER_READ_ONLY after) at guest resolution
  * into dst (a w x h view of format fmt, COLOR_ATTACHMENT_OPTIMAL), each texel
  * the mean of src's scale x scale pixels for it; outside a pass. NULL = done. */
@@ -162,6 +171,14 @@ int hle_draw_init(void);
 /* Before the render thread starts (hle_back_start): the title's recorded
  * pipelines built (the "Build cached shaders before starting" setting). */
 void hle_draw_prebuild(void);
+/* No run, the app's first screen up: the interpreters built before a game. */
+void hle_draw_warm(void);
+/* A run's title, before its prebuild (hle_back_start): the interpreters and
+ * pipeline options decided again, the title's caches opened. */
+void hle_draw_title(void);
+/* The run's end (render thread, the device idle): the run's pipelines,
+ * programs, textures and copies let go of, the title's caches written. */
+void hle_draw_run_end(void);
 void hle_draw_cmd_state(const HleCmdState *s);
 void hle_draw_cmd_state_part(const HleCmdStatePart *p);
 void hle_draw_cmd_tex(const HleCmdTex *c, VkCommandBuffer cb);
@@ -186,6 +203,9 @@ void hle_draw_slot(unsigned slot);
 /* The command buffer's pipeline / dynamic state is no longer what the draws
  * recorded: a new command buffer, or another pipeline bound into it. */
 void hle_draw_state_lost(void);
+/* A clear inside a pass (vkCmdClearAttachments): set 0 bound again for the
+ * next draw. MoltenVK 1.4.1 and 1.4.2 lose it there (their issue 2872). */
+void hle_draw_set0_lost(void);
 void hle_draw_ff_diag(void);
 /* Retired textures: destroyed once the timeline reaches their last use;
  * parked ones get the value of the submit that closes the recording. */
@@ -213,9 +233,19 @@ void hle_draw_snap_end(void);
 bool hle_draw_loop_ok(const HleCmdDraw *c, uint32_t rt_id);
 void hle_draw_loop_begin(uint32_t rt_id);
 void hle_draw_loop_end(void);
-/* In the open pass: rt's view as input attachment 0 (set 2), after the
- * earlier draws' writes. */
-void hle_draw_fb_bind(VkCommandBuffer cb, HleVkSurf *rt);
+/* Draw c tests depth EQUAL without writing it: HLE_FB_ZEQ24 / ZEQ16
+ * (shader/ff.h) by depth buffer ds_id's step, its fragments in front of the
+ * stored depth discarded by reading it (set 2, binding 1); 0 = not. */
+unsigned hle_draw_zeq(const HleCmdDraw *c, uint32_t ds_id);
+/* The next draw runs without the driver's LRZ (vk/quirks.h HLE_QUIRK_LRZ_CLEAR). */
+bool hle_draw_lrz_off(void);
+/* What the next hle_draw_cmd_draw has bound of that (back.c): the bits, or 0. */
+extern unsigned g_hle_zeq;
+/* In the open pass: rt's view as input attachment 0 and depth view zv as the
+ * depth one (set 2; either may be absent), after the earlier draws' writes
+ * (the depth's: zbar). */
+void hle_draw_fb_bind(VkCommandBuffer cb, HleVkSurf *rt, HleVkSurf *ds, VkImageView zv,
+                      bool zbar);
 extern bool g_hle_fbbar_off;            /* debug (debug.xbased.fbbar=0): no barrier */
 /* debug (debug.xbased.gpucut): 1 (frag) draws scissored to one pixel, 2 (draw)
  * the state recorded and no draw, 3 (pass) neither: the passes alone, 4 (tri)

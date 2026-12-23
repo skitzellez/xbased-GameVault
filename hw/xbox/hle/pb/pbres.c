@@ -13,9 +13,8 @@
 #include "hw/xbox/hle/tex/xg_swizzle.h"
 #include "hw/xbox/hle/vk/back.h"
 #include "hw/xbox/hle/vk/guest_ram.h"
-#ifdef XBASED_DOZEN
 #include "hw/xbox/hle/vk/quirks.h"
-#endif
+#include "native/core/devenv.h"
 
 /* ---- arena ------------------------------------------------------------------- */
 
@@ -33,6 +32,12 @@
  * submission once the one they were tagged with is done; at its command,
  * to the submission it went out in. */
 static uint64_t g_hold = UINT64_MAX, g_hold_made;
+
+void hle_res_end(void)
+{
+    g_hold = UINT64_MAX;
+    g_hold_made = 0;
+}
 
 void hle_draw_arena_hold(bool on)
 {
@@ -334,7 +339,7 @@ static bool yuv_define(uint32_t id, const uint32_t h5[5], const HleResDesc *d)
     }
     yuv_convert(src, pitch, d->w, d->h, d->fmt == HLE_XFMT_UYVY, dst);
 #endif
-    static unsigned s_logged;
+    HLE_RUN_STATIC(unsigned, s_logged, 0)
     if (s_logged++ < 4) {               /* movies: when their frames start converting */
         hle_log("xbased-hle-front", "YUV texture %u: %ux%u %s converted (#%u of 4 logged)", id,
                 d->w, d->h, d->fmt == HLE_XFMT_UYVY ? "UYVY" : "YUY2", s_logged);
@@ -349,10 +354,8 @@ static bool yuv_define(uint32_t id, const uint32_t h5[5], const HleResDesc *d)
     c->faces = 1;
     c->arena_off = off;
 #ifdef XBASED_DOZEN
-    c->arena_len = padded;
     c->row_align = pad ? 256 : 0;
 #else
-    c->arena_len = total;
 #endif
     return true;
 }
@@ -364,7 +367,7 @@ static bool tex_desc(const uint32_t h5[5], HleResDesc *dp, HleResInfo *rip)
     HleResDesc d;
     HleResInfo ri;
     if (!hle_res_from_header(h5[0], h5[3], h5[4], &d) || !hle_res_info(&d, &ri)) {
-        static unsigned s_logged;
+        HLE_RUN_STATIC(unsigned, s_logged, 0)
         if (s_logged++ < 8) {
             hle_log("xbased-hle-front", "texture header not understood: %08x %08x %08x %08x "
                     "%08x (not bound; first 8 logged)", h5[0], h5[1], h5[2], h5[3], h5[4]);
@@ -373,7 +376,7 @@ static bool tex_desc(const uint32_t h5[5], HleResDesc *dp, HleResInfo *rip)
     }
     if (d.kind != HLE_RK_TEXTURE && d.kind != HLE_RK_CUBE && d.kind != HLE_RK_SURFACE &&
         d.kind != HLE_RK_VOLUME) {
-        static uint32_t s_kinds;
+        HLE_RUN_STATIC(uint32_t, s_kinds, 0)
         if (!(s_kinds & (1u << (d.kind & 31)))) {
             s_kinds |= 1u << (d.kind & 31);
             hle_log("xbased-hle-front", "texture kind %u not bound (%08x %08x %08x %08x %08x)",
@@ -398,7 +401,7 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
     bool p8 = d.fmt == HLE_XFMT_P8;
     if (!fi || (fi->flags & (HLE_FI_YUV | HLE_FI_DEPTH)) || (p8 && !npal)) {
         /* YUV / depth textures, P8 without a palette */
-        static uint32_t s_seen[8];
+        HLE_RUN_ARRAY(uint32_t, s_seen, [8])
         for (unsigned i = 0; i < 8; i++) {
             if (s_seen[i] == d.fmt + 1) {
                 break;
@@ -445,7 +448,7 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
         dxt1_holds_dxt3(src, d.w, d.h, depth)) {
         vfmt = HLE_XFMT_DXT3;
         depth /= 2;
-        static unsigned s_logged;
+        HLE_RUN_STATIC(unsigned, s_logged, 0)
         if (s_logged++ < 8) {
             hle_log("xbased-hle-front", "texture %u: a %ux%ux%u DXT1 volume of DXT3 blocks, read as %ux%ux%u DXT3",
                     id, d.w, d.h, depth * 2, d.w, d.h, depth);
@@ -631,13 +634,13 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
         }
     }
     {   /* debug: XBASED_HLE_TEXDUMP=<id>, that texture's linear texels once */
-        static int64_t want = -2;
+        HLE_RUN_STATIC(int64_t, want, -2)
         if (want == -2) {
-            const char *e = getenv("XBASED_HLE_TEXDUMP");
+            const char *e = nc_devenv("XBASED_HLE_TEXDUMP");
             want = e ? atoll(e) : -1;
         }
         {   /* on demand: a new value of debug.xbased.texdump=<id>, its next upload */
-            static HleProp prop;
+            HLE_RUN_STATIC(HleProp, prop, {0})
             char v[NC_PROP_VALUE_MAX];
             if (hle_prop_new(&prop, "debug.xbased.texdump", v) && atoll(v) > 0) {
                 want = atoll(v);
@@ -672,10 +675,8 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
     c->faces = faces;
     c->arena_off = off;
 #ifdef XBASED_DOZEN
-    c->arena_len = padded;
     c->row_align = pad ? 256 : 0;
 #else
-    c->arena_len = total;
 #endif
     return true;
 }
@@ -748,7 +749,6 @@ uint32_t hle_draw_prim_topology(uint32_t pt)
     case PT_TRIANGLESTRIP:
     case PT_QUADSTRIP:     return VT_TRI_STRIP;    /* same vertex order */
     case PT_TRIANGLEFAN:
-#ifdef XBASED_DOZEN
     case PT_POLYGON:       return hle_quirk(HLE_QUIRK_FAN_LISTS) ? VT_TRIS : VT_TRI_FAN;
     default:               return VT_TRIS;         /* lists; quads become triangles */
     }
@@ -764,12 +764,6 @@ bool hle_draw_prim_converted(uint32_t pt)
     return pt == PT_QUADLIST || pt == PT_LINELOOP || pt == PT_QUADLIST_EDGES ||
            pt == PT_QUADSTRIP_EDGES || fan_list(pt);
 }
-#else
-    case PT_POLYGON:       return VT_TRI_FAN;
-    default:               return VT_TRIS;         /* lists; quads become triangles */
-    }
-}
-#endif
 
 uint32_t hle_draw_prim_count(uint32_t pt, uint32_t n)
 {
@@ -785,11 +779,9 @@ uint32_t hle_draw_prim_count(uint32_t pt, uint32_t n)
     if (pt == PT_QUADSTRIP_EDGES) {
         return n >= 4 ? (n / 2 - 1) * 8 : 0;
     }
-#ifdef XBASED_DOZEN
     if (fan_list(pt)) {
         return n >= 3 ? (n - 2) * 3 : 0;
     }
-#endif
     return n;
 }
 
@@ -814,7 +806,6 @@ void hle_draw_prim_indices(uint32_t pt, const uint16_t *in, uint32_t n, uint32_t
                 *out++ = IN(v[(e + 1) & 3]);
             }
         }
-#ifdef XBASED_DOZEN
         return;
     }
     if (fan_list(pt)) {
@@ -823,7 +814,6 @@ void hle_draw_prim_indices(uint32_t pt, const uint16_t *in, uint32_t n, uint32_t
         for (uint32_t i = 0; i + 2 < n; i++) {
             *out++ = IN(i + 1); *out++ = IN(i + 2); *out++ = IN(0);
         }
-#endif
         return;
     }
     for (uint32_t i = 0; i < n; i++) {

@@ -46,6 +46,7 @@ void freeifaddrs(struct ifaddrs *list);
 
 int nc_sock_close(SOCKET s);
 int nc_sock_nonblock(SOCKET s);
+int nc_sock_udp_quiet(SOCKET s);
 int nc_sock_errno(void);
 #ifdef __cplusplus
 }

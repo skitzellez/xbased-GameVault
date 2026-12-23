@@ -28,10 +28,10 @@ typedef void (*emu_func_t)(dsp_core_t* dsp);
 static void emu_undefined(dsp_core_t* dsp)
 {
     /* xbased: the PC stays, so a frame meets it again and again: logged once */
-    static bool said;
+    static unsigned said;
     dsp->cur_inst_len = 0;
-    if (!__atomic_exchange_n(&said, true, __ATOMIC_RELAXED)) {
-        nc_log("xbased-apu", "dsp: 0x%04x: 0x%06x illegal instruction (logged once)",
+    if (apu_once(&said)) {
+        nc_log("xbased-apu", "dsp: 0x%04x: 0x%06x illegal instruction (logged once a run)",
                dsp->pc, dsp->cur_inst);
     }
     /* Add some artificial CPU cycles to avoid being stuck in an infinite loop */
@@ -48,11 +48,11 @@ static void emu_undefined(dsp_core_t* dsp)
 #define DSP_SR_SM_BIT (1u << 20)
 static void emu_sr_note(dsp_core_t* dsp, uint32_t value)
 {
-    static bool said;
+    static unsigned said;
     dsp->sr_ext = value & 0xff0000;
-    if ((value & 0x234000) && !__atomic_exchange_n(&said, true, __ATOMIC_RELAXED)) {
+    if ((value & 0x234000) && apu_once(&said)) {
         nc_log("xbased-apu", "dsp: 0x%04x: SR written with %06x, its DM/FV/SA/RM mode bits aren't "
-               "emulated (logged once)", dsp->pc, value);
+               "emulated (logged once a run)", dsp->pc, value);
     }
 }
 

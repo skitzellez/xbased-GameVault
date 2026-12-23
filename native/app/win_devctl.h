@@ -49,6 +49,13 @@ void nc_devctl_init(const char *data_dir, NcCore *core);
 /* Each pass of the window's loop: the window thread's commands; *paused is
  * the loop's own (the hotkey's), kept in step */
 void nc_devctl_tick(bool *paused, bool minimized);
+/* A game's run up (live), or about to end: between runs no command reads
+ * its memory or threads, and its watches, frozen values, pause and step
+ * are gone */
+void nc_devctl_run(bool live);
+/* Each pass of the dashboard's loop (no game): its window commands (a
+ * picture, "act quit"); those of a game's answer that none runs */
+void nc_devctl_idle(void);
 /* (win_main.c) the "mouse" command's: held 1 or 0 (-1 as it is), its move
  * and buttons, as a held mouse's */
 void nc_win_dev_mouse(float dx, float dy, uint32_t buttons, int held);

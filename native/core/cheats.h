@@ -41,7 +41,7 @@ const char *nc_cheat_name(int index);
 uint64_t nc_cheat_misses(int index);
 /* Runs every cheat that is on: returns the bytes written. */
 unsigned nc_cheats_run(const NcCheatMem *m);
-/* No cheats (the host tests). */
+/* No cheats: the host tests, and the run's end (nc_mods_end). */
 void nc_cheats_reset(void);
 
 #ifdef __cplusplus

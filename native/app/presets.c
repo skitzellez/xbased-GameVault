@@ -155,9 +155,9 @@ int nc_presets_beam_fit(float hz, float console_hz)
         return 0;
     }
     const int k = (int)(hz / console_hz + 0.5f);
-    /* 2 to 4 refreshes a frame within 1 %: what the emulated vblank keeps to
-     * (nv2a.c place_vblank) */
-    if (k < 2 || k > 4 || fabsf(hz - console_hz * (float)k) > 0.01f * console_hz * (float)k) {
+    /* 2 to 8 refreshes a frame within 1 %: what the emulated vblank keeps to
+     * with the beam simulator on (nv2a.c place_vblank, win_main.c presets_apply) */
+    if (k < 2 || k > 8 || fabsf(hz - console_hz * (float)k) > 0.01f * console_hz * (float)k) {
         return 0;
     }
     return k;

@@ -1,6 +1,6 @@
 /*
  * xbased native core — the guest CPU (the x86-32 to x86-64 translator,
- * cpu/cpu_x86.cpp).
+ * cpu/cpu_x86.cpp; or the portable interpreter, cpu/interp).
  *
  * C interface to it for the rest of the core. One CPU runs the guest;
  * privileged and system instructions come back through a system-op callback,
@@ -55,6 +55,15 @@ enum NcSysOp {
     /* Not an instruction: EIP is a hooked address (NcCpuConfig.hook_query)
      * about to run, size 0. To run it instead, nc_frame_bypass_hook. */
     NC_SYSOP_HOOK,
+    /* A DIV / IDIV's divide error (#DE) from a back end that divides in
+     * software (the host faults for it in the x86-64 translator): a zero
+     * divisor, or a quotient too big for its register. EIP is the
+     * instruction, size its length. */
+    NC_SYSOP_DIVIDE_ZERO,
+    NC_SYSOP_DIVIDE_OVERFLOW,
+    /* Not an instruction: EIP begins a spin-wait (cpu/spin.h, with
+     * NcCpuConfig.spin_waits), size 0. To run it, nc_frame_bypass_hook. */
+    NC_SYSOP_SPIN,
 };
 
 typedef struct NcCpu NcCpu;
@@ -118,11 +127,33 @@ typedef struct NcCpuConfig {
     uint16_t idt_limit;
     uint32_t gdt_base; /* what SGDT reports */
     uint16_t gdt_limit;
+    bool spin_waits;   /* spin-waits leave with NC_SYSOP_SPIN each pass */
+#if defined(__aarch64__)
+    /* host pages over 4 KiB: per guest page, the address of its view in the
+     * contiguous window when its host page isn't one block of RAM (vm.c
+     * nc_vm_grp_win), 0 for the rest; NULL with 4 KiB host pages */
+    const uint32_t *grp_win;
+    bool grp_check_all;     /* every block made so (tests/native/cpu/a64diff.cpp -w) */
+#endif
 } NcCpuConfig;
+
+#if defined(__aarch64__)
+/* A guest access the host made for code at host_pc (a host page that isn't
+ * one block of RAM, vm.c): the block it came from is made again with its
+ * accesses through the window table once it takes them often. */
+void nc_cpu_grp_slow(NcCpu *cpu, uintptr_t host_pc);
+#endif
 
 /* Creates the JIT and its one host thread state: flat segments, FS at
  * fs_base (the KPCR, shared by all guest threads). */
 NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base);
+/* The run's end (core.c nc_core_end): everything nc_cpu_create made goes
+ * (translations, the code buffer, the frame, a profile still sampling) and
+ * the back end's statics are as a fresh process has them, so that the next
+ * nc_cpu_create starts over. The CPU's thread has returned from nc_cpu_run
+ * and nothing calls into the CPU any more (no interrupt requests, no
+ * invalidations: devices and the HLE stopped). NULL: nothing. */
+void nc_cpu_destroy(NcCpu *cpu);
 
 /* A new guest thread's initial state: the JIT's reset state (EFLAGS 0x202,
  * default x87 control word and MXCSR) at eip with esp. */

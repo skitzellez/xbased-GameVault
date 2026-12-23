@@ -35,7 +35,9 @@ int nc_sock_close(unsigned long long s);
 int nc_sock_nonblock(unsigned long long s);
 int nc_sock_errno(void);
 int nc_sock_poll(void *fds, unsigned long n, int timeout);
+int nc_sock_udp_quiet(unsigned long long s);
 #define nc_net_poll(fds, n, timeout) nc_sock_poll(fds, n, timeout)
+#define nc_net_udp_quiet(fd) nc_sock_udp_quiet((unsigned long long)(fd))
 #define nc_net_errno() nc_sock_errno()
 #define nc_net_close(fd) nc_sock_close((unsigned long long)(fd))
 #define nc_net_nonblock(fd) nc_sock_nonblock((unsigned long long)(fd))
@@ -46,6 +48,7 @@ int nc_sock_poll(void *fds, unsigned long n, int timeout);
 #define nc_net_poll(fds, n, timeout) poll(fds, n, timeout)
 #define nc_net_close(fd) close(fd)
 #define nc_net_nonblock(fd) ((void)(fd))
+#define nc_net_udp_quiet(fd) ((void)(fd))
 #endif
 
 #ifdef __cplusplus
@@ -84,6 +87,14 @@ bool nc_net_in_play(void);
  * neither atexit's handlers nor the network thread's last turn): the backend
  * says goodbye to the far end, once. */
 void nc_net_stop(void);
+/* A run ending in the process (native/dev nc_dev_stop, after the NIC's
+ * thread): the network thread ends and is joined, the backend says goodbye
+ * (nc_net_stop), the link goes down. nc_net_run_end (nc_dev_end): the
+ * backend's sockets closed and its memory freed, the queues too, the options
+ * back at their defaults; nc_net_option and nc_net_start then work as in a
+ * new process. */
+void nc_net_run_stop(void);
+void nc_net_run_end(void);
 
 /* The NIC: a frame to send (copied; dropped when the queue is full). */
 void nc_net_send(const uint8_t *frame, size_t len);
@@ -91,6 +102,12 @@ void nc_net_send(const uint8_t *frame, size_t len);
  * nc_net_mac: it, copied to mac; false while the guest hasn't set one. */
 void nc_net_set_mac(const uint8_t mac[6]);
 bool nc_net_mac(uint8_t mac[6]);
+/* The backend: another console on the network has this one's MAC (its EEPROM
+ * copied with the folder or the hard disk). The next boot gives this one an
+ * identity of its own (<hdd>/eeprom.renew, kernel/ex.c); nc_net_twin true
+ * for the run, for the app's notice. */
+void nc_net_found_twin(void);
+bool nc_net_twin(void);
 /* The NIC's thread: the oldest frame received, copied to buf (cap bytes);
  * its length, 0 when none. nc_net_peek gives the next one's length without
  * taking it (a frame the guest has no buffer for yet stays queued). */
@@ -115,6 +132,9 @@ typedef struct NcNetBackend {
     void (*poll)(struct pollfd *fds, int n);
     /* the process ending, on its thread (nc_net_stop; NULL: nothing to say) */
     void (*stop)(void);
+    /* the run ended, the network thread gone: its sockets closed, its state
+     * as before init (nc_net_run_end) */
+    void (*end)(void);
 } NcNetBackend;
 
 extern const NcNetBackend nc_net_nat, nc_net_lan, nc_net_kai;

@@ -4,7 +4,9 @@
  * READBACK with the front end's timeline value.
  */
 #include "hw/xbox/hle/base.h"
+#include "native/core/devenv.h"
 #include "native/core/props.h"
+#include "native/core/waitline.h"
 
 #include "hw/xbox/hle/hle.h"
 #include "hw/xbox/hle/prop.h"
@@ -23,6 +25,8 @@
 #include "hw/xbox/hle/vk/display.h"
 #include "hw/xbox/hle/vk/guest_ram.h"
 #include "hw/xbox/hle/vk/quirks.h"
+#include "hw/xbox/hle/vk/swapchain.h"
+#include "native/core/debugopts.h"
 
 #define T (g_hvk.t)
 
@@ -42,6 +46,8 @@ static struct {
     bool recording;
     uint32_t rt, ds;
     bool pass_open;
+    uint64_t zeq_wgen;          /* the depth buffer's wgen at the open pass's last
+                                   depth read barrier (hle_draw_zeq); 0 none yet */
     /* the open pass renders the target in its feedback loop layout (pass_loop);
      * something was drawn or cleared in it (pass_used); the next pass opened
      * for a draw sampling its target (want_loop: hle_draw_loop_begin) */
@@ -51,9 +57,13 @@ static struct {
     VkClearColorValue pend_color;
     float pend_z;
     HleCmdViewport vp;
-    uint32_t disp_w, disp_h, present_id;
+    uint32_t present_id;
     bool warned_partial;
     HleBackStats st;
+    /* runs (hle_back_start, hle_back_run_stop / _end) */
+    int init_err;                       /* a failed hle_back_init's answer, kept (the host's) */
+    bool title_on;                      /* the run's title set up (hle_back_start) */
+    HleSem ended;                       /* a run's end handled (HLE_OP_RUN_END) */
 } g_back;
 
 /* ---- visibility tests (occlusion queries) --------------------------------------
@@ -83,7 +93,7 @@ static struct {
                                                    0: none yet) */
     uint64_t reaped;                            /* the completed value vis_reap last read up to */
     uint32_t blk_first, blk_n;                  /* the slots the open recording reset at its start */
-    uint64_t ring_waits, ring_lost;             /* slots waited for, parts not counted */
+    uint64_t ring_lost;                         /* parts not counted */
     bool active;                                /* a test is open */
     int32_t in_pass;                            /* its query in the open pass, -1 none */
     uint32_t parts[VIS_MAX_PARTS], nparts;
@@ -189,7 +199,6 @@ static void vis_draw(VkCommandBuffer cb)
     if (last) {
         /* a slot used before: its query run by the GPU, and read, before it is reset */
         if (last > hle_tl_completed()) {
-            g_vis.ring_waits++;
             hle_tl_wait(last);
         }
         if (last > g_vis.reaped) {
@@ -306,8 +315,12 @@ static void vis_reap(uint64_t completed)
              * reports every test fully visible; XBASED_HLE_VISLOG=<n> (or a new
              * debug.xbased.vislog=<n>) logs the next n results */
             if (g_vis_dbg.all < 0) {
-                g_vis_dbg.all = getenv("XBASED_HLE_VISALL") != NULL;
-                const char *e = getenv("XBASED_HLE_VISLOG");
+                g_vis_dbg.all = nc_devenv("XBASED_HLE_VISALL") != NULL ||
+                                nc_debug_on("visible", nc_debug_get("visible"));   /* (#794) */
+                if (g_vis_dbg.all) {
+                    hle_log("xbased-hle-back", "visibility tests: every one passes (debug)");
+                }
+                const char *e = nc_devenv("XBASED_HLE_VISLOG");
                 g_vis_dbg.nlog = e ? atoi(e) : 0;
             }
             if (g_vis_dbg.nlog > 0) {
@@ -396,7 +409,8 @@ static void gput_collect(unsigned slot)
 
 static void gput_begin(VkCommandBuffer cb, unsigned slot)
 {
-    if (!(g_hle_prof_on || __atomic_load_n(&g_gput_watch, __ATOMIC_RELAXED)) || g_gput.failed) {
+    if (!(g_hle_prof_on || __atomic_load_n(&g_gput_watch, __ATOMIC_RELAXED)) || g_gput.failed ||
+        hle_quirk(HLE_QUIRK_NO_TIMESTAMPS)) {
         return;
     }
     if (!g_gput.pool) {
@@ -430,7 +444,8 @@ void hle_back_gpu_time_watch(bool on)
 bool hle_back_gpu_time(uint64_t *ns)
 {
     *ns = __atomic_load_n(&g_gput_total, __ATOMIC_RELAXED);
-    return hle_vk_ready() && !g_gput.failed;
+    /* (timestamps that never resolve, quirks.h: none to give) */
+    return hle_vk_ready() && !g_gput.failed && !hle_quirk(HLE_QUIRK_NO_TIMESTAMPS);
 }
 
 const char *hle_back_gpu_name(void)
@@ -484,7 +499,7 @@ static struct {
 static void pt_slot_begin(VkCommandBuffer cb, unsigned slot)
 {
     g_pt.n[slot] = 0;
-    if (!g_hle_prof_on || g_pt.failed) {
+    if (!g_hle_prof_on || g_pt.failed || hle_quirk(HLE_QUIRK_NO_TIMESTAMPS)) {
         return;
     }
     if (!g_pt.pool) {
@@ -596,7 +611,7 @@ static void pt_collect(unsigned slot)
                     (double)s->draws / s->n, (double)s->verts / s->n, (double)s->fb / s->n,
                     (double)s->pipes / s->n);
         }
-        static uint64_t prev[PE_N];
+        HLE_RUN_ARRAY(uint64_t, prev, [PE_N])
         char line[256];
         int len = snprintf(line, sizeof(line), "passes ended per s, by why:");
         for (unsigned i = 0; i < PE_N && len > 0 && (size_t)len < sizeof(line); i++) {
@@ -670,7 +685,9 @@ static VkClearColorValue color_of(uint32_t argb)
  * one (the draw merge count, hle_draw_ff_diag). */
 uint64_t hle_back_breaks;
 
-static bool open_pass(void)
+/* lrz_off: the pass's first draw runs without the driver's LRZ
+ * (hle_draw_lrz_off; true when not known) */
+static bool open_pass(bool lrz_off)
 {
     hle_back_breaks++;
     HleVkSurf *rt = hle_surf_get(g_back.rt), *ds = hle_surf_get(g_back.ds);
@@ -694,8 +711,9 @@ static bool open_pass(void)
     uint32_t w = rt ? rt->w : ds->w, h = rt ? rt->h : ds->h;
     if (rt) {
         /* nothing written yet and no clear: zeros, not the image's undefined
-         * contents (what an attachment compressor left) */
-        const bool cfresh = rt->layout == VK_IMAGE_LAYOUT_UNDEFINED && !(pf & HLE_CLEAR_TARGET);
+         * contents (what an attachment compressor left; quirks.h) */
+        const bool cfresh = rt->layout == VK_IMAGE_LAYOUT_UNDEFINED && !(pf & HLE_CLEAR_TARGET) &&
+                            hle_quirk(HLE_QUIRK_FRESH_CLEAR);
         hle_surf_transition(cb, rt, g_back.want_loop ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT :
                                     rt->local_read ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR
                                                    : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -707,6 +725,7 @@ static bool open_pass(void)
         ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         ca.clearValue.color = cfresh ? (VkClearColorValue){ .float32 = { 0 } } : g_back.pend_color;
     }
+    VkImageAspectFlags in_pass_clear = 0;   /* HLE_QUIRK_DS_SAME_LOAD */
     bool stencil = ds && (ds->aspect & VK_IMAGE_ASPECT_STENCIL_BIT);
     if (ds) {
         w = MIN(w, ds->w);
@@ -729,7 +748,24 @@ static bool open_pass(void)
             }
             pf |= HLE_CLEAR_ZBUFFER | (stencil ? HLE_CLEAR_STENCIL : 0);
         }
-        hle_surf_transition(cb, ds, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        hle_surf_transition(cb, ds, ds->local_read ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR
+                                                   : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        /* A pass clearing depth that opens on a draw without LRZ: an empty
+         * pass of one pixel clears it first, and its end stores the driver's
+         * cleared LRZ state, which the pass falls back to (quirks.h). */
+        if ((pf & HLE_CLEAR_ZBUFFER) && lrz_off && hle_quirk(HLE_QUIRK_LRZ_CLEAR)) {
+            VkRenderingAttachmentInfo za = {
+                .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = ds->view,
+                .imageLayout = ds->layout, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                .clearValue.depthStencil.depth = g_back.pend_z };
+            VkRenderingInfo zi = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                                   .renderArea = { { 0, 0 }, { 1, 1 } }, .layerCount = 1,
+                                   .pDepthAttachment = &za };
+            T.vkCmdBeginRendering(cb, &zi);
+            T.vkCmdEndRendering(cb);
+            hle_img_barrier(cb, ds->img, ds->aspect, ds->layout, ds->layout);
+        }
         if (title_pf & (HLE_CLEAR_ZBUFFER | HLE_CLEAR_STENCIL)) {
             hle_surf_written(ds);       /* else its draws say (draw.c), when they write it */
         }
@@ -743,6 +779,12 @@ static bool open_pass(void)
         sa = da;
         sa.loadOp = (pf & HLE_CLEAR_STENCIL) ? VK_ATTACHMENT_LOAD_OP_CLEAR
                                              : VK_ATTACHMENT_LOAD_OP_LOAD;
+        if (stencil && da.loadOp != sa.loadOp && hle_quirk(HLE_QUIRK_DS_SAME_LOAD)) {
+            /* both loaded, the cleared aspect cleared once the pass begins */
+            in_pass_clear = da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                                                     : VK_IMAGE_ASPECT_STENCIL_BIT;
+            da.loadOp = sa.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        }
     }
     VkRenderingInfo ri = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
@@ -751,7 +793,15 @@ static bool open_pass(void)
         .pDepthAttachment = ds ? &da : NULL, .pStencilAttachment = stencil ? &sa : NULL };
     pt_pass_begin(cb, w, h, rt ? (int)rt->fmt : -1, ds != NULL, pf);
     T.vkCmdBeginRendering(cb, &ri);
+    if (in_pass_clear) {
+        VkClearAttachment za = { .aspectMask = in_pass_clear,
+                                 .clearValue.depthStencil = { g_back.pend_z, g_back.pend_s } };
+        VkClearRect zr = { .rect = ri.renderArea, .baseArrayLayer = 0, .layerCount = 1 };
+        T.vkCmdClearAttachments(cb, 1, &za, 1, &zr);
+        hle_draw_set0_lost();
+    }
     g_back.pass_open = true;
+    g_back.zeq_wgen = 0;
     g_back.pass_loop = rt && g_back.want_loop && rt->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
     g_back.pass_used = false;
     g_back.pend_clear = false;
@@ -787,14 +837,13 @@ static void close_pass_why(unsigned why)
 {
     hle_back_breaks++;
     if (!g_back.pass_open && g_back.pend_clear) {
-        open_pass();                          /* clear-only pass: loadOp=CLEAR */
+        open_pass(false);                     /* clear-only pass: loadOp=CLEAR */
     }
     if (g_back.pass_open) {
         vis_pass_end(g_back.fr[g_back.cur].cb);
         T.vkCmdEndRendering(g_back.fr[g_back.cur].cb);
         pt_pass_end(g_back.fr[g_back.cur].cb);
         g_back.pass_open = false;
-        g_back.st.passes++;
         g_pe[why]++;
     }
 }
@@ -813,7 +862,6 @@ static struct {
     uint64_t value;
     unsigned n;
     int64_t since;
-    uint64_t merged;
     /* a guest blocked on the timeline (hle_back_urgent): a pending boundary
      * goes out at once, not after the ring has stayed dry (ring_wait_brief).
      * Conker's level loads fence and block ~2100 times in a row: the brief
@@ -832,7 +880,6 @@ static void pend_flush(void)
 {
     hle_atomic_set(&g_pend.urgent, 0);
     if (g_pend.n) {
-        g_pend.merged += g_pend.n - 1;
         g_pend.n = 0;
         submit(g_pend.value);
     }
@@ -864,8 +911,7 @@ static inline void pend_age_check(void)
 static void submit(uint64_t value)
 {
     if (g_pend.n && value >= g_pend.value) {
-        g_pend.merged += g_pend.n;      /* this submit signals past them */
-        g_pend.n = 0;
+        g_pend.n = 0;                   /* this submit signals past them */
     }
     close_pass_why(PE_SUBMIT);
     HleFrame *f = &g_back.fr[g_back.cur];
@@ -960,15 +1006,10 @@ static void cmd_device(const HleCmdDevice *c, bool reset)
         hle_surf_destroy_all();
     }
     g_hle_rscale = scale;
-    for (uint32_t i = 0; i < c->nsurf && i < HLE_CMD_MAX_SURF; i++) {
-        hle_surf_define(&c->surf[i]);
-    }
-    g_back.disp_w = c->disp_w;
-    g_back.disp_h = c->disp_h;
     g_back.present_id = c->present_id;
     hle_disp_init(c->disp_w * scale, c->disp_h * scale);
-    hle_log("xbased-hle-back", "DEVICE_%s %ux%u surfaces=%u present=%u scale=%u",
-            reset ? "RESET" : "CREATE", c->disp_w, c->disp_h, c->nsurf, c->present_id,
+    hle_log("xbased-hle-back", "DEVICE_%s %ux%u present=%u scale=%u",
+            reset ? "RESET" : "CREATE", c->disp_w, c->disp_h, c->present_id,
             scale);
 }
 
@@ -1103,7 +1144,7 @@ static void rtd_poll(void)
         return;
     }
     g_rtd.poll = g_back.st.swaps + 11;  /* odd: either frame parity */
-    static HleProp prop;
+    HLE_RUN_STATIC(HleProp, prop, {0})
     char v[NC_PROP_VALUE_MAX];
     if (hle_prop_new(&prop, "debug.xbased.rtdump", v)) {
         g_rtd.next = true;
@@ -1117,10 +1158,11 @@ static void rtd_poll(void)
  * be timed to (it is polled every 11 swaps) */
 static bool rtd_range(void)
 {
-    static int on = -1;
-    static uint64_t first, last;
+    HLE_RUN_STATIC(int, on, -1)
+    HLE_RUN_STATIC(uint64_t, first, 0)
+    HLE_RUN_STATIC(uint64_t, last, 0)
     if (on < 0) {
-        const char *e = getenv("XBASED_HLE_RTDUMP_SWAPS");
+        const char *e = nc_devenv("XBASED_HLE_RTDUMP_SWAPS");
         char *end = NULL;
         first = e ? strtoull(e, &end, 10) : 0;
         last = end && *end == '-' ? strtoull(end + 1, &end, 10) : first;
@@ -1264,7 +1306,7 @@ static void pix_poll(void)
         return;
     }
     g_pix.poll = g_back.st.swaps + 3;    /* odd: either frame parity */
-    static HleProp prop;
+    HLE_RUN_STATIC(HleProp, prop, {0})
     char v[NC_PROP_VALUE_MAX];
     if (hle_prop_new(&prop, "debug.xbased.pixhist", v)) {
         unsigned x = 0, y = 0, id = 0;
@@ -1409,10 +1451,9 @@ static void pix_write(uint64_t value)
                     known ? last_c[s] : 0, col, known ? last_d[s] : 0, dep,
                     known ? last_st[s] : 0, stn);
             if (!r->kind) {
-                fprintf(f, " | vsh %016llx%s count %u prim %u fvf %x tex %u,%u,%u,%u "
-                        "nbind %u", (unsigned long long)r->c.vsh, r->c.dbg ? " RUN" : "",
-                        r->c.count, r->c.prim, r->c.fvf, r->c.tex[0], r->c.tex[1], r->c.tex[2],
-                        r->c.tex[3], r->c.nbind);
+                fprintf(f, " | vsh %016llx count %u prim %u tex %u,%u,%u,%u nbind %u",
+                        (unsigned long long)r->c.vsh, r->c.count, r->c.prim, r->c.tex[0], r->c.tex[1],
+                        r->c.tex[2], r->c.tex[3], r->c.nbind);
                 for (uint32_t b = 0; b < r->c.nbind && b < HLE_DRAW_MAX_BIND; b++) {
                     fprintf(f, " a%08x/%u", r->c.bind_off[b], r->c.bind_stride[b]);
                 }
@@ -1674,7 +1715,7 @@ static void cmd_clear(const HleCmdClear *c)
     if ((flags & HLE_CLEAR_TARGET) && (flags & HLE_CLEAR_TARGET) != HLE_CLEAR_TARGET) {
         /* a channel subset: drawn through the write mask, the rest as usual */
         uint32_t rest = flags & ~HLE_CLEAR_TARGET;
-        if (!g_back.pass_open && !open_pass()) {
+        if (!g_back.pass_open && !open_pass(true)) {
             return;
         }
         g_back.pass_used = true;
@@ -1694,8 +1735,8 @@ static void cmd_clear(const HleCmdClear *c)
         }
     }
     g_back.st.clears++;
-    static uint32_t s_logged_color;
-    static unsigned s_changes;
+    HLE_RUN_STATIC(uint32_t, s_logged_color, 0)
+    HLE_RUN_STATIC(unsigned, s_changes, 0)
     bool changed = (flags & HLE_CLEAR_TARGET) && c->color != s_logged_color;
     if (g_back.st.clears <= 16 || (changed && s_changes < 256)) {
         hle_log("xbased-hle-back", "clear #%llu flags=0x%x color=%08x z=%.3f rects=%u rt=%u%s",
@@ -1703,11 +1744,6 @@ static void cmd_clear(const HleCmdClear *c)
                 g_back.rt, g_back.st.clears > 16 ? " (changed)" : "");
         s_changes += g_back.st.clears > 16;
         s_logged_color = c->color;
-    }
-    if ((flags & HLE_CLEAR_TARGET) && g_back.rt == g_back.present_id) {
-        /* M2 evidence: the colour the presented surface was last cleared to */
-        g_back.st.last_color = c->color;
-        g_back.st.last_rt = g_back.rt;
     }
     g_back.pass_used = true;             /* (a clear in the pass writes the target) */
     if (c->nrects == 0 && !g_back.pass_open) {
@@ -1725,7 +1761,7 @@ static void cmd_clear(const HleCmdClear *c)
         g_back.pend_clear = true;
         return;
     }
-    if (!g_back.pass_open && !open_pass()) {
+    if (!g_back.pass_open && !open_pass(true)) {
         return;
     }
     VkClearAttachment at[2];
@@ -1762,6 +1798,7 @@ static void cmd_clear(const HleCmdClear *c)
     }
     if (nr) {
         T.vkCmdClearAttachments(g_back.fr[g_back.cur].cb, na, at, nr, rects);
+        hle_draw_set0_lost();
         if (ds && (flags & (HLE_CLEAR_ZBUFFER | HLE_CLEAR_STENCIL))) {
             hle_surf_written(ds);
         }
@@ -1778,7 +1815,11 @@ static struct {
 static void cmd_gamma(const HleCmdGamma *c)
 {
     if (g_gamma.off < 0) {
-        g_gamma.off = getenv("XBASED_HLE_NOGAMMA") != NULL;
+        /* (or the ini's debug.gamma=0, #794) */
+        g_gamma.off = nc_devenv("XBASED_HLE_NOGAMMA") != NULL || nc_debug_on("gamma", nc_debug_get("gamma"));
+        if (g_gamma.off) {
+            hle_log("xbased-hle-back", "gamma: the game's ramps left out (debug)");
+        }
     }
     memcpy(g_gamma.rgb, c->rgb, sizeof(g_gamma.rgb));
     bool ident = true;
@@ -1896,7 +1937,7 @@ static void overlay_blit(VkCommandBuffer cb, HleVkSurf *frame, uint32_t sw, uint
         hle_img_barrier(cb, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         if (keyed) {
-            static bool s_keyed;
+            HLE_RUN_STATIC(bool, s_keyed, 0)
             if (!s_keyed) {
                 s_keyed = true;
                 hle_log("xbased-hle-back", "overlay: %ux%u drawn at %d,%d-%d,%d over the colour key", tw, th,
@@ -1919,7 +1960,7 @@ static void overlay_blit(VkCommandBuffer cb, HleVkSurf *frame, uint32_t sw, uint
         .dstImage = dst, .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         .regionCount = 1, .pRegions = &r, .filter = VK_FILTER_LINEAR };
     T.vkCmdBlitImage2(cb, &bi);
-    static bool s_first;
+    HLE_RUN_STATIC(bool, s_first, 0)
     if (!s_first) {
         s_first = true;
         hle_log("xbased-hle-back", "overlay: %ux%u drawn at %d,%d-%d,%d", tw, th, d0x, d0y,
@@ -1978,8 +2019,9 @@ static void cmd_swap(const HleCmdSwap *c)
  * (hle_vk_lose) as a driver fault would: the game stops, the app says so */
 static void back_props_poll(uint64_t swap)
 {
-    static int64_t next_poll;
-    static HleProp log_prop, lose_prop;
+    HLE_RUN_STATIC(int64_t, next_poll, 0)
+    HLE_RUN_STATIC(HleProp, log_prop, {0})
+    HLE_RUN_STATIC(HleProp, lose_prop, {0})
     if ((int64_t)swap < next_poll) {
         return;
     }
@@ -2058,10 +2100,10 @@ static void cmd_swap_present(const HleCmdSwap *c)
      * to 7000 times a second while it loads, IMMEDIATE ones: a write and a
      * submit each held the back end to ~850 a second, tens of seconds
      * behind, and its movies played at 5 fps meanwhile. */
-    static int64_t s_written_ns;
+    HLE_RUN_STATIC(int64_t, s_written_ns, 0)
     const int64_t now = hle_now_ns();
     if (now - s_written_ns < SWAP_MIN_NS && hle_ring_ahead(hle_fe_ring(), HLE_OP_SWAP, 256)) {
-        static uint64_t s_superseded;
+        HLE_RUN_STATIC(uint64_t, s_superseded, 0)
         const uint64_t n = ++s_superseded;
         if (!(n & (n - 1))) {           /* the first ones, then powers of two */
             hle_log("xbased-hle-back", "swap %u: another swap queued behind it, not written to the display "
@@ -2074,6 +2116,27 @@ static void cmd_swap_present(const HleCmdSwap *c)
     s_written_ns = now;
     HleVkSurf *src = hle_surf_get(c->surf);
     int slot = hle_disp_begin_write(c->swap_id, c->value);
+    if (c->black) {
+        /* the TV encoder's output blanked (AV_OPTION_BLANK_SCREEN): black,
+         * whatever the frame holds */
+        if (slot >= 0) {
+            VkCommandBuffer cb = cb_get();
+            VkImage dst = hle_disp_image(slot);
+            const VkClearColorValue k = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } };
+            const VkImageSubresourceRange rr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            hle_img_barrier(cb, dst, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            T.vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &k, 1, &rr);
+            hle_img_barrier(cb, dst, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+        submit(c->value);
+        if (slot >= 0) {
+            hle_disp_end_write(slot);
+        }
+        g_back.st.swaps++;
+        return;
+    }
     if (src && slot >= 0 && hle_surf_ensure(src) &&
         (src->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
         VkCommandBuffer cb = cb_get();
@@ -2087,6 +2150,7 @@ static void cmd_swap_present(const HleCmdSwap *c)
             hle_gamma_pass(cb, g_back.cur, g_gamma.rgb, src, sw, sh, dst, dw, dh)) {
             overlay_blit(cb, src, sw, sh, dst, dw, dh);
             submit(c->value);           /* through the ramp instead of the blit */
+            hle_disp_end_write(slot);
             g_back.st.swaps++;
             return;
         }
@@ -2111,6 +2175,9 @@ static void cmd_swap_present(const HleCmdSwap *c)
         overlay_blit(cb, src, sw, sh, dst, dw, dh);
     }
     submit(c->value);
+    if (slot >= 0) {
+        hle_disp_end_write(slot);
+    }
     g_back.st.swaps++;
 }
 
@@ -2170,7 +2237,6 @@ static void cmd_readback(const HleCmdReadback *c)
          * the GPU reaches the value (hle_tl_land_swz): recorded or dropped */
         if (c->fb && readback_packed(c, g_hland.buf ? g_hland.buf : g_harena.buf, c->fb - 1)) {
             hle_tl_land_copied(c->fb - 1, 0, 0, 0);
-            g_back.st.readbacks++;
         } else {
             g_back.st.readback_skips++;
         }
@@ -2178,9 +2244,7 @@ static void cmd_readback(const HleCmdReadback *c)
         return;
     }
     if (c->arena_off != HLE_RB_DIRECT) {
-        if (readback_packed(c, g_harena.buf, c->arena_off)) {
-            g_back.st.readbacks++;
-        } else {
+        if (!readback_packed(c, g_harena.buf, c->arena_off)) {
             g_back.st.readback_skips++;
         }
         submit(c->value);
@@ -2238,7 +2302,6 @@ static void cmd_readback(const HleCmdReadback *c)
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
             .memoryBarrierCount = 1, .pMemoryBarriers = &mb };
         T.vkCmdPipelineBarrier2(cb, &di);
-        g_back.st.readbacks++;
     } else if (s && !written) {
         /* nothing rendered yet: guest memory is already current */
     } else {
@@ -2256,7 +2319,7 @@ static void cmd_readback(const HleCmdReadback *c)
     }
 }
 
-/* HLE_COPY_BYTES: s's bytes into d's whole, through a buffer, whatever their
+/* HleCmdCopy.bytes: s's bytes into d's whole, through a buffer, whatever their
  * formats (an R5G6B5 target and its L8 view: pb/pbdraw.c byte_twin), the
  * two of one byte size (rows of as many bytes, as many rows). */
 static struct {
@@ -2339,8 +2402,7 @@ static void copy_bytes(HleVkSurf *s, HleVkSurf *d)
                              .pMemoryBarriers = &mb2 };
     T.vkCmdPipelineBarrier2(cb, &di2);
     hle_surf_written(d);
-    g_back.st.copies++;
-    static unsigned s_told;
+    HLE_RUN_STATIC(unsigned, s_told, 0)
     if (s_told++ < 4) {
         hle_log("xbased-hle-back", "byte copy: surface %u's bytes (%ux%u fmt %d) into %u (%ux%u fmt %d)", s->id,
                 s->w, s->h, (int)s->fmt, d->id, d->w, d->h, (int)d->fmt);
@@ -2367,7 +2429,7 @@ static void cmd_copy(const HleCmdCopy *c)
         }
         return;
     }
-    if (c->resolve == HLE_COPY_BYTES) {
+    if (c->bytes) {
         copy_bytes(s, d);
         return;
     }
@@ -2377,28 +2439,6 @@ static void cmd_copy(const HleCmdCopy *c)
                                     s->d.parent ? s->d.face : 0, 1 };
     VkImageSubresourceLayers ds = { d->aspect, d->d.parent ? d->d.level : c->dst_level,
                                     d->d.parent ? d->d.face : 0, 1 };
-    if (c->resolve) {
-        /* a copy swap's downsample of the multisampled buffer into the back
-         * buffer (present.c): the whole image, filtered */
-        VkImageBlit2 rb = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
-            .srcSubresource = ss,
-            .srcOffsets = { { 0, 0, 0 }, { (int32_t)s->w, (int32_t)s->h, 1 } },
-            .dstSubresource = ds,
-            .dstOffsets = { { 0, 0, 0 }, { (int32_t)d->w, (int32_t)d->h, 1 } } };
-        VkCommandBuffer cb = cb_get();
-        hle_surf_transition(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        hle_surf_transition(cb, d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        hle_surf_written(d);
-        VkBlitImageInfo2 bi = {
-            .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
-            .srcImage = s->img, .srcImageLayout = s->layout,
-            .dstImage = d->img, .dstImageLayout = d->layout,
-            .regionCount = 1, .pRegions = &rb, .filter = VK_FILTER_LINEAR };
-        T.vkCmdBlitImage2(cb, &bi);
-        g_back.st.copies++;
-        return;
-    }
     int32_t k = (int32_t)s->scale, kd = (int32_t)d->scale;
     if (k != kd && !(s->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
         /* depth at two scales: a blit, which a depth format needn't take */
@@ -2456,7 +2496,6 @@ static void cmd_copy(const HleCmdCopy *c)
             .regionCount = n, .pRegions = br, .filter = VK_FILTER_NEAREST };
         T.vkCmdBlitImage2(cb, &bi);
     }
-    g_back.st.copies++;
 }
 
 /* Texels the CPU wrote into guest memory, into a surface's image at its
@@ -2523,7 +2562,6 @@ static void cmd_upload(const HleCmdUpload *c)
     }
     if (n) {
         hle_surf_written(d);
-        g_back.st.uploads++;
     }
 }
 
@@ -2556,7 +2594,6 @@ static void cmd_zread(const HleCmdZRead *c)
         }
         return;
     }
-    g_back.st.zreads++;
     if (d->zr_src != c->src) {
         hle_log("xbased-hle-back", "zread: texture %u reads depth surface %u (%ux%u fmt %d)",
                 c->dst, c->src, s->w, s->h, (int)s->fmt);
@@ -2587,7 +2624,7 @@ static void cmd_zwrite(const HleCmdZWrite *c)
         return;
     }
     hle_surf_written(d);
-    static unsigned s_logged;
+    HLE_RUN_STATIC(unsigned, s_logged, 0)
     if (!s_logged++) {
         hle_log("xbased-hle-back", "zwrite: colour surface %u's words as depth surface %u's %s "
                 "(first logged)", c->src, c->dst, c->stencil ? "stencil" : "depth");
@@ -2613,6 +2650,8 @@ uint64_t hle_back_submits(void)
 {
     return g_back.st.submits;
 }
+
+static void cmd_run_end(const HleCmdRunEnd *c);
 
 static void dispatch(const HleCmdHdr *h)
 {
@@ -2677,6 +2716,7 @@ static void dispatch(const HleCmdHdr *h)
         g_vis.in_pass = -1;
         break;
     case HLE_OP_VIS_END:  cmd_vis_end(p); break;
+    case HLE_OP_RUN_END:  cmd_run_end(p); break;
     case HLE_OP_TEX:
         close_pass_why(PE_TEX);                 /* uploads never split a pass */
         hle_draw_cmd_tex(p, cb_get());
@@ -2691,6 +2731,13 @@ static void dispatch(const HleCmdHdr *h)
             close_pass_why(PE_LREAD);
         } else if (fbrt && g_back.pass_open && g_back.pass_loop) {
             close_pass_why(PE_LREAD);            /* (a feedback loop's pass: not in local read) */
+        }
+        /* an EQUAL pass reading the depth buffer (hle_draw_zeq): the same */
+        unsigned zq = hle_draw_zeq(p, g_back.ds);
+        HleVkSurf *zds = zq ? hle_surf_get(g_back.ds) : NULL;
+        if (zds && !zds->general && !zds->local_read) {
+            zds->local_read = true;
+            close_pass_why(PE_LREAD);
         }
         if (hle_draw_tex_needs_prep(p, g_back.rt)) {
             close_pass_why(PE_PREP);             /* sampled render targets change layout */
@@ -2719,14 +2766,25 @@ static void dispatch(const HleCmdHdr *h)
         }
         if (g_hle_gpucut == 3) {
             if (!g_back.pass_open) {
-                open_pass();            /* debug: the passes alone, no draw state */
+                open_pass(true);        /* debug: the passes alone, no draw state */
             }
-        } else if (g_back.pass_open || open_pass()) {
+        } else if (g_back.pass_open || open_pass(hle_draw_lrz_off())) {
             vis_draw(g_back.fr[g_back.cur].cb);
-            if (fbrt) {
-                hle_draw_fb_bind(g_back.fr[g_back.cur].cb, fbrt);
+            /* (the pass's depth buffer: open_pass may have made it again at
+             * the target's scale, not yet read in its pass) */
+            HleVkSurf *zpd = zds ? hle_surf_get(g_back.ds) : NULL;
+            VkImageView zv = zpd && (zpd->general || zpd->local_read) ? hle_zread_depth_view(zpd)
+                                                                      : VK_NULL_HANDLE;
+            if (fbrt || zv) {
+                /* the depth read waits for the pass's depth writes since the last */
+                bool zbar = zv && zpd->wgen != g_back.zeq_wgen;
+                hle_draw_fb_bind(g_back.fr[g_back.cur].cb, fbrt, zpd, zv, zbar);
+                if (zbar) {
+                    g_back.zeq_wgen = zpd->wgen;
+                }
                 g_pt.fb++;
             }
+            g_hle_zeq = zv ? zq : 0;
             hle_draw_cmd_draw(p, g_back.fr[g_back.cur].cb, g_back.rt, g_back.ds, &g_back.vp);
             g_back.st.draws++;
             g_back.pass_used = true;
@@ -2751,55 +2809,9 @@ static void dispatch(const HleCmdHdr *h)
     }
 }
 
-#include <cpuid.h>
-#include <x86intrin.h>
-
-/* A short low-power wait for a store to *p (or ~20 us): the CPU's monitor
- * on its line where user mode has one. */
-__attribute__((target("mwaitx"))) static void wait_mwaitx(const volatile uint32_t *p, uint32_t seen)
-{
-    _mm_monitorx((void *)p, 0, 0);
-    if (*p == seen) {
-        _mm_mwaitx(0x2, 0xF0, 20000 * 3);      /* timer enabled: ~20 us of TSC at ~3 GHz */
-    }
-}
-
-__attribute__((target("waitpkg"))) static void wait_umwait(const volatile uint32_t *p, uint32_t seen)
-{
-    _umonitor((void *)p);
-    if (*p == seen) {
-        _umwait(0, __rdtsc() + 20000 * 3);      /* C0.2 */
-    }
-}
-
-static void x86_wait_line(const volatile uint32_t *p, uint32_t seen)
-{
-    static int kind = -1;   /* 0 pause, 1 mwaitx, 2 umwait */
-    if (kind < 0) {
-        unsigned a, b, c, d;
-        kind = 0;
-        if (__get_cpuid(0x80000001, &a, &b, &c, &d) && (c & (1u << 29))) {
-            kind = 1;
-        } else if (__get_cpuid_count(7, 0, &a, &b, &c, &d) && (c & (1u << 5))) {
-            kind = 2;
-        }
-        hle_log("xbased-hle-back", "render thread's brief wait: %s",
-                kind == 1 ? "MWAITX" : kind == 2 ? "UMWAIT" : "PAUSE");
-    }
-    if (kind == 1) {
-        wait_mwaitx(p, seen);
-    } else if (kind == 2) {
-        wait_umwait(p, seen);
-    } else {
-        for (int i = 0; i < 64 && *p == seen; i++) {
-            _mm_pause();
-        }
-    }
-}
-
 void hle_wait_line(const volatile uint32_t *p, uint32_t seen)
 {
-    x86_wait_line(p, seen);
+    nc_wait_line(p, seen);
 }
 
 /* After draining: up to ~200 us waiting for the producer's next publish, in
@@ -2821,7 +2833,7 @@ static bool ring_wait_brief(HleRing *r, uint32_t seen)
         if (hle_atomic_read(&g_pend.urgent)) {
             return false;
         }
-        x86_wait_line(&r->head, seen);
+        nc_wait_line(&r->head, seen);
         if (hle_now_ns() - t0 > 200000) {
             return false;
         }
@@ -2832,7 +2844,7 @@ static bool ring_wait_brief(HleRing *r, uint32_t seen)
  * visibility slots (only when the timeline moved). */
 static void reap(void)
 {
-    static uint64_t reaped = UINT64_MAX;
+    static uint64_t reaped = UINT64_MAX;    /* (the timeline's: it only moves on, from run to run) */
     uint64_t done = hle_tl_completed();
     if (done != reaped) {
         reaped = done;
@@ -2878,8 +2890,8 @@ void hle_back_ahead(void)
     while (draws < 4096 && (h = hle_ring_ahead_next(r, &at, head)) != NULL) {
         const void *p = hle_cmd_payload(h);
         bool end = false;
-        if (h->op == HLE_OP_DEVICE_CREATE || h->op == HLE_OP_DEVICE_RESET) {
-            device = true;
+        if (h->op == HLE_OP_DEVICE_CREATE || h->op == HLE_OP_DEVICE_RESET || h->op == HLE_OP_RUN_END) {
+            device = true;              /* (a run's end: nothing of it looked at past there) */
             break;
         }
         switch (h->op) {
@@ -2920,7 +2932,11 @@ static void *render_thread(void *opaque)
         while ((h = hle_ring_peek(r)) != NULL) {
             if (unlikely(hle_vk_lost())) {
                 /* nothing goes to a lost device: the ring drains (the
-                 * front end's waits on the timeline all return) */
+                 * front end's waits on the timeline all return; a run's
+                 * end is answered, nothing of the device touched) */
+                if (h->op == HLE_OP_RUN_END) {
+                    hle_sem_post(&g_back.ended);
+                }
                 hle_ring_consume(r);
                 continue;
             }
@@ -2936,10 +2952,6 @@ static void *render_thread(void *opaque)
             }
         }
         hle_prof_end(HLE_PROF_BACK, t0);
-        uint32_t used = hle_ring_used(r);
-        if (used > g_back.st.ring_hw) {
-            g_back.st.ring_hw = used;
-        }
         reap();
         uint32_t seen = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
         if (hle_ring_peek(r) || ring_wait_brief(r, seen)) {
@@ -2978,11 +2990,35 @@ bool hle_back_restart_ok(void)
     return g_hvk.caps.eds2;
 }
 
-int hle_back_start(void)
+/* What of the first picture needs no device, made beside it: the shader
+ * compiler's tables (60 ms here) and the presenter's shaders. The dashboard
+ * waited for them after the device, longer than for anything else of ours
+ * (#831). */
+static void *warm_thread(void *arg)
+{
+    (void)arg;
+    hle_glsl_warm();
+    hle_present_warm();
+    return NULL;
+}
+
+/* Once a process (nc_hle_gpu_init at the app's start, else the first run's
+ * hle_back_start): the device, the presenter's readiness, the upload arena,
+ * the landing buffer, the ring, the timeline and its watcher, the draw
+ * state's device objects, the command pools and the render thread. All of
+ * it is kept for the process on purpose: the presenter and the app's
+ * overlay draw with the device between runs too, and the threads wait with
+ * nothing of a run to touch (a run's end empties their tables: cmd_run_end). */
+int hle_back_init(void)
 {
     if (g_back.running) {
         return 0;
     }
+    if (g_back.init_err) {
+        return g_back.init_err;         /* (tried: the host can't, the same each time) */
+    }
+    HleThread warm;
+    hle_thread_create(&warm, "hle.warm", warm_thread, NULL, HLE_THREAD_DETACHED);
     int r = hle_vk_init();
     if (r) {
         if (r == -1 && !g_hle_unavailable[0]) {
@@ -2990,6 +3026,7 @@ int hle_back_start(void)
                      "%s can't create a Vulkan device", g_hvk.props.deviceName[0] ?
                      g_hvk.props.deviceName : "this GPU");
         }
+        g_back.init_err = r;
         return r;
     }
     /* DXT decoded on the way in (no BC: pbres.c) takes four to eight times the
@@ -3005,11 +3042,9 @@ int hle_back_start(void)
         hle_log("xbased-hle-back", "back end init failed: %s", what);
         snprintf(g_hle_unavailable, sizeof(g_hle_unavailable), "%s can't set up %s",
                  g_hvk.props.deviceName, what);
+        g_back.init_err = -3;
         return -3;
     }
-    /* before the render thread and the game: the pipeline table is this
-     * thread's until then */
-    hle_draw_prebuild();
     for (unsigned i = 0; i < HLE_FRAMES; i++) {
         VkCommandPoolCreateInfo pci = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -3023,6 +3058,7 @@ int hle_back_start(void)
         T.vkAllocateCommandBuffers(g_hvk.dev, &ai, &g_back.fr[i].cb);
     }
     hle_event_init(&g_back.kick, false);
+    hle_sem_init(&g_back.ended, 0);
     hle_barrier_set_waiter(hle_tl_completed, hle_tl_wait);
     hle_thread_create(&g_back.thread, "hle.render", render_thread, NULL,
                        HLE_THREAD_DETACHED);
@@ -3034,9 +3070,119 @@ int hle_back_start(void)
     return 0;
 }
 
-bool hle_back_running(void)
+/* A run's title (hle_pbd_start, before its decoder: the render thread has
+ * nothing of the run yet): the device if there is none, the options the
+ * game may set read again, the title's caches opened and its recorded
+ * pipelines built. Once a run. */
+int hle_back_start(void)
 {
-    return g_back.running;
+    int r = hle_back_init();
+    if (r || g_back.title_on) {
+        return r;
+    }
+    g_back.title_on = true;
+    hle_quirks_title();
+    hle_disp_gamma_reset();             /* (the last run's ramp) */
+    hle_draw_title();
+    /* before the decoder and the game: the pipeline table is this thread's
+     * until then */
+    hle_draw_prebuild();
+    return 0;
+}
+
+void hle_back_warm(void)
+{
+    if (g_back.running && !g_back.title_on) {
+        hle_draw_warm();
+    }
+}
+
+/* (app thread, the decoder gone: the ring is this thread's) a run's end
+ * record, waited for */
+static void run_end_post(uint32_t stage)
+{
+    HleCmdRunEnd *c = hle_fe_begin(HLE_OP_RUN_END, sizeof(*c));
+    c->value = stage == 0 ? hle_fe_next_value() : 0;
+    c->stage = stage;
+    hle_fe_commit();
+    hle_back_kick();
+    hle_sem_wait(&g_back.ended);
+}
+
+void hle_back_run_stop(void)
+{
+    if (g_back.running) {
+        run_end_post(0);
+    }
+}
+
+void hle_back_run_end(void)
+{
+    if (!g_back.running) {
+        return;
+    }
+    run_end_post(1);
+    g_back.title_on = false;
+}
+
+/* (render thread) a run's end: stage 0 its work submitted and done, its
+ * landings and reports in guest memory; stage 1 its objects let go of and
+ * the back end's state as a new process has it (cmd_run_end's list). */
+static void cmd_run_end(const HleCmdRunEnd *c)
+{
+    if (c->stage == 0) {
+        pend_flush();
+        submit(c->value);
+        hle_tl_wait(c->value);          /* (the watcher's landings made) */
+        reap();                         /* the visibility tests' reports written */
+        hle_sem_post(&g_back.ended);
+        return;
+    }
+    flush_idle();
+    reap();
+    g_vis.active = false;
+    g_vis.in_pass = -1;
+    g_vis.nparts = 0;
+    g_vis.npend = 0;
+    g_vis.blk_first = g_vis.blk_n = 0;
+    g_vis.ring_lost = 0;
+    g_vis.lost = 0;
+    g_vis_dbg.all = -1;
+    g_vis_dbg.nlog = 0;
+    g_vis_dbg.off = false;
+    hle_draw_run_end();
+    hle_surf_run_end();
+    hle_disp_run_end();
+    g_back.rt = g_back.ds = 0;
+    g_back.pass_open = false;
+    g_back.zeq_wgen = 0;
+    g_back.pass_loop = g_back.pass_used = g_back.want_loop = false;
+    g_back.pend_clear = false;
+    g_back.pend_flags = g_back.pend_s = 0;
+    memset(&g_back.vp, 0, sizeof(g_back.vp));
+    g_back.present_id = 0;
+    g_back.warned_partial = false;
+    memset(&g_back.st, 0, sizeof(g_back.st));
+    memset(&g_pend, 0, sizeof(g_pend));
+    g_pend_ns = HLE_PEND_NS;
+    g_dry_hold = false;
+    memset(g_pe, 0, sizeof(g_pe));
+    g_pt.open = false;
+    memset(g_pt.n, 0, sizeof(g_pt.n));
+    g_pt.ord = 0;
+    memset(g_pt.sum, 0, sizeof(g_pt.sum));
+    memset(g_gput.armed, 0, sizeof(g_gput.armed));
+    g_gput.ns = g_gput.n = g_gput.max_ns = 0;
+    g_rtd.next = false;
+    g_rtd.poll = 0;
+    g_pix.next = false;
+    g_pix.poll = 0;
+    memset(&g_ovl, 0, sizeof(g_ovl));   /* (its image kept: made again for another size) */
+    g_gamma.identity = true;
+    g_gamma.off = -1;
+    memset(&g_ahd, 0, sizeof(g_ahd));
+    hle_back_breaks = 0;
+    hle_sem_post(&g_back.ended);
 }
 
 /* The process about to end (a quit, a relaunch, a state loaded): what the
@@ -3051,6 +3197,7 @@ void hle_back_save_caches(void)
     const int64_t t0 = g_get_monotonic_time();
     hle_pipe_flush(true);
     hle_pcache_save(true);
+    hle_pcache_own_save();
     hle_log("xbased-hle-pipe", "caches written at the end in %.0f ms",
             (g_get_monotonic_time() - t0) / 1000.0);
 }
@@ -3073,6 +3220,9 @@ void hle_back_urgent(void)
 {
     if (g_back.running) {
         hle_atomic_set(&g_pend.urgent, 1);
+#if defined(__aarch64__)
+        __asm__ volatile("sev" ::: "memory");  /* out of ring_wait_brief's WFE */
+#endif
         hle_event_set(&g_back.kick);
     }
 }

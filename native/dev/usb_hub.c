@@ -36,7 +36,10 @@ typedef struct Hub {
     unsigned nports;
     NcUsbDev *child[MAX_PORTS + 1];
     uint16_t status[MAX_PORTS + 1], change[MAX_PORTS + 1];
+    struct Hub *next;               /* the run's hubs (nc_usb_hub_end) */
 } Hub;
+
+static Hub *g_hubs;
 
 static const uint8_t k_dev_desc[18] = {
     18, 1, 0x10, 0x01, /* USB 1.1 */
@@ -193,6 +196,11 @@ static void hub_reset(NcUsbDev *d)
 NcUsbDev *nc_usb_hub_new(unsigned nports)
 {
     Hub *h = calloc(1, sizeof(Hub));
+    if (!h) {
+        return NULL;
+    }
+    h->next = g_hubs;
+    g_hubs = h;
     h->nports = nports > MAX_PORTS ? MAX_PORTS : nports;
     h->dev.name = "hub";
     h->dev.dev_desc = k_dev_desc;
@@ -207,6 +215,17 @@ NcUsbDev *nc_usb_hub_new(unsigned nports)
     h->dev.reset = hub_reset;
     h->dev.pending_addr = -1;
     return &h->dev;
+}
+
+/* The run ended (ohci.c nc_dev_ohci_end, nothing on the bus any more):
+ * every hub it made freed (their children each by their own kind's end) */
+void nc_usb_hub_end(void)
+{
+    while (g_hubs) {
+        Hub *h = g_hubs;
+        g_hubs = h->next;
+        free(h);
+    }
 }
 
 void nc_usb_hub_attach(NcUsbDev *hub, unsigned port, NcUsbDev *child)

@@ -227,7 +227,7 @@ static void head(Buf *bp, const HleVshKey *k)
         put(&b, "layout(location = 9) out float vW;\n");
     }
     put(&b, "%s", k_lib);
-    put(&b, "void main() {\n  vSnap = vec4(0.0);\n");
+    put(&b, "void main() {\n  vSnap = vec4(0.0);\n  vKey = vec4(0.0);\n");
     for (unsigned i = 0; i < 16; i++) {
         if (k->in_mask & (1u << i) && (k->cmp_mask >> i) & 1) {
             /* fetched as two 16-bit halves: the dword is often only 2-byte aligned */
@@ -727,11 +727,17 @@ static void tail(Buf *bp, const HleVshKey *k, bool fogw, bool carry, bool points
      * must not clip the primitive (Forza's sky dome past the far plane, its
      * minimap at z far below 0), so the clip z only keeps w >= 0. */
     if (!k->wbuf && !k->zfree) {
-        put(&b, HLE_ZNORM_GLSL("oPos.z", "zN") HLE_ZCLIP_GLSL("zN", "w", "zC"));
+        put(&b, HLE_ZNORM_GLSL("oPos.z", "zN") HLE_ZRANGE_GLSL("zN") HLE_ZCLIP_GLSL("zN", "w", "zC"));
     }
     put(&b, "  gl_Position = vec4(ndc * w, %s, w);\n", k->wbuf || k->zfree ? "0.0" : "zC");
     if (k->zclamp && g_hle_glsl_zclamp) {
         put(&b, HLE_ZCLAMP_GLSL);
+    }
+    if (g_hle_glsl_fognan) {
+        put(&b, HLE_FOGNAN_VS_GLSL);
+    }
+    if (g_hle_glsl_zw) {
+        put(&b, HLE_ZW_NUDGE_GLSL);
     }
     put(&b, "%s}\n", k->wbuf ? "  vW = w;\n" : "");
     *bp = b;

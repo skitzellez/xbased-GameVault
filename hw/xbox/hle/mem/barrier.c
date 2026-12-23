@@ -27,6 +27,8 @@ static void (*g_stale_fill)(uint32_t pa, uint32_t len);
  * (hle_barrier_arm_copied): first | end << 16, 0 = none (atomic) */
 static uint32_t *g_cspan;
 static void (*g_catch_up)(void);
+static bool g_synced;               /* hle_barrier_set_synced (atomic) */
+static uint32_t g_synced_n;         /* the copies left unarmed for it (atomic) */
 static uint8_t *g_hot;              /* per page: hot beside guards (hle_mem_stale_neighbour; stale lock) */
 static uint16_t *g_nbr_n;           /* ... per page: accesses served since g_nbr_t (ms; stale lock) */
 static uint32_t *g_nbr_t;
@@ -108,8 +110,22 @@ void hle_barrier_set_catch_up(void (*catch_up)(void))
     __atomic_store_n(&g_catch_up, catch_up, __ATOMIC_RELEASE);
 }
 
+void hle_barrier_set_synced(bool on)
+{
+    __atomic_store_n(&g_synced, on, __ATOMIC_RELEASE);
+}
+
+uint32_t hle_barrier_synced_copies(void)
+{
+    return __atomic_load_n(&g_synced_n, __ATOMIC_RELAXED);
+}
+
 void hle_barrier_arm_copied(uint32_t pa, uint32_t len)
 {
+    if (__atomic_load_n(&g_synced, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&g_synced_n, 1, __ATOMIC_RELAXED);
+        return;
+    }
     if (!g_cspan || !__atomic_load_n(&g_catch_up, __ATOMIC_ACQUIRE) || !len ||
         (uint64_t)pa + len > g_ram) {
         return;
@@ -603,12 +619,25 @@ static int rpt_page(uint32_t pa)
     return -1;
 }
 
+/* (the semaphore is the process's, made once: drained instead) */
+static bool g_rpt_sem_made;
+
+static void rpt_reset(void)
+{
+    memset(&g_rpt, 0, sizeof(g_rpt));
+    g_rpt_lock = 0;
+    g_rpt_scout = NULL;
+    g_rpt_held = NULL;
+    g_rpt_waiting = 0;
+    while (g_rpt_sem_made && hle_sem_trywait(&g_rpt_sem)) {
+    }
+}
+
 void hle_barrier_set_report_scout(uint32_t (*scout)(void), bool (*held)(void))
 {
-    static bool sem_made;
-    if (!sem_made) {
+    if (!g_rpt_sem_made) {
         hle_sem_init(&g_rpt_sem, 0);
-        sem_made = true;
+        g_rpt_sem_made = true;
     }
     rpt_lock();
     __atomic_store_n(&g_rpt_held, held, __ATOMIC_RELEASE);
@@ -1010,4 +1039,43 @@ unsigned hle_barrier_wait_pages(uint32_t *pages, unsigned max)
 HleBarrierStats hle_barrier_stats(void)
 {
     return g_st;
+}
+
+/* Every table a run made gone, every range and count as at the start; the
+ * back end's waiter stays (hle_barrier_set_waiter: the back end is the
+ * process's). After the run's protection was given back (native/hle/dirty.c
+ * nc_hle_dirty_open). */
+void hle_barrier_end(void)
+{
+    hle_pageuse_fini(&g_pu);
+    hle_pagefree_fini(&g_pf);
+    g_free(g_contended);
+    g_free(g_cspan);
+    g_free(g_hot);
+    g_free(g_wseq);
+    g_free(g_bseq);
+    g_free(g_nbr_n);
+    g_free(g_nbr_t);
+    g_contended = g_cspan = g_wseq = g_bseq = g_nbr_t = NULL;
+    g_hot = NULL;
+    g_nbr_n = NULL;
+    g_ram = g_ram_cap = 0;
+    __atomic_store_n(&g_flush, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_catch_up, NULL, __ATOMIC_RELEASE);
+    g_synced = false;
+    memset(&g_st, 0, sizeof(g_st));
+    memset(g_wpages, 0, sizeof(g_wpages));
+    g_nwpages = 0;
+    g_watch = false;
+    __atomic_store_n(&g_stale, 0, __ATOMIC_RELEASE);
+    g_stale_fill = NULL;
+    g_wepoch = 0;
+    memset(g_na, 0, sizeof(g_na));
+    g_nna = 0;
+    g_guard_gen = 0;
+    g_guard_drops = 1;
+    g_guard_fill = NULL;
+    g_nbr_served = g_nbr_hot = 0;
+    g_stale_lock = 0;
+    rpt_reset();
 }

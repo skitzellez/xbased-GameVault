@@ -5,6 +5,8 @@
 #ifndef NATIVE_APP_UI_I18N_H
 #define NATIVE_APP_UI_I18N_H
 
+#include <stdbool.h>
+
 enum UiLang { L_EN, L_ES, L_FR, L_DE, L_IT, L_PT, L_RU, L_PL, L_JA, L_ZH, L_KO, L_COUNT };
 
 #define X(id, ...) id,
@@ -22,5 +24,8 @@ const char *i18n_name(enum UiLang l);   /* in its own language */
 const char *T(enum UiStr s);
 /* The console's language (XC_LANGUAGE 1-9) closest to the interface's. */
 int i18n_console_lang(void);
+/* English's date with the day before the month: the system's region
+ * formats it that way (#795). */
+bool i18n_day_first(void);
 
 #endif

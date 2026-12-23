@@ -11,6 +11,8 @@
 #include <time.h>
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
 #endif
 
 #define CHUNK (8u << 20)
@@ -63,6 +65,15 @@ static uint64_t free_memory(void)
 #ifdef _WIN32
     MEMORYSTATUSEX ms = {.dwLength = sizeof(ms)};
     return GlobalMemoryStatusEx(&ms) ? (uint64_t)ms.ullAvailPhys : 0;
+#elif defined(__APPLE__)
+    /* macOS: the pages free, inactive or purgeable (what Activity Monitor
+     * counts as available, near enough) */
+    vm_statistics64_data_t s;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&s, &n) != KERN_SUCCESS) {
+        return 0;
+    }
+    return ((uint64_t)s.free_count + s.inactive_count + s.purgeable_count) * (uint64_t)vm_page_size;
 #else
     FILE *f = fopen("/proc/meminfo", "r");
     if (!f) {
@@ -228,4 +239,12 @@ void nc_ram_image_detach(int fd)
         g.n = 0;
         free(data);
     }
+}
+
+void nc_ram_image_end(void)
+{
+    nc_ram_image_detach(g.fd);
+    g.want = false;
+    __atomic_store_n(&g.progress, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g.result, NC_RAM_NONE, __ATOMIC_RELEASE);
 }

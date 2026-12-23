@@ -31,11 +31,6 @@
 
 #include "dsp_cpu_regs.h"
 
-typedef enum {
-    DSP_TRACE_MODE,
-    DSP_DISASM_MODE
-} dsp_trace_disasm_t;
-
 typedef struct dsp_interrupt_s {
     const uint16_t inter;
     const uint16_t vectorAddr;
@@ -90,10 +85,6 @@ struct dsp_core_s {
 
     /* runtime data */
 
-    /* Instructions per second */
-#ifdef DSP_COUNT_IPS
-    uint32_t start_time;
-#endif
     uint32_t num_inst;
 
     /* Length of current instruction */
@@ -101,33 +92,15 @@ struct dsp_core_s {
     /* Current instruction */
     uint32_t cur_inst;
 
-    char str_disasm_memory[2][50];     /* Buffer for memory change text in disasm mode */
-    uint32_t disasm_memory_ptr;        /* Pointer for memory change in disasm mode */
-
     bool exception_debugging;
 
-
-    /* disasm data */
-
-    /* Previous instruction */
+    /* xemu's disassembler's: nothing uses them, they keep a savestate's
+     * fields (apu/state.c) */
+    uint32_t disasm_memory_ptr;
     uint32_t disasm_prev_inst_pc;
     bool disasm_is_looping;
-
-    /* Used to display dc instead of unknown instruction for illegal opcodes */
-    dsp_trace_disasm_t disasm_mode;
-
     uint32_t disasm_cur_inst;
     uint16_t disasm_cur_inst_len;
-
-    /* Current instruction */
-    char disasm_str_instr[256];
-    char disasm_str_instr2[523];
-    char disasm_parallelmove_name[64];
-
-    /**********************************
-     *  Register change
-     **********************************/
-
     uint32_t disasm_registers_save[64];
 
     /* xbased: bumped on every change to P (the recompiler's code is
@@ -136,14 +109,10 @@ struct dsp_core_s {
     /* xbased: SR's bits 16-23 (the extended mode register) as last written
      * (SR itself keeps 16): SM, arithmetic saturation, is emulated */
     uint32_t sr_ext;
-#ifdef DSP_DISASM_REG_PC
-    uint32_t pc_save;
-#endif
-
 };
 
 /* Functions */
-void dsp56k_reset_cpu(dsp_core_t* dsp);		/* Set dsp_core to use */
+void dsp56k_reset_cpu(dsp_core_t* dsp);
 void dsp56k_execute_instruction(dsp_core_t* dsp);	/* Execute 1 instruction */
 
 uint32_t dsp56k_read_memory(dsp_core_t* dsp, int space, uint32_t address);

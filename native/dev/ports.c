@@ -12,6 +12,7 @@
 #include "native/dev/dev.h"
 #include "native/arcade/chihiro.h"
 
+#include <string.h>
 #include <time.h>
 
 #define ACPI_PM_TIMER 0x8008u
@@ -46,6 +47,12 @@ static void note(uint16_t port, bool out, unsigned bytes, uint32_t value)
     }
     nc_log("xbased-native-io", "port %s %04x %s %0*x (%u)", out ? "out" : "in", port, out ? "<-" : "->",
            (int)(2 * bytes), value, bytes);
+}
+
+/* The run ended (nc_dev_end): each port's first accesses logged again */
+void nc_port_end(void)
+{
+    memset(g_seen, 0, sizeof(g_seen));
 }
 
 /* The guest's time (native/kernel/ke.c): it stands still while the

@@ -62,6 +62,13 @@ static uint8_t g_point;
 static NcCpuContext g_live;
 static int g_live_slot = -1;
 
+void nc_kstate_end(void)
+{
+    g_point = 0;
+    memset(&g_live, 0, sizeof(g_live));
+    g_live_slot = -1;
+}
+
 void nc_kstate_capture_frame(NcKernel *k, const NcFrame *f, bool idle)
 {
     g_point = idle ? NC_STATE_AT_IDLE : NC_STATE_AT_ENTRY;

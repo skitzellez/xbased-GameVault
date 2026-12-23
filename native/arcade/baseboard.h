@@ -20,6 +20,8 @@ struct NcVm;
  * the settings it reads from the board) */
 NcUsbDev *nc_baseboard_jvs_new(struct NcVm *vm);
 NcUsbDev *nc_baseboard_serial_new(void);    /* the AN2131SC */
+/* the run ended: both boards freed (chihiro.c nc_arc_end) */
+void nc_baseboard_end(void);
 
 /* n bytes of the first board's 8051 memory from addr, where the games keep
  * their settings (the guns' calibration); false: no board, or past its end */

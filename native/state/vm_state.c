@@ -244,6 +244,17 @@ bool nc_vm_state_save(NcBuf *b)
     nc_rec_put(b, &nc_rec_NcVmState, &st);
     runs(vm, put_run, b);
     const uint32_t pages = vm->phys_end / NC_PAGE;
+#if defined(__aarch64__)
+    if (g_nc_grp > 1) {
+        uint8_t *used = malloc(pages);
+        if (!used) {
+            return false;
+        }
+        nc_vm_grp_save_used(vm, used, pages);
+        nc_buf_put(b, used, pages);
+        free(used);
+    } else
+#endif
     nc_buf_put(b, vm->page_used, pages);
     nc_buf_put(b, vm->rmap, (size_t)pages * sizeof(uint32_t));
     nc_buf_put(b, vm->pin, pages);
@@ -281,5 +292,10 @@ bool nc_vm_state_load(NcRd *r, unsigned v)
     nc_rd_get(r, vm->rmap, (size_t)pages * sizeof(uint32_t));
     nc_rd_get(r, vm->pin, pages);
     nc_log("xbased-native-state", "VM: %u runs mapped", st.nruns);
+#if defined(__aarch64__)
+    if (!r->fail) {
+        nc_vm_grp_loaded(vm);
+    }
+#endif
     return !r->fail;
 }

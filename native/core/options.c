@@ -18,8 +18,38 @@
 void nc_audio_set_channels(int n);  /* dev/apu/out.c */
 void nc_apu_set_hrtf(bool on);      /* dev/apu/apu.c */
 
+/* The variables the options set for the parts that read them at boot (and
+ * nc_options_apply's), as the process found them: each run's options start
+ * from those, as a fresh process's would, not from the last run's. */
+static const char *const k_env[] = {
+    "NC_RAM_MB", "NC_ARC_REGION", "NC_PAD_MASK", "NC_VOICE", "NC_MU", "XBASED_HLE_UNCAP", "XBASED_HLE_FPSCAP",
+};
+#define NENV (sizeof(k_env) / sizeof(k_env[0]))
+static bool g_env_kept;
+static char *g_env[NENV];           /* (NULL: unset) */
+
+static void env_as_found(void)
+{
+    if (!g_env_kept) {
+        for (size_t i = 0; i < NENV; i++) {
+            const char *e = getenv(k_env[i]);
+            g_env[i] = e ? strdup(e) : NULL;
+        }
+        g_env_kept = true;
+        return;
+    }
+    for (size_t i = 0; i < NENV; i++) {
+        if (g_env[i]) {
+            setenv(k_env[i], g_env[i], 1);
+        } else {
+            unsetenv(k_env[i]);
+        }
+    }
+}
+
 void nc_options_init(NcOptions *o)
 {
+    env_as_found();
     /* shaders built when first drawn, no prebuild: timed in-game from savestates
      * with the caches cleared (Fable, Burnout 3, Vice City, The Two Thrones),
      * built in place stuttered no more than asynchronously, and asynchronous
@@ -100,6 +130,10 @@ bool nc_option(NcOptions *o, const char *arg)
     } else if ((v = value(arg, "devtime="))) {
         nc_io_set_device_time(atoi(v) ? 2 : 0); /* console timing (native/kernel/io.c): 0 fast, 2 the drive's
                                                  * (1, a quarter of it, gone in 1.0.80: the drive's) */
+    } else if ((v = value(arg, "hdde="))) {
+        nc_io_set_e_size((unsigned)atoi(v));    /* E:'s size in GiB, 0 the console's (#777) */
+    } else if ((v = value(arg, "arcregion="))) {
+        setenv("NC_ARC_REGION", v, 1);          /* a Chihiro board's region, read at boot (arcade/baseboard.c) */
     } else if ((v = value(arg, "pads="))) {
         setenv("NC_PAD_MASK", v, 1);            /* read by the USB at boot (ohci.c) */
     } else if ((v = value(arg, "voice="))) {

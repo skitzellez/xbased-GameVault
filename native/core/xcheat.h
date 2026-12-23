@@ -46,6 +46,9 @@ struct NcVm;
  * start that runs it, then jumps to entry. Returns where the title's main
  * thread starts: that start, or entry itself (no cheat, another title's). */
 uint32_t nc_xcheat_install(struct NcKernel *k, struct NcVm *vm, uint32_t entry, uint32_t title_id);
+/* The run's end (core.c nc_core_end): no cheat files, as before the first
+ * run's options named theirs. */
+void nc_xcheat_end(void);
 
 #ifdef __cplusplus
 }

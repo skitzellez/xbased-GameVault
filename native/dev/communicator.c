@@ -25,6 +25,7 @@
  * file (looped) as the microphone instead, and NC_VOICE_OUT_RAW=<file>
  * writes the earpiece's samples there (16-bit mono at the log's rate).
  */
+#include "native/core/devenv.h"
 #include "native/dev/usb.h"
 
 #include <stdio.h>
@@ -71,7 +72,11 @@ typedef struct Comm {
     uint8_t *wav;
     uint32_t wav_len;
     FILE *out_raw;                      /* NC_VOICE_OUT_RAW */
+    bool audio;                         /* SDL's audio started for it (let go at the run's stop) */
+    struct Comm *next;                  /* the run's communicators (nc_comm_stop, nc_comm_end) */
 } Comm;
+
+static Comm *g_comms;
 
 /* samples in the packet of frame n at the rate */
 static unsigned frame_samples(unsigned rate, uint64_t n)
@@ -117,10 +122,11 @@ static void streams_open(Comm *c)
         nc_log("xbased-native-usb", "communicator: no audio (%s)", SDL_GetError());
         return;
     }
+    c->audio = true;
 #endif
     const SDL_AudioSpec spec = {SDL_AUDIO_S16LE, 1, (int)c->rate};
 #ifdef XBASED_DEVCTL
-    const char *wav = getenv("NC_VOICE_IN_WAV");
+    const char *wav = nc_devenv("NC_VOICE_IN_WAV");
 #else
     const char *wav = NULL;
 #endif
@@ -252,6 +258,11 @@ static void comm_reset(NcUsbDev *d)
 NcUsbDev *nc_comm_new(void)
 {
     Comm *c = calloc(1, sizeof(*c));
+    if (!c) {
+        return NULL;
+    }
+    c->next = g_comms;
+    g_comms = c;
     c->rate = 16000;
     c->dev.name = "communicator";
     c->dev.dev_desc = k_dev_desc;
@@ -264,11 +275,55 @@ NcUsbDev *nc_comm_new(void)
     c->dev.opaque = c;
     c->dev.pending_addr = -1;
 #ifdef XBASED_DEVCTL
-    const char *raw = getenv("NC_VOICE_OUT_RAW");
+    const char *raw = nc_devenv("NC_VOICE_OUT_RAW");
     if (raw && raw[0]) {
         c->out_raw = fopen(raw, "wb");
     }
 #endif
     nc_log("xbased-native-usb", "communicator in player 1's controller (slot A)%s", c->out_raw ? ", earpiece to a file" : "");
     return &c->dev;
+}
+
+/* The run's end, phase 1 (nc_dev_stop, after OHCI's frame thread is
+ * joined): the system's microphone and earpiece closed (no callback of
+ * theirs comes after it), the earpiece's file closed, SDL's audio let go of
+ * as much as each one took it. */
+void nc_comm_stop(void)
+{
+    for (Comm *c = g_comms; c; c = c->next) {
+        if (c->mic) {
+            SDL_DestroyAudioStream(c->mic);
+            c->mic = NULL;
+        }
+        if (c->ear) {
+#ifdef XBASED_UWP
+            uwp_audio_close(c->ear);
+#else
+            SDL_DestroyAudioStream(c->ear);
+#endif
+            c->ear = NULL;
+        }
+        if (c->out_raw) {
+            fclose(c->out_raw);
+            c->out_raw = NULL;
+        }
+#ifndef XBASED_UWP
+        if (c->audio) {
+            SDL_QuitSubSystem(SDL_INIT_AUDIO);
+            c->audio = false;
+        }
+#endif
+    }
+}
+
+/* Phase 2 (ohci.c nc_dev_ohci_end): the communicators freed, a test's WAV
+ * with them */
+void nc_comm_end(void)
+{
+    while (g_comms) {
+        Comm *c = g_comms;
+        g_comms = c->next;
+        SDL_free(c->wav);
+        free(c);
+    }
 }

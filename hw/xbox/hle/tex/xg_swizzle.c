@@ -1,8 +1,13 @@
 /*
  * xbased HLE GPU — NV2A swizzle (own implementation of the standard
- * interleaved-bit layout; a mask-increment loop and 4x4 blocks).
+ * interleaved-bit layout; scalar mask-increment loop + 4x4 blocks, NEON for
+ * 1, 2 and 4 bytes a texel).
  */
 #include "hw/xbox/hle/tex/xg_swizzle.h"
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 static void masks(uint32_t w, uint32_t h, uint32_t d,
                   uint32_t *mx, uint32_t *my, uint32_t *mz)
@@ -73,6 +78,135 @@ void hle_xg_swizzle_rect_ref(const uint8_t *src, uint32_t pitch, const HleXgRect
     }
 }
 
+#if defined(__aarch64__)
+/*
+ * Byte-pointer loads/stores: guest pitches and base addresses need not be
+ * 4/8-byte aligned, and LD1/ST1 of bytes carry no alignment assumption.
+ */
+static inline uint64x2_t ld_q(const uint8_t *p)
+{
+    return vreinterpretq_u64_u8(vld1q_u8(p));
+}
+
+static inline void st_q(uint8_t *p, uint64x2_t v)
+{
+    vst1q_u8(p, vreinterpretq_u8_u64(v));
+}
+
+/* 4 bytes/texel, w,h >= 4, rect and point 4-aligned. */
+static void swz_neon(const uint8_t *src, uint32_t pitch, const HleXgRect *r,
+                     uint8_t *dst, uint32_t mx, uint32_t my, uint32_t px, uint32_t py)
+{
+    uint32_t mxh = mx & ~0x5u, myh = my & ~0xAu;
+    uint32_t sy = deposit(my, py);
+    for (uint32_t j = 0; j < r->h; j += 4) {
+        const uint8_t *r0 = src + (size_t)(r->y + j) * pitch + (size_t)r->x * 4;
+        const uint8_t *r1 = r0 + pitch;
+        const uint8_t *r2 = r1 + pitch;
+        const uint8_t *r3 = r2 + pitch;
+        uint32_t sx = deposit(mx, px);
+        for (uint32_t i = 0; i < r->w; i += 4) {
+            uint64x2_t a = ld_q(r0 + (size_t)i * 4);
+            uint64x2_t b = ld_q(r1 + (size_t)i * 4);
+            uint64x2_t c = ld_q(r2 + (size_t)i * 4);
+            uint64x2_t d = ld_q(r3 + (size_t)i * 4);
+            uint8_t *o = dst + (size_t)(sx | sy) * 4;
+            st_q(o, vzip1q_u64(a, b));
+            st_q(o + 16, vzip2q_u64(a, b));
+            st_q(o + 32, vzip1q_u64(c, d));
+            st_q(o + 48, vzip2q_u64(c, d));
+            sx = next_in(sx, mxh);
+        }
+        sy = next_in(sy, myh);
+    }
+}
+
+static void unswz_neon(const uint8_t *src, const HleXgRect *r, uint8_t *dst,
+                       uint32_t pitch, uint32_t mx, uint32_t my,
+                       uint32_t px, uint32_t py)
+{
+    uint32_t mxh = mx & ~0x5u, myh = my & ~0xAu;
+    uint32_t sy = deposit(my, r->y);
+    for (uint32_t j = 0; j < r->h; j += 4) {
+        uint8_t *d0 = dst + (size_t)(py + j) * pitch + (size_t)px * 4;
+        uint8_t *d1 = d0 + pitch;
+        uint8_t *d2 = d1 + pitch;
+        uint8_t *d3 = d2 + pitch;
+        uint32_t sx = deposit(mx, r->x);
+        for (uint32_t i = 0; i < r->w; i += 4) {
+            const uint8_t *s = src + (size_t)(sx | sy) * 4;
+            uint64x2_t q0 = ld_q(s), q1 = ld_q(s + 16);
+            uint64x2_t q2 = ld_q(s + 32), q3 = ld_q(s + 48);
+            st_q(d0 + (size_t)i * 4, vzip1q_u64(q0, q1));
+            st_q(d1 + (size_t)i * 4, vzip2q_u64(q0, q1));
+            st_q(d2 + (size_t)i * 4, vzip1q_u64(q2, q3));
+            st_q(d3 + (size_t)i * 4, vzip2q_u64(q2, q3));
+            sx = next_in(sx, mxh);
+        }
+        sy = next_in(sy, myh);
+    }
+}
+
+/* 2 bytes/texel: a block's words (2 texels each) are rows 0, 1, 0, 1, then
+ * 2, 3, 2, 3: the even ones rows 0 and 2, the odd ones rows 1 and 3. */
+static void unswz_neon2(const uint8_t *src, const HleXgRect *r, uint8_t *dst,
+                        uint32_t pitch, uint32_t mx, uint32_t my,
+                        uint32_t px, uint32_t py)
+{
+    uint32_t mxh = mx & ~0x5u, myh = my & ~0xAu;
+    uint32_t sy = deposit(my, r->y);
+    for (uint32_t j = 0; j < r->h; j += 4) {
+        uint8_t *d0 = dst + (size_t)(py + j) * pitch + (size_t)px * 2;
+        uint8_t *d1 = d0 + pitch;
+        uint8_t *d2 = d1 + pitch;
+        uint8_t *d3 = d2 + pitch;
+        uint32_t sx = deposit(mx, r->x);
+        for (uint32_t i = 0; i < r->w; i += 4) {
+            const uint8_t *s = src + (size_t)(sx | sy) * 2;
+            uint32x4_t a = vreinterpretq_u32_u8(vld1q_u8(s));
+            uint32x4_t b = vreinterpretq_u32_u8(vld1q_u8(s + 16));
+            uint8x16_t e = vreinterpretq_u8_u32(vuzp1q_u32(a, b));
+            uint8x16_t o = vreinterpretq_u8_u32(vuzp2q_u32(a, b));
+            vst1_u8(d0 + (size_t)i * 2, vget_low_u8(e));
+            vst1_u8(d1 + (size_t)i * 2, vget_low_u8(o));
+            vst1_u8(d2 + (size_t)i * 2, vget_high_u8(e));
+            vst1_u8(d3 + (size_t)i * 2, vget_high_u8(o));
+            sx = next_in(sx, mxh);
+        }
+        sy = next_in(sy, myh);
+    }
+}
+
+/* 1 byte/texel: the same with halfwords (2 texels each) in one register. */
+static void unswz_neon1(const uint8_t *src, const HleXgRect *r, uint8_t *dst,
+                        uint32_t pitch, uint32_t mx, uint32_t my,
+                        uint32_t px, uint32_t py)
+{
+    uint32_t mxh = mx & ~0x5u, myh = my & ~0xAu;
+    uint32_t sy = deposit(my, r->y);
+    for (uint32_t j = 0; j < r->h; j += 4) {
+        uint8_t *d0 = dst + (size_t)(py + j) * pitch + px;
+        uint8_t *d1 = d0 + pitch;
+        uint8_t *d2 = d1 + pitch;
+        uint8_t *d3 = d2 + pitch;
+        uint32_t sx = deposit(mx, r->x);
+        for (uint32_t i = 0; i < r->w; i += 4) {
+            uint16x8_t q = vreinterpretq_u16_u8(vld1q_u8(src + (sx | sy)));
+            uint32x4_t e = vreinterpretq_u32_u16(vuzp1q_u16(q, q));
+            uint32x4_t o = vreinterpretq_u32_u16(vuzp2q_u16(q, q));
+            uint32_t r0 = vgetq_lane_u32(e, 0), r1 = vgetq_lane_u32(o, 0);
+            uint32_t r2 = vgetq_lane_u32(e, 1), r3 = vgetq_lane_u32(o, 1);
+            memcpy(d0 + i, &r0, 4);
+            memcpy(d1 + i, &r1, 4);
+            memcpy(d2 + i, &r2, 4);
+            memcpy(d3 + i, &r3, 4);
+            sx = next_in(sx, mxh);
+        }
+        sy = next_in(sy, myh);
+    }
+}
+#endif
+
 /* Whole 4x4 blocks: each one's 16 texels are contiguous in the swizzled
  * texture (both sides at least 4, the rect and point 4-aligned). */
 static bool blocks_ok(uint32_t mx, uint32_t my, const HleXgRect *r, uint32_t px, uint32_t py)
@@ -95,7 +229,14 @@ void hle_xg_swizzle_rect(const uint8_t *src, uint32_t pitch, const HleXgRect *r,
     const HleXgRect *rr = r ? r : &all;
     uint32_t mx, my, mz;
     masks(w, h, 1, &mx, &my, &mz);
+#if defined(__aarch64__)
+    if (neon_ok(mx, my, rr, px, py, bpp)) {
+        swz_neon(src, pitch, rr, dst, mx, my, px, py);
+        return;
+    }
+#else
     (void)neon_ok;
+#endif
     uint32_t sy = deposit(my, py);
     for (uint32_t j = 0; j < rr->h; j++) {
         const uint8_t *s = src + (size_t)(rr->y + j) * pitch + (size_t)rr->x * bpp;
@@ -116,6 +257,13 @@ void hle_xg_unswizzle_rect(const uint8_t *src, uint32_t w, uint32_t h,
     const HleXgRect *rr = r ? r : &all;
     uint32_t mx, my, mz;
     masks(w, h, 1, &mx, &my, &mz);
+#if defined(__aarch64__)
+    if (blocks_ok(mx, my, rr, px, py) && (bpp == 4 || bpp == 2 || bpp == 1)) {
+        (bpp == 4 ? unswz_neon : bpp == 2 ? unswz_neon2 : unswz_neon1)(src, rr, dst, pitch, mx, my,
+                                                                       px, py);
+        return;
+    }
+#endif
     uint32_t sy = deposit(my, rr->y);
     for (uint32_t j = 0; j < rr->h; j++) {
         uint8_t *d = dst + (size_t)(py + j) * pitch + (size_t)px * bpp;
@@ -150,8 +298,16 @@ void hle_xg_unswizzle_rect_p8(const uint8_t *src, uint32_t w, uint32_t h,
                     /* a row's 16 bytes in one store (the arena is write-combined) */
                     const uint8_t *at = k_at + y * 4;
                     uint8_t *o = d + (size_t)y * pitch + (size_t)i * 4;
+#if defined(__aarch64__)
+                    uint32x4_t v = vld1q_dup_u32(&pal[s[at[0]]]);
+                    v = vld1q_lane_u32(&pal[s[at[1]]], v, 1);
+                    v = vld1q_lane_u32(&pal[s[at[2]]], v, 2);
+                    v = vld1q_lane_u32(&pal[s[at[3]]], v, 3);
+                    vst1q_u8(o, vreinterpretq_u8_u32(v));
+#else
                     uint32_t v[4] = { pal[s[at[0]]], pal[s[at[1]]], pal[s[at[2]]], pal[s[at[3]]] };
                     memcpy(o, v, 16);
+#endif
                 }
                 sx = next_in(sx, mxh);
             }

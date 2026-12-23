@@ -15,6 +15,7 @@
  * its definitions after forcedeth.c (cromwell, GPL-2+).
  */
 #include "native/dev/dev.h"
+#include "native/core/devenv.h"
 #include "native/core/irq.h"
 #include "native/core/mmio.h"
 #include "native/core/nc.h"
@@ -26,6 +27,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#ifdef __APPLE__
+#define accept(...) nvnet_accept(__VA_ARGS__)   /* (macOS: sys/socket.h's in every source, nc_macos.h) */
+#endif
 
 #define NVNET_BASE 0xFEF00000u
 #define NVNET_SIZE 0x400u
@@ -116,6 +121,10 @@ typedef struct Nvnet {
 
 static Nvnet g_nv;
 static int g_trace;                     /* NC_TRACE_NVNET: register writes, frames (first 400) */
+static bool g_made;                     /* g_nv's lock and condition made (nc_dev_nvnet_init) */
+static pthread_t g_thread;
+static bool g_thread_on;
+static bool g_stop;                     /* nc_dev_nvnet_stop: the device thread ends */
 
 #define TRACE(...)                                     \
     do {                                               \
@@ -448,7 +457,7 @@ static void station_address(Nvnet *s)
  * consoles' broadcasts long before). */
 static bool receive_one(Nvnet *s)
 {
-    static uint8_t buf[NC_NET_FRAME_MAX];
+    static uint8_t buf[NC_NET_FRAME_MAX];   /* (scratch: the device thread's alone) */
     if (!nc_net_peek()) {
         return false;
     }
@@ -569,9 +578,10 @@ static void *nvnet_thread(void *arg)
 {
     Nvnet *s = arg;
     nc_pause_register("nvnet");
-    for (;;) {
+    while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
         if (nc_paused()) {
             nc_pause_wait();
+            continue;                       /* (the run may be ending) */
         }
         pthread_mutex_lock(&s->lock);
         if (s->autoneg_at && now_ns() >= s->autoneg_at) {
@@ -598,6 +608,7 @@ static void *nvnet_thread(void *arg)
         }
         nc_pause_idle(false);
     }
+    nc_pause_idle(true);                    /* (gone: nothing waits for it to park) */
     return NULL;
 }
 
@@ -619,9 +630,12 @@ void nc_dev_nvnet_init(struct NcVm *vm)
 {
     Nvnet *s = &g_nv;
     s->vm = vm;
-    g_trace = getenv("NC_TRACE_NVNET") ? 400 : 0;
-    pthread_mutex_init(&s->lock, NULL);
-    pthread_cond_init(&s->kick, NULL);
+    g_trace = nc_devenv("NC_TRACE_NVNET") ? 400 : 0;
+    if (!g_made) {
+        pthread_mutex_init(&s->lock, NULL);
+        pthread_cond_init(&s->kick, NULL);
+        g_made = true;
+    }
     nvnet_reset(s);
     static NcMmioDev dev = {
         .name = "nvnet",
@@ -633,10 +647,34 @@ void nc_dev_nvnet_init(struct NcVm *vm)
     };
     nc_mmio_register(&dev);
     if (nc_net_mode() != NC_NET_OFF) {
-        pthread_t t;
-        pthread_create(&t, NULL, nvnet_thread, s);
-        pthread_detach(t);
+        g_thread_on = pthread_create(&g_thread, NULL, nvnet_thread, s) == 0;
     }
+}
+
+/* The run's end, phase 1 (nc_dev_stop): the device thread ends and is
+ * joined, before the network's own (nc_net_run_stop). */
+void nc_dev_nvnet_stop(void)
+{
+    if (g_thread_on) {
+        /* (a wait for a frame ends within 20 ms, nc_net_wait_rx) */
+        __atomic_store_n(&g_stop, true, __ATOMIC_RELEASE);
+        pthread_join(g_thread, NULL);
+        g_thread_on = false;
+    }
+}
+
+/* Phase 2 (nc_dev_end): the controller as before the first run, its lock
+ * and condition made again by the next init. */
+void nc_dev_nvnet_end(void)
+{
+    if (g_made) {
+        pthread_mutex_destroy(&g_nv.lock);
+        pthread_cond_destroy(&g_nv.kick);
+        g_made = false;
+    }
+    memset(&g_nv, 0, sizeof(g_nv));
+    g_trace = 0;
+    g_stop = false;
 }
 
 void nc_dev_nvnet_phy_init(void)

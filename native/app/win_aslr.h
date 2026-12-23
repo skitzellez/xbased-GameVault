@@ -6,10 +6,10 @@
  * ASLR do that. With bottom-up ASLR turned off (Windows Security, Exploit
  * protection, for the whole system), Windows puts the process's first
  * memory at the bottom of the address space, where every XBE goes
- * (0x10000), before any of xbased's code runs. So xbased's processes start
- * their games with both turned on for those processes alone (a process
- * creation attribute, no setting changed), and a process started without
- * them, finding its low memory taken, starts itself again that way.
+ * (0x10000), before any of xbased's code runs. So xbased, started without
+ * them and finding its low memory taken, starts itself again at once with
+ * both turned on for its process alone (a process creation attribute, no
+ * setting changed), before its window: that one process runs everything.
  */
 #ifndef XBASED_WIN_ASLR_H
 #define XBASED_WIN_ASLR_H
@@ -18,19 +18,8 @@
 #include <stdbool.h>
 #include <windows.h>
 
-/* CreateProcessA (the process code page is UTF-8) with bottom-up and
- * high-entropy ASLR on for the new process; without the attribute where
- * Windows doesn't take it. */
-bool xb_spawn(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *pi);
-/* ... the new process given this one's handle inherit (inheritable), no
- * other; NULL, none */
-bool xb_spawn_inherit(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *pi, void *inherit);
-/* ... with CreateProcess's creation flags (CREATE_SUSPENDED) */
-bool xb_spawn_flags(const char *exe, char *cmd, const char *dir, PROCESS_INFORMATION *pi, void *inherit,
-                    DWORD flags);
-
 /* At main's start: the low 4 GiB taken by the host and this process without
- * bottom-up ASLR, it runs itself again (xb_spawn), waits and ends with that
+ * bottom-up ASLR, it runs itself again with it, waits and ends with that
  * run's exit code. Otherwise it returns. */
 void xb_aslr_check(void);
 

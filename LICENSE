@@ -59,6 +59,10 @@ above:
   1.0.29 (https://libusb.info), built into the executable, GNU Lesser General
   Public License version 2.1 or later (licenses/libusb.license.txt). The Xbox
   package has none of it.
+- The Android app loads GPU drivers of the user's own through libadrenotools
+  by Billy Laws (https://github.com/bylaws/libadrenotools), with its
+  linkernsbypass, BSD 2-Clause (licenses/libadrenotools.license.txt), as
+  native/third_party/adrenotools has it with xbased's fixes.
 - The Xbox Series X|S package (tools/release/package_xbox.ps1) also carries
   three prebuilt libraries, each in its licenses folder: SDL3 as the
   SDL3-uwp project builds it for UWP apps (zlib,

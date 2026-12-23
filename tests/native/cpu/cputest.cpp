@@ -18,7 +18,7 @@
  * part the translator adds, or check values given here. Known gaps are
  * listed as such and don't fail the run.
  *
- *   cmake --build <build> --target cputest && <build>/cputest [-v] [name...]
+ *   cmake --build <build> --target cputest && <build>/cputest [-v] [--times=N] [name...]
  *   <build>/cputest --bench     what the translator's transitions cost
  *
  * Exit code: the number of failed tests.
@@ -26,11 +26,16 @@
 #include "native/cpu/cpu.h"
 #include "native/cpu/x64asm.h"
 #include "native/cpu/rcp_p3.h"
+#include "native/cpu/rsqrt_p3.h"
+#ifdef NC_CPU_INTERP
+#include "native/cpu/cpu_common.h"
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <time.h>
 #endif
 
 #include <cstdarg>
@@ -44,6 +49,7 @@
 /* ------------------------------------------- what cpu_x86.cpp links to */
 
 static bool g_verbose;
+static int g_times = 1;         /* --times=N: every test's runs N times over (other random states) */
 
 extern "C" {
 volatile int g_nc_idle_waiting;
@@ -172,6 +178,19 @@ static bool build_native()
     a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_RAX), I((int64_t)(uintptr_t)g_host_fx)});
     a.op(ZYDIS_MNEMONIC_FXSAVE, {M(ZYDIS_REGISTER_RAX, 0, 512)});
     a.op(ZYDIS_MNEMONIC_FXRSTOR, {M(ZYDIS_REGISTER_R8, offsetof(State, fx), 512)});
+#ifndef _WIN32
+    /* Linux leaves DS and ES null in 64-bit mode: compatibility mode's data
+     * accesses through them would fault (its flat data selector, 0x2B) */
+    a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_EAX), I(0x2B)});
+    a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_DS), R(ZYDIS_REGISTER_AX)});
+    a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_ES), R(ZYDIS_REGISTER_AX)});
+#endif
+    /* SS reloaded from its own selector: on AMD processors a return from
+     * the kernel (SYSRET) can leave SS's selector right and its hidden
+     * attributes unusable, which 64-bit mode ignores and compatibility mode
+     * doesn't: the test's first push faulted, one run of cputest in ten
+     * or so on a Ryzen 7 5800X3D, in the x87 fuzz tests most often */
+    a.bytes({0x8C, 0xD0, 0x8E, 0xD0});  /* mov eax, ss; mov ss, eax */
     a.op(ZYDIS_MNEMONIC_PUSH, {M(ZYDIS_REGISTER_R8, offsetof(State, eflags), 8)});
     a.op(ZYDIS_MNEMONIC_POPFQ, {});
     for (int i = 0; i < 8; i++) {
@@ -398,7 +417,11 @@ static void default_state(State &s)
     s.r[ESI] = DATA + 0x2000;
     s.r[EDI] = DATA + 0x3000;
     s.eflags = 0x202 | (rnd() & ARITH);
+#ifdef NC_CPU_INTERP
+    const uint16_t fcw = 0x027F;    /* the interpreter's x87 computes in double precision */
+#else
     const uint16_t fcw = 0x037F;
+#endif
     const uint32_t mxcsr = 0x1F80;
     memcpy(s.fx + 0, &fcw, 2);
     memcpy(s.fx + 24, &mxcsr, 4);
@@ -427,6 +450,22 @@ static bool ignored(const Test &t, uint32_t addr)
         }
     }
     return false;
+}
+
+/* ST(i) of two results alike: the interpreter's in double precision, and
+ * an empty register's stale contents not compared */
+static bool st_equal(const Fp &a, const Fp &b, int i)
+{
+#ifdef NC_CPU_INTERP
+    const unsigned top = (b.fsw >> 11) & 7;
+    if (!(b.ftw & (1u << ((top + i) & 7)))) {
+        return true;
+    }
+    const double x = nc_f80_to_double(a.st[i]), y = nc_f80_to_double(b.st[i]);
+    return !memcmp(&x, &y, 8);
+#else
+    return !memcmp(a.st[i], b.st[i], 10);
+#endif
 }
 
 /* One run of a test's iteration; "" when both results agree. */
@@ -492,7 +531,7 @@ static std::string run_once(const Test &t, uint64_t seed)
             why += buf;
         }
         for (int i = 0; i < 8; i++) {
-            if (memcmp(a.st[i], b.st[i], 10)) {
+            if (!st_equal(a, b, i)) {
                 why += "st" + std::to_string(i) + " " + hex(a.st[i], 10) + ", the processor's " + hex(b.st[i], 10) + "; ";
             }
             if (memcmp(a.xmm[i], b.xmm[i], 16)) {
@@ -516,6 +555,12 @@ static std::string run_once(const Test &t, uint64_t seed)
     }
     if (diffs > 1) {
         why += std::to_string(diffs) + " bytes differ; ";
+    }
+    if (!why.empty()) {
+        /* what it started from (a random state's) */
+        snprintf(buf, sizeof(buf), "from eax %08x ecx %08x edx %08x flags %03x; ", in.r[EAX], in.r[ECX], in.r[EDX],
+                 in.eflags & FLAGS_ALL);
+        why += buf;
     }
     return why;
 }
@@ -680,7 +725,9 @@ static void define_tests()
                              0xD1, 0xD1,                /* rcl ecx, 1 */
                              0xD1, 0xDA,                /* rcr edx, 1 */
                              0xD1, 0xE0, 0xD1, 0xE8,    /* shl eax, 1; shr eax, 1 */
-                             0xD1, 0xF8}).iters = 16;   /* sar eax, 1 (count 1: every flag defined) */
+                             0xD1, 0xF8});              /* sar eax, 1 (count 1: every flag defined but AF) */
+    g_tests.back().iters = 16;
+    g_tests.back().fmask = FLAGS_ALL & ~0x10u;
     T("bits", {0x25, 0x1F, 0x00, 0x00, 0x00,            /* and eax, 31 */
                0x0F, 0xAB, 0x03,                        /* bts [ebx], eax */
                0x0F, 0xB3, 0x43, 0x04,                  /* btr [ebx+4], eax */
@@ -717,11 +764,16 @@ static void define_tests()
                                         0x36, 0x8B, 0x53, 0x08,         /* mov edx, ss:[ebx+8] */
                                         0x2E, 0x8B, 0x73, 0x0C});       /* mov esi, cs:[ebx+12] */
     T("xlat, cwd family", {0xD7, 0x98, 0x66, 0x98, 0x99, 0x66, 0x99});
+#ifdef NC_CPU_INTERP
+    /* (the interpreter takes them: an access under 64 KiB faults here, so the address only) */
+    T("16-bit addressing (67)", {0x67, 0x8D, 0x40, 0x05, 0x67, 0x8D, 0x43, 0xFE}); /* lea eax, [bx+si+5]; lea eax, [bp+di-2] */
+#else
     {
         Test &t = T("16-bit addressing (67)", {0x67, 0x8B, 0x07});       /* mov eax, [bx] */
         t.no_native = true;
         t.gap = "memory operands with a 16-bit address size aren't translated";
     }
+#endif
 
     /* ---- strings ---- */
     T("rep movs, stos, cmps, scas, lods", {0xFC, 0xB9, 0x10, 0x00, 0x00, 0x00, 0xF3, 0xA4,      /* cld; rep movsb x16 */
@@ -795,6 +847,9 @@ static void define_tests()
                                                 0xDB, 0x7B, 0x20});             /* fstp tbyte [ebx+32] */
         /* the last instruction's and operand's pointers: the host's, in translated code */
         t.ignore = {{DATA + 0x1000 + 64 + 12, 16}, {DATA + 0x1000 + 256 + 12, 16}};
+#ifdef NC_CPU_INTERP
+        t.gap = "80-bit constants (FLDPI and the like) stored as 80 bits: the interpreter's are doubles";
+#endif
     }
     {
         Test &t = T("fxsave, fxrstor", {0xD9, 0xE8,                     /* fld1 */
@@ -803,6 +858,9 @@ static void define_tests()
                                         0x0F, 0xAE, 0x8B, 0x00, 0x02, 0x00, 0x00});     /* fxrstor [ebx+512] */
         /* pointers as above; XMM8-15's and the reserved bytes: 64-bit mode's FXSAVE writes more of the image */
         t.ignore = {{DATA + 0x1000 + 512 + 6, 18}, {DATA + 0x1000 + 512 + 288, 224}};
+#ifdef NC_CPU_INTERP
+        t.ignore.push_back({DATA + 0x1000 + 512 + 28, 4}); /* MXCSR_MASK: the host's, not a Pentium III's */
+#endif
     }
     T("mmx", {0x0F, 0x6F, 0x03,                 /* movq mm0, [ebx] */
               0x0F, 0x6F, 0x4B, 0x08,           /* movq mm1, [ebx+8] */
@@ -841,17 +899,18 @@ static void define_tests()
                   0xF3, 0x0F, 0x2D, 0x43, 0x10});       /* cvtss2si eax, [ebx+16] */
     T("nops", {0x90, 0x0F, 0x1F, 0x40, 0x00, 0xF3, 0x90, 0x66, 0x90, 0x8D, 0x76, 0x00});
 
-    /* RCPSS / RCPPS: the Pentium III's (rcp_p3.h), whatever the host's own
-     * give: checked against the model, not the processor */
-    {
-        const uint8_t op = 0x53;
-        uint32_t (*model)(uint32_t) = nc_rcp_model;
+    /* RCPSS / RCPPS and RSQRTSS / RSQRTPS: the Pentium III's (rcp_p3.h,
+     * rsqrt_p3.h), whatever the host's own give: checked against the model,
+     * not the processor */
+    for (const bool rsqrt : {false, true}) {
+        const uint8_t op = rsqrt ? 0x52 : 0x53;
+        uint32_t (*model)(uint32_t) = rsqrt ? nc_rsqrt_model : nc_rcp_model;
         auto lane = [](const uint8_t *x, int i) {
             uint32_t v;
             memcpy(&v, x + 4 * i, 4);
             return v;
         };
-        Test &t = T("rcpss, rcpps", {0x0F, op, 0xC1,           /* rcpps xmm0, xmm1 */
+        Test &t = T(rsqrt ? "rsqrtss, rsqrtps" : "rcpss, rcpps", {0x0F, op, 0xC1,           /* rcpps xmm0, xmm1 */
                               0xF3, 0x0F, op, 0x13,     /* rcpss xmm2, [ebx] */
                               0x0F, op, 0x1E,           /* rcpps xmm3, [esi] */
                               0xF3, 0x0F, op, 0xE5,     /* rcpss xmm4, xmm5 */
@@ -901,7 +960,7 @@ static void define_tests()
         /* the same over 512 blocks of random memory: movaps xmm1, [esi]; rcpps xmm0, xmm1;
          * movaps [edi], xmm0; rcpss xmm2, [esi+4]; movss [edi+0x2000], xmm2; add esi, 16;
          * add edi, 16; dec ecx; jnz */
-        Test &m = T("rcpps over memory", Code({0xB9}).d(512)({0x0F, 0x28, 0x0E, 0x0F, op, 0xC1, 0x0F, 0x29, 0x07,
+        Test &m = T(rsqrt ? "rsqrtps over memory" : "rcpps over memory", Code({0xB9}).d(512)({0x0F, 0x28, 0x0E, 0x0F, op, 0xC1, 0x0F, 0x29, 0x07,
                                                      0xF3, 0x0F, op, 0x56, 0x04,
                                                      0xF3, 0x0F, 0x11, 0x97, 0x00, 0x20, 0x00, 0x00,
                                                      0x83, 0xC6, 0x10, 0x83, 0xC7, 0x10, 0x49, 0x75, 0xE1}));
@@ -910,7 +969,7 @@ static void define_tests()
             s.r[ESI] = DATA;
             s.r[EDI] = DATA + 0x2000;
         };
-        m.check = [model](const State &, const State &, std::string &why) {
+        m.check = [model, rsqrt](const State &, const State &, std::string &why) {
             const uint8_t *mm = (const uint8_t *)(uintptr_t)DATA;
             unsigned bad = 0;
             char b[160];
@@ -920,7 +979,8 @@ static void define_tests()
                     memcpy(&x, mm + 16 * i + 4 * (l < 4 ? l : 1), 4);
                     memcpy(&y, mm + (l < 4 ? 0x2000 + 16 * i + 4 * l : 0x4000 + 16 * i), 4);
                     if (y != model(x) && bad++ < 3) {
-                        snprintf(b, sizeof(b), "rcp%s(%08x) %08x, the model's %08x; ", l < 4 ? "ps" : "ss", x, y, model(x));
+                        snprintf(b, sizeof(b), "%s%s(%08x) %08x, the model's %08x; ", rsqrt ? "rsqrt" : "rcp",
+                                 l < 4 ? "ps" : "ss", x, y, model(x));
                         why += b;
                     }
                 }
@@ -952,6 +1012,9 @@ static void define_tests()
             c({0xDB, 0x7B, (uint8_t)(0x10 * i)});                               /* fstp tbyte [ebx + 16i] */
         }
         T("an interrupt in x87 code eight deep, the host using the x87", c).fmask = 0;
+#ifdef NC_CPU_INTERP
+        g_tests.back().gap = "80-bit constants (FLDPI and the like) stored as 80 bits: the interpreter's are doubles";
+#endif
     }
 
     /* ---- FS: the KPCR's base added (the host's own run takes absolute addresses) ---- */
@@ -1048,6 +1111,319 @@ static void define_tests()
 
 /* ------------------------------------------------------------ benchmark */
 
+/* ------------------------------------------------- randomized instructions */
+
+/* One instruction (or a short sequence) at a time from many random states:
+ * the registers, the flags, XMM0-7, MMX0-2 and the data are random on each
+ * of a test's runs. Flags an instruction leaves undefined are masked. */
+static Test &Fz(const std::string &name, Code c, uint32_t fmask)
+{
+    Test &t = T(("fuzz " + name).c_str(), std::move(c));
+    t.fmask = fmask;
+    t.iters = 48;
+    return t;
+}
+
+static const char *const k_alu[8] = {"add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"};
+static const char *const k_shift[8] = {"rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar"};
+
+/* random doubles' high words: mostly of a moderate size (results that
+ * neither overflow nor underflow a double, which an 80-bit register would
+ * hold), now and then an infinity or a NaN (the low word nonzero: NaNs) */
+static uint32_t fp_high()
+{
+    static const uint32_t special[] = {0x7FF00000u, 0xFFF00000u, 0x7FF80000u, 0x7FF40000u};
+    const uint32_t r = rnd();
+    if ((r & 15) == 0) {
+        return special[(r >> 4) % 4];
+    }
+    return (r & 0x800FFFFFu) | (0x3C0u + ((r >> 20) % 0x80u)) << 20;
+}
+
+/* random floats in the XMM registers, specials now and then */
+static void sse_values(State &s)
+{
+    static const uint32_t special[] = {0, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7FA00000u,
+                                       0x00000001u, 0x807FFFFFu, 0x3F800000u, 0x4F000000u, 0xCF000000u};
+    for (int i = 0; i < 32; i++) {
+        uint32_t v = rnd();
+        if ((v & 7) == 0) {
+            v = special[(v >> 3) % 11];
+        } else if (v & 8) {
+            v = (v & 0x807FFFFFu) | (0x60u + ((v >> 23) % 0x40u)) << 23;
+        }
+        memcpy(s.fx + 160 + 4 * i, &v, 4);
+    }
+}
+
+/* MMX values in MM0-2: an MMX register's 80 bits, exponent and sign all ones */
+static void mmx_values(State &s)
+{
+    for (int i = 0; i < 3; i++) {
+        const uint32_t lo = rnd(), hi = rnd();
+        memcpy(s.fx + 32 + 16 * i, &lo, 4);
+        memcpy(s.fx + 32 + 16 * i + 4, &hi, 4);
+        s.fx[32 + 16 * i + 8] = s.fx[32 + 16 * i + 9] = 0xFF;
+    }
+}
+
+static void define_fuzz()
+{
+    const uint32_t CF = 0x1, PF = 0x4, AF = 0x10, ZF = 0x40, SF = 0x80, OF = 0x800;
+    const uint32_t A = ARITH;
+
+    /* ---- the ALU, every form ---- */
+    for (uint8_t o = 0; o < 8; o++) {
+        const uint32_t m = (o == 1 || o == 4 || o == 6) ? A & ~AF : A;
+        const uint8_t b = (uint8_t)(o * 8), r = (uint8_t)(o << 3);
+        const std::string n = k_alu[o];
+        Fz(n + " r8", {b, 0xC8, b, 0xE5}, m);                       /* op al, cl; op ch, ah */
+        Fz(n + " m8", {b, 0x0B, (uint8_t)(b + 2), 0x53, 0x05}, m);  /* op [ebx], cl; op dl, [ebx+5] */
+        Fz(n + " r32", {(uint8_t)(b + 1), 0xC8}, m);
+        Fz(n + " r16", {0x66, (uint8_t)(b + 1), 0xD1}, m);
+        Fz(n + " m32", {(uint8_t)(b + 1), 0x0B, (uint8_t)(b + 3), 0x53, 0x06}, m);
+        Fz(n + " imm", Code({(uint8_t)(b + 4), 0x7F, (uint8_t)(b + 5)}).d(0x89ABCDEF)
+                           ({0x80, (uint8_t)(0xC1 | r), 0x81, 0x83, (uint8_t)(0xC2 | r), 0xF0,
+                             0x81, (uint8_t)(0x03 | r)}).d(0x7FFFFFFF)({0x66, 0x83, (uint8_t)(0xC6 | r), 0x80}), m);
+    }
+    for (uint8_t r = 0; r < 8; r++) {
+        if (r == 4) {
+            continue;
+        }
+        Fz("inc, dec r" + std::to_string(r), {(uint8_t)(0x40 + r), (uint8_t)(0x48 + r), (uint8_t)(0x48 + r),
+                                               0x66, (uint8_t)(0x40 + r)}, A);
+    }
+    Fz("inc, dec m", {0xFE, 0x03, 0xFF, 0x4B, 0x04, 0x66, 0xFF, 0x43, 0x08, 0xFE, 0xC4, 0xFE, 0xCD}, A);
+    Fz("not, neg", {0xF7, 0xD1, 0xF7, 0xD8, 0xF6, 0xDE, 0x66, 0xF7, 0x5B, 0x02}, A);
+    Fz("neg zero", {0x31, 0xC0, 0xF7, 0xD8, 0xF6, 0xDC}, A);
+    Fz("mul, imul one operand", {0xF7, 0xE1, 0x89, 0xC6, 0xF6, 0xE9, 0x66, 0xF7, 0x63, 0x02, 0xF7, 0x2B}, CF | OF);
+    Fz("imul two and three operands", Code({0x0F, 0xAF, 0xC1, 0x69, 0xD1}).d(0x12345)({0x6B, 0xF2, 0x91,
+                                            0x66, 0x0F, 0xAF, 0x43, 0x02, 0x66, 0x6B, 0xC9, 0x7F}), CF | OF);
+    {
+        Test &t = Fz("div, idiv 32", {0xF7, 0xF1, 0x89, 0xC6, 0x99, 0xF7, 0xF9}, 0);
+        t.setup = [](State &s) {
+            s.r[EDX] = s.r[EDX] % (s.r[ECX] | 1);
+            s.r[ECX] |= 1;
+            if (s.r[ECX] == 0xFFFFFFFFu) {
+                s.r[ECX] = 3;
+            }
+        };
+        Test &u = Fz("div, idiv 8 and 16", {0xF6, 0xF1, 0x66, 0x98, 0xF6, 0xF9, 0x66, 0x31, 0xD2, 0x66, 0xF7, 0xF1}, 0);
+        u.setup = [](State &s) {
+            /* CL 0x80-0xFD: above AH for DIV; -128..-3 for IDIV of a sign-extended AL */
+            s.r[EAX] &= 0x7FFF;
+            s.r[ECX] = (s.r[ECX] & 0xFFFF0000u) | 0x0100 | 0x80 | (rnd() % 0x7E);
+        };
+    }
+
+    /* ---- shifts and rotates: count 1, CL, an immediate; 8, 16 and 32 bits ---- */
+    for (uint8_t r = 0; r < 8; r++) {
+        if (r == 6) {
+            continue;
+        }
+        const bool rot = r < 4;
+        const uint8_t m = (uint8_t)(0xC0 | r << 3);
+        Fz(std::string(k_shift[r]) + " 1", {0xD1, m, 0xD0, (uint8_t)(m | 5), 0x66, 0xD1, (uint8_t)(m | 2)},
+           rot ? CF | OF : A & ~AF);
+        Fz(std::string(k_shift[r]) + " cl", {0xD3, m, 0x66, 0xD3, (uint8_t)(m | 2), 0xD2, (uint8_t)(m | 6),
+                                             0xD3, (uint8_t)(r << 3 | 3)}, rot ? CF : CF | SF | ZF | PF);
+        Fz(std::string(k_shift[r]) + " imm", {0xC1, m, 0x07, 0xC0, (uint8_t)(m | 2), 0x0D, 0xC1, (uint8_t)(m | 6), 0x1F},
+           rot ? CF : CF | SF | ZF | PF);
+    }
+    Fz("shld, shrd", {0x0F, 0xA5, 0xC8, 0x0F, 0xAD, 0xD6, 0x0F, 0xA4, 0xC2, 0x0B, 0x0F, 0xAC, 0x03, 0x11,
+                      0x66, 0x0F, 0xA4, 0xC8, 0x05}, CF | SF | ZF | PF);
+
+    /* ---- bits, conditions, moves ---- */
+    {
+        Test &t = Fz("bt, bts, btr, btc", {0x0F, 0xA3, 0xC8, 0x0F, 0xAB, 0xCA, 0x0F, 0xB3, 0xCE, 0x0F, 0xBB, 0xC8,
+                                          0x0F, 0xBA, 0xE2, 0x11, 0x0F, 0xBA, 0xF8, 0x2F,
+                                          0x0F, 0xAB, 0x0B, 0x0F, 0xB3, 0x4B, 0x08, 0x0F, 0xA3, 0x0B,
+                                          0x66, 0x0F, 0xBB, 0x0B, 0x0F, 0xBA, 0x2B, 0x47}, CF);
+        t.setup = [](State &s) { s.r[ECX] = (uint32_t)((int32_t)(rnd() % 4096) - 2048); };
+        Test &u = Fz("bsf, bsr", {0x0F, 0xBC, 0xC1, 0x0F, 0xBD, 0xD1, 0x66, 0x0F, 0xBC, 0x33}, ZF);
+        u.setup = [](State &s) {
+            if (rnd() & 1) {
+                s.r[ECX] &= 0xF0000;
+            }
+        };
+    }
+    static const uint8_t setters[][4] = {{0x39, 0xC8}, {0x38, 0xE9}, {0x01, 0xC8}, {0x66, 0x29, 0xC8},
+                                         {0x4A}, {0x21, 0xC8}, {0x85, 0xD2}, {0xF7, 0xD9}, {0x11, 0xD0},
+                                         {0x19, 0xC8}, {0xD1, 0xE2}};
+    static const uint8_t setter_len[] = {2, 2, 2, 3, 1, 2, 2, 2, 2, 2, 2};
+    for (unsigned k = 0; k < sizeof(setter_len); k++) {
+        Code c;
+        for (uint8_t cc = 0; cc < 16; cc++) {
+            c.b.insert(c.b.end(), setters[k], setters[k] + setter_len[k]);
+            c({0x0F, (uint8_t)(0x90 + cc), 0x04, 0x33,              /* setcc [ebx+esi] */
+               0x0F, (uint8_t)(0x40 + cc), 0x3C, 0x33,              /* cmovcc edi, [ebx+esi] */
+               0x46});                                              /* inc esi */
+        }
+        Test &t = Fz("setcc, cmovcc after flags " + std::to_string(k), c, A & ~AF);
+        t.setup = [](State &s) { s.r[ESI] = 0; };
+    }
+    Fz("movzx, movsx", {0x0F, 0xB6, 0xC1, 0x0F, 0xBE, 0xD5, 0x0F, 0xB7, 0x33, 0x0F, 0xBF, 0x7B, 0x02,
+                        0x66, 0x0F, 0xBE, 0xC9, 0x66, 0x0F, 0xB6, 0x53, 0x07}, A);
+    Fz("xchg, xadd, cmpxchg", {0x87, 0xC1, 0x86, 0xE2, 0x87, 0x0B, 0x0F, 0xC1, 0xD0, 0x0F, 0xC0, 0x4B, 0x03,
+                               0x0F, 0xB1, 0x13, 0x0F, 0xB0, 0xE1, 0x66, 0x0F, 0xB1, 0xCA}, A);
+    {
+        Test &t = Fz("cmpxchg equal", {0x8B, 0x03, 0x0F, 0xB1, 0x0B, 0x8A, 0x43, 0x04, 0x0F, 0xB0, 0x4B, 0x04}, A);
+        t.iters = 8;
+    }
+    Fz("bswap, lahf, sahf", {0x0F, 0xC8, 0x0F, 0xCB, 0x9F, 0x88, 0xE1, 0x9E, 0x66, 0x98, 0x99}, A);
+    Fz("lea", {0x8D, 0x44, 0x8A, 0x7F, 0x8D, 0x0C, 0x40, 0x66, 0x8D, 0x14, 0xD5, 0x01, 0x00, 0x00, 0x80}, A);
+
+    /* ---- the x87 on random doubles: EDX:EAX and ECX:EAX loaded, an
+     * operation each way, the results stored ---- */
+    static const char *const k_fop[8] = {"fadd", "fmul", "fcom", "fcomp", "fsub", "fsubr", "fdiv", "fdivr"};
+    for (uint8_t r = 0; r < 8; r++) {
+        Test &t = Fz(std::string(k_fop[r]),
+                     {0x52, 0x50, 0x51, 0x50,                       /* push edx; push eax; push ecx; push eax */
+                      0xDD, 0x44, 0x24, 0x08,                       /* fld qword [esp+8] */
+                      0xDC, (uint8_t)(0x04 | r << 3), 0x24,         /* fop qword [esp] */
+                      0xD9, 0xEE, 0xDC, (uint8_t)(0xC1 | r << 3),   /* fldz; fop st(1), st (DC /r: the reverse forms) */
+                      0xD8, (uint8_t)(0x44 | r << 3), 0x24, 0x04,   /* fop dword [esp+4] */
+                      0xDD, 0x1B, 0xDD, 0x5B, 0x08, 0xDF, 0xE0}, A);   /* fstp qword [ebx]; fstp qword [ebx+8]; fnstsw ax */
+        t.setup = [](State &s) {
+            /* (FLD's NaN quiet: which of two quiet NaNs an operation keeps is
+             * where AMD's x87 and the Pentium III's documented rule part) */
+            s.r[EDX] = fp_high();
+            if ((s.r[EDX] & 0x7FF00000u) == 0x7FF00000u) {
+                s.r[EDX] |= 0x00080000u;
+            }
+            s.r[ECX] = fp_high();
+        };
+    }
+    {
+        Test &t = Fz("fsqrt, frndint, fist, fcomi under each rounding",
+                     {0x52, 0x50, 0xDD, 0x04, 0x24,                 /* push edx; push eax; fld qword [esp] */
+                      0x66, 0x89, 0x0B, 0xD9, 0x2B,                 /* mov [ebx], cx; fldcw [ebx] */
+                      0xD9, 0xC0, 0xD9, 0xE1, 0xD9, 0xFA,           /* fld st0; fabs; fsqrt */
+                      0xD9, 0xC1, 0xD9, 0xFC,                       /* fld st1; frndint */
+                      0xDB, 0xF1, 0xDF, 0xE9,                       /* fcomi st1; fucomip st1 */
+                      0xDB, 0x53, 0x10, 0xDF, 0x53, 0x14,           /* fist dword [ebx+16]; fist word [ebx+20] */
+                      0xDF, 0x7B, 0x18,                             /* fistp qword [ebx+24] */
+                      0xDD, 0x5B, 0x20, 0xDD, 0x5B, 0x28, 0xDF, 0xE0}, A);
+        t.setup = [](State &s) {
+            s.r[EDX] = fp_high() & 0xC3FFFFFFu;         /* (integers in range now and then) */
+            s.r[ECX] = 0x027F | (rnd() & 3) << 10;
+        };
+    }
+    {
+        Test &t = Fz("fild, fist, fxch, fchs, fstp m32, ftst, fxam",
+                     {0xDB, 0x03, 0xDF, 0x43, 0x04, 0xDF, 0x6B, 0x08,       /* fild dword; fild word; fild qword */
+                      0xD9, 0xCA, 0xD9, 0xE0, 0xDE, 0xC1,                   /* fxch st2; fchs; faddp */
+                      0xD9, 0xE4, 0xD9, 0xE5, 0xDF, 0xE0, 0x89, 0xC6,       /* ftst; fxam; fnstsw ax; mov esi, eax */
+                      0xD9, 0x5B, 0x10, 0xDB, 0x5B, 0x14, 0xDD, 0xD8}, A);  /* fstp dword; fistp dword; fstp st0 */
+        (void)t;
+    }
+    {
+        Test &t = Fz("fprem, fprem1, fscale, fxtract",
+                     {0x52, 0x50, 0x51, 0x50, 0xDD, 0x04, 0x24, 0xDD, 0x44, 0x24, 0x08,
+                      0xD9, 0xC1, 0xD9, 0xC1, 0xD9, 0xF8, 0xDF, 0xE0, 0x89, 0xC6,  /* fprem; fnstsw ax */
+                      0xD9, 0xC9, 0xD9, 0xF5, 0xDF, 0xE0, 0x89, 0xC7,              /* fxch; fprem1 */
+                      0xDD, 0x1B, 0xDD, 0x5B, 0x08, 0xD9, 0xF4, 0xDD, 0x5B, 0x10, 0xDD, 0x5B, 0x18}, A);
+        t.setup = [](State &s) {
+            s.r[EDX] = (fp_high() & 0x800FFFFFu) | 0x40000000u | (rnd() % 0x30) << 20;  /* (quotients that complete) */
+            s.r[ECX] = (fp_high() & 0x800FFFFFu) | 0x40000000u | (rnd() % 0x30) << 20;
+        };
+    }
+
+    /* ---- SSE ---- */
+    static const struct { const char *n; uint8_t op; } k_sse[] = {
+        {"add", 0x58}, {"mul", 0x59}, {"sub", 0x5C}, {"min", 0x5D}, {"div", 0x5E}, {"max", 0x5F}, {"sqrt", 0x51},
+        {"and", 0x54}, {"andn", 0x55}, {"or", 0x56}, {"xor", 0x57}, {"unpckl", 0x14}, {"unpckh", 0x15}};
+    for (const auto &e : k_sse) {
+        Test &t = Fz(std::string(e.n) + "ps, ss", {0x0F, e.op, 0xC1, 0x0F, e.op, 0x53, 0x10, 0xF3, 0x0F, e.op, 0xD3,
+                                                   0x0F, 0xAE, 0x5B, 0x40}, A);  /* ...; stmxcsr [ebx+64] */
+        t.setup = sse_values;
+        if (e.op <= 0x15 || (e.op >= 0x54 && e.op <= 0x57)) {
+            t.code.b.erase(t.code.b.begin() + 7, t.code.b.begin() + 11);    /* (no scalar form) */
+        }
+    }
+    for (uint8_t p = 0; p < 8; p++) {
+        Test &t = Fz("cmpps, cmpss " + std::to_string(p), {0x0F, 0xC2, 0xC1, p, 0xF3, 0x0F, 0xC2, 0xD3, p,
+                                                           0x0F, 0xC2, 0x63, 0x20, p, 0x0F, 0xAE, 0x5B, 0x40}, A);
+        t.setup = sse_values;
+    }
+    {
+        Test &t = Fz("comiss, ucomiss, shufps, movmskps", {0x0F, 0x2F, 0xC1, 0x9C, 0x0F, 0x2E, 0xD3, 0x9C,
+                                                           0x0F, 0xC6, 0xC1, 0x4E, 0x0F, 0xC6, 0x53, 0x10, 0xB1,
+                                                           0x0F, 0x50, 0xC0, 0x0F, 0xAE, 0x5B, 0x40}, A);
+        t.setup = sse_values;
+        Test &u = Fz("cvt", {0xF3, 0x0F, 0x2D, 0xC1, 0xF3, 0x0F, 0x2C, 0xD2, 0xF3, 0x0F, 0x2A, 0xD9,
+                             0x0F, 0x2D, 0xC3, 0x0F, 0x2C, 0xCC, 0x0F, 0x2A, 0xE8, 0x0F, 0x2A, 0x73, 0x10,
+                             0x0F, 0x7F, 0x03, 0x0F, 0x7F, 0x4B, 0x08, 0x0F, 0x77, 0x0F, 0xAE, 0x5B, 0x40}, A);
+        u.setup = [](State &s) {
+            sse_values(s);
+            mmx_values(s);
+            if (rnd() & 1) {
+                const uint32_t mxcsr = 0x1F80 | (rnd() & 3) << 13;
+                memcpy(s.fx + 24, &mxcsr, 4);
+            }
+        };
+        Test &v = Fz("movss, movlps, movhps, movhlps, movlhps",
+                     {0xF3, 0x0F, 0x10, 0xC1, 0xF3, 0x0F, 0x10, 0x53, 0x04, 0xF3, 0x0F, 0x11, 0x63, 0x20,
+                      0x0F, 0x12, 0x6B, 0x08, 0x0F, 0x13, 0x73, 0x28, 0x0F, 0x16, 0x7B, 0x30, 0x0F, 0x17, 0x43, 0x38,
+                      0x0F, 0x12, 0xCA, 0x0F, 0x16, 0xDC}, A);
+        v.setup = sse_values;
+    }
+    {
+        Test &t = Fz("addps, mulps, sqrtss with FTZ and rounding", {0x0F, 0x58, 0xC1,
+                                                                   0x0F, 0x59, 0xD3, 0xF3, 0x0F, 0x51, 0xE5,
+                                                                   0x0F, 0x5E, 0xF7, 0x0F, 0xAE, 0x5B, 0x40}, A);
+        t.setup = [](State &s) {
+            sse_values(s);
+            /* tiny values: results under the normal range */
+            for (int i = 0; i < 32; i += 3) {
+                uint32_t v;
+                memcpy(&v, s.fx + 160 + 4 * i, 4);
+                v = (v & 0x807FFFFFu) | (rnd() % 24) << 23;
+                memcpy(s.fx + 160 + 4 * i, &v, 4);
+            }
+            const uint32_t mxcsr = 0x9F80 | (rnd() & 3) << 13;  /* FTZ and a rounding mode */
+            memcpy(s.fx + 24, &mxcsr, 4);
+        };
+    }
+
+    /* ---- MMX ---- */
+    static const uint8_t k_mmx[] = {0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B,
+                                    0x74, 0x75, 0x76, 0xD1, 0xD2, 0xD3, 0xD5, 0xD7, 0xD8, 0xD9, 0xDA, 0xDB,
+                                    0xDC, 0xDD, 0xDE, 0xDF, 0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE7, 0xE8,
+                                    0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF1, 0xF2, 0xF3, 0xF5, 0xF6,
+                                    0xF8, 0xF9, 0xFA, 0xFC, 0xFD, 0xFE};
+    for (uint8_t op : k_mmx) {
+        char n[16];
+        snprintf(n, sizeof(n), "mmx 0f %02x", op);
+        Code c;
+        if (op == 0xD7) {
+            c = {0x0F, 0xD7, 0xC1};                                 /* pmovmskb eax, mm1 */
+        } else if (op == 0xE7) {
+            c = {0x0F, 0xE7, 0x0B};                                 /* movntq [ebx], mm1 */
+        } else {
+            c = {0x0F, op, 0xC1, 0x0F, op, 0x53, 0x08};             /* op mm0, mm1; op mm2, [ebx+8] */
+        }
+        c({0x0F, 0x7F, 0x43, 0x20, 0x0F, 0x7F, 0x53, 0x28, 0x0F, 0x77});
+        Test &t = Fz(n, c, A);
+        t.setup = [](State &s) {
+            mmx_values(s);
+            if (rnd() & 1) {
+                /* shift counts that stay in the lanes */
+                s.fx[32 + 16] &= 0x1F;
+                memset(s.fx + 32 + 16 + 1, 0, 7);
+            }
+        };
+    }
+    {
+        Test &t = Fz("mmx shifts by an immediate, pshufw, pextrw, pinsrw, movd",
+                     {0x0F, 0x71, 0xD0, 0x03, 0x0F, 0x72, 0xE1, 0x1F, 0x0F, 0x73, 0xF2, 0x21, 0x0F, 0x71, 0xF0, 0x11,
+                      0x0F, 0x70, 0xC9, 0x1B, 0x0F, 0xC5, 0xC2, 0x02, 0x0F, 0xC4, 0xD1, 0x03, 0x0F, 0xC4, 0x43, 0x06, 0x01,
+                      0x0F, 0x6E, 0xD9, 0x0F, 0x7E, 0xD6, 0x0F, 0x7F, 0x03, 0x0F, 0x7F, 0x4B, 0x08,
+                      0x0F, 0x7F, 0x53, 0x10, 0x0F, 0x7F, 0x5B, 0x18, 0x0F, 0x77}, A);
+        t.setup = mmx_values;
+    }
+}
+
 /* What the translator's transitions cost, in host nanoseconds an iteration:
  * the same loop on the processor and translated (cputest --bench). */
 static double seconds()
@@ -1123,6 +1499,8 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-v")) {
             g_verbose = true;
+        } else if (!strncmp(argv[i], "--times=", 8)) {
+            g_times = atoi(argv[i] + 8);
         } else if (!strcmp(argv[i], "--bench")) {
             do_bench = true;
         } else {
@@ -1162,6 +1540,7 @@ int main(int argc, char **argv)
         return 0;
     }
     define_tests();
+    define_fuzz();
 
     unsigned pass = 0, fail = 0, gaps = 0, gaps_closed = 0;
     for (const Test &t : g_tests) {
@@ -1176,7 +1555,7 @@ int main(int argc, char **argv)
         }
         std::string why;
         int at = 0;
-        for (int i = 0; i < t.iters && why.empty(); i++) {
+        for (int i = 0; i < t.iters * g_times && why.empty(); i++) {
             at = i;
             why = run_once(t, 1000 + 7919ull * i);
         }

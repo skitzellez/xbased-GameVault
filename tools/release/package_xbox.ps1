@@ -58,6 +58,22 @@ if ($LASTEXITCODE) { throw "llvm-strip failed" }
 foreach ($f in "SDL3.dll", "vulkan_dzn.dll", "dxil.dll") { Copy-Item (Join-Path $Deps $f) $dst }
 & $strip --strip-debug (Join-Path $dst "vulkan_dzn.dll")    # (Mesa's, built here: SDL3-uwp's and dxil.dll as released)
 if ($LASTEXITCODE) { throw "llvm-strip failed" }
+# SDL3-uwp sizes its renderer's swapchain (the dashboard's) to the TV's HDMI mode, capped at the console's
+# most (a Series S: 1440p), and puts it on the window unscaled (DXGI_SCALING_NONE): on a 720p TV, or a
+# Series S at 4K, the dashboard sat small in the screen's top-left corner (#767). Stretched instead, as
+# Dozen's swapchain is: in D3D11_CreateSwapChain the setne that picks NONE (xor ecx,ecx; test eax,eax;
+# setne cl; mov [rbp+7],ecx: the description's Scaling) becomes a nop, so Scaling stays 0, STRETCH.
+$sdl = Join-Path $dst "SDL3.dll"
+$b = [IO.File]::ReadAllBytes($sdl)
+$hex = [BitConverter]::ToString($b)
+$pat = "33-C9-85-C0-0F-95-C1-89-4D-07-49-8B-8D-18-01-00-00"
+$i = $hex.IndexOf($pat)
+if ($i -lt 0 -or $hex.LastIndexOf($pat) -ne $i) {
+    throw "SDL3.dll isn't the SDL3-uwp build whose swapchain scaling this knows (#767)"
+}
+$at = $i / 3 + 4
+$b[$at] = 0x0F; $b[$at + 1] = 0x1F; $b[$at + 2] = 0x00
+[IO.File]::WriteAllBytes($sdl, $b)
 Copy-Item -Recurse (Join-Path $repo "native\app\ui\fonts") (Join-Path $dst "fonts")
 Copy-Item -Recurse (Join-Path $repo "mods") (Join-Path $dst "mods")
 Copy-Item -Recurse (Join-Path $repo "cheats") (Join-Path $dst "cheats")

@@ -46,6 +46,13 @@ void nc_cache_gc(const char *state_path);
  * for it is taken now. */
 void nc_state_cpu_work(struct NcKernel *k, const struct NcFrame *f, bool idle);
 
+/* The run's end (core.c nc_core_end), with the guest CPU's thread gone and
+ * no save or load under way: a state taken and not yet written is written
+ * (as a begin without its finish), the core let go (nc_state_attach makes
+ * the next run's), the request, the paths and the blob store's index as
+ * before the first run. The app's version name stays. */
+void nc_state_end(void);
+
 #ifdef __cplusplus
 }
 #endif

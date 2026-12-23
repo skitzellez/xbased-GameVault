@@ -346,6 +346,15 @@ static void test_split(void)
     nc_disc_close(&d);
     CHECK(nc_cci_later_part("x/disc.2.cci") && !nc_cci_later_part("x/disc.1.cci") &&
           !nc_cci_later_part("x/disc.cci") && !nc_cci_later_part("x/v1.2.iso"));
+    {
+        /* a split image's parts from its first one's name (#785) */
+        char pn[64];
+        CHECK(nc_cci_part_name("x/disc.1.cci", 3, pn, sizeof(pn)) && !strcmp(pn, "x/disc.3.cci"));
+        CHECK(nc_cci_part_name("x/Disc.1.CCI", 2, pn, sizeof(pn)) && !strcmp(pn, "x/Disc.2.CCI"));
+        CHECK(!nc_cci_part_name("x/disc.2.cci", 3, pn, sizeof(pn)));
+        CHECK(!nc_cci_part_name("x/disc.cci", 2, pn, sizeof(pn)));
+        CHECK(!nc_cci_part_name("x/disc.1.cci", 17, pn, sizeof(pn)) && !nc_cci_part_name("x/disc.1.cci", 2, pn, 8));
+    }
     /* a part missing past the first: the first alone (no volume past it) */
     unlink(p2);
     CHECK(open_disc(&d, p1));

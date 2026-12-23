@@ -184,19 +184,10 @@ static int watch_thread(void *arg)
 
 /* ------------------------------------------------------------ the entry */
 
-static void free_tex(UiTex **t)
-{
-    if (*t && *t != (UiTex *)1) {
-        ui_texture_free(*t);
-    }
-    *t = NULL;
-}
-
 /* the entry emptied: a drive's name, no game */
 static void entry_clear(void)
 {
-    free_tex(&g_disc.icon_tex);
-    free_tex(&g_disc.cover_tex);
+    lib_pictures_drop(&g_disc);     /* (the library's count of them too) */
     xd_free_game(&g_disc.g);
     memset(&g_disc, 0, sizeof(g_disc));
     g_disc.loose = true;

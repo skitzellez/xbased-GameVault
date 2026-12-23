@@ -17,6 +17,7 @@
 #include "native/arcade/pic.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -993,8 +994,21 @@ bool lib_locked(const LibGame *g)
     return xd_is_arcade(&g->g) && g->arc_key && g->arc_key != 1 + NC_ARC_KEY_OK;
 }
 
-static void add_game(const char *path, const SDL_PathInfo *pi)
+static void add_game(const char *path, const SDL_PathInfo *file)
 {
+    /* a split CCI (name.1.cci on): its size all its parts', the newest
+     * one's time (#785: the list showed the first part's alone) */
+    SDL_PathInfo whole = *file;
+    const SDL_PathInfo *pi = &whole;
+    char part[1200];
+    SDL_PathInfo pp;
+    for (unsigned n = 2; nc_cci_part_name(path, n, part, sizeof(part)); n++) {
+        if (!SDL_GetPathInfo(part, &pp) || pp.type != SDL_PATHTYPE_FILE) {
+            break;
+        }
+        whole.size += pp.size;
+        whole.modify_time = SDL_max(whole.modify_time, pp.modify_time);
+    }
     SDL_LockMutex(L.mu);
     LibGame *e = by_path(path);
     if (e && e->g.size == (int64_t)pi->size && e->mtime == (int64_t)pi->modify_time) {
@@ -1373,20 +1387,22 @@ UiTex *lib_load_png(const char *path)
     return t;
 }
 
-#ifdef XBASED_UWP
 /* ------------------------------------------------------------ pictures
  * The games' icons and covers read and decoded on a thread of their own,
  * the textures made on the UI's (lib_poll): on the Xbox a file on the USB
  * drive is the broker's quarter second to open, and a screen of covers read
- * on the UI's thread stood the menu still. The newest asked are read first
- * (those on the screen now, scrolled to). */
+ * on the UI's thread stood the menu still (on a PC the Games screen's first
+ * frame, 155 ms for 14 covers, its turn in held up). The newest asked are
+ * read first (those on the screen now, scrolled to). */
 typedef struct PicJob {
     LibGame *g;
     bool cover;
     unsigned asked;         /* g->pic_asked[cover] then */
+    int max_h;              /* made this high at most (0: the file's) */
     char path[1200];
     uint8_t *px;
-    int w, h;
+    int w, h;               /* made */
+    int src_h;              /* the file's */
 } PicJob;
 
 #define PIC_MAX 256
@@ -1399,6 +1415,136 @@ static struct {
     int nwant, ndone, out;  /* out: asked and not yet taken by lib_poll */
     bool stop;
 } PIC;
+
+/* The pictures made textures. Since the dashboard shares the emulator's
+ * process (1.4.0) the menu's textures are the overlay's table, and every
+ * cover and icon the library had shown, all kept, took the lot: the covers
+ * after them a green X (#810). 1.4.1 kept 96, and a library longer than
+ * that read its covers again each time they were scrolled back to (#838).
+ * Now a cover is made at the height its card is drawn at (the screen's
+ * pixels, lib_cover_fit), not the file's: a 486x680 box art was 1.3 MB
+ * however small its card, about 100 KB made to a card 150 pixels high. A
+ * library of hundreds is kept whole that way; past PIC_TEX or PIC_BYTES those off the
+ * screen go, the least lately drawn first. While a game runs only
+ * PIC_GAME_TEX and PIC_GAME_BYTES stay (lib_pictures_trim). */
+#define PIC_TEX 1024
+#define PIC_BYTES ((size_t)192 << 20)
+#define PIC_GAME_TEX 96
+#define PIC_GAME_BYTES ((size_t)48 << 20)
+static int g_pic_live;
+static size_t g_pic_bytes;
+
+/* g's texture let go (no new size asked meanwhile either) */
+static void pic_unmake(LibGame *g, bool cover)
+{
+    UiTex **t = cover ? &g->cover_tex : &g->icon_tex;
+    if (*t) {
+        ui_texture_free(*t);
+        *t = NULL;
+        g_pic_live--;
+        g_pic_bytes -= (size_t)g->pic_w[cover] * g->pic_h[cover] * 4;
+    }
+    g->pic_w[cover] = g->pic_h[cover] = 0;
+}
+
+static void pic_drop(LibGame *g, bool cover)
+{
+    pic_unmake(g, cover);
+    g->pic_ask_h[cover] = 0;
+}
+
+/* the UI's thread: textures let go until keep are left and keep_bytes
+ * held, of those not drawn in the last half second (on the screen now:
+ * kept, past keep if need be) */
+static void pic_room(int keep, size_t keep_bytes)
+{
+    if (!L.mu) {
+        return;
+    }
+    const double now = ui_time();
+    SDL_LockMutex(L.mu);
+    while (g_pic_live > keep || g_pic_bytes > keep_bytes) {
+        LibGame *old = NULL;
+        int old_c = 0;
+        double at = now - 0.5;
+        for (int i = 0; i < L.n; i++) {
+            LibGame *g = L.games[i];
+            for (int c = 0; c < 2; c++) {
+                if ((c ? g->cover_tex : g->icon_tex) && g->pic_used[c] < at) {
+                    old = g;
+                    old_c = c;
+                    at = g->pic_used[c];
+                }
+            }
+        }
+        if (!old) {
+            break;
+        }
+        pic_drop(old, old_c);
+        if (old_c) {
+            old->cover_tried = false;
+        } else {
+            old->icon_tried = false;
+        }
+    }
+    SDL_UnlockMutex(L.mu);
+}
+
+/* px (w by h, RGBA) made nw by nh, smaller: each new pixel the average of
+ * the ones it covers, parts of them by how much, the colours by their alpha
+ * (a box art's transparent corners don't darken its edge); NULL if memory
+ * ran out. Rows first, then across. */
+static uint8_t *pic_shrink(const uint8_t *px, int w, int h, int nw, int nh)
+{
+    float *rows = malloc((size_t)w * nh * 4 * sizeof(float));
+    uint8_t *out = malloc((size_t)nw * nh * 4);
+    if (!rows || !out) {
+        free(rows);
+        free(out);
+        return NULL;
+    }
+    const double sy = (double)h / nh, sx = (double)w / nw;
+    for (int y = 0; y < nh; y++) {
+        const double y0 = y * sy, y1 = y0 + sy;
+        float *o = rows + (size_t)y * w * 4;
+        memset(o, 0, (size_t)w * 4 * sizeof(float));
+        for (int j = (int)y0; j < h && j < y1; j++) {
+            const float k = (float)((j + 1 < y1 ? j + 1 : y1) - (j > y0 ? j : y0));
+            const uint8_t *p = px + (size_t)j * w * 4;
+            for (int x = 0; x < w; x++, p += 4) {
+                const float a = p[3] * k;
+                o[x * 4 + 0] += p[0] * a;
+                o[x * 4 + 1] += p[1] * a;
+                o[x * 4 + 2] += p[2] * a;
+                o[x * 4 + 3] += a;
+            }
+        }
+    }
+    const float area = (float)(sx * sy);
+    for (int y = 0; y < nh; y++) {
+        const float *r = rows + (size_t)y * w * 4;
+        uint8_t *d = out + (size_t)y * nw * 4;
+        for (int x = 0; x < nw; x++, d += 4) {
+            const double x0 = x * sx, x1 = x0 + sx;
+            float c[4] = {0, 0, 0, 0};
+            for (int i = (int)x0; i < w && i < x1; i++) {
+                const float k = (float)((i + 1 < x1 ? i + 1 : x1) - (i > x0 ? i : x0));
+                c[0] += r[i * 4 + 0] * k;
+                c[1] += r[i * 4 + 1] * k;
+                c[2] += r[i * 4 + 2] * k;
+                c[3] += r[i * 4 + 3] * k;
+            }
+            for (int ch = 0; ch < 3; ch++) {
+                const float v = c[3] > 0 ? c[ch] / c[3] + 0.5f : 0;
+                d[ch] = (uint8_t)(v > 255 ? 255 : v);
+            }
+            const float a = c[3] / area + 0.5f;
+            d[3] = (uint8_t)(a > 255 ? 255 : a);
+        }
+    }
+    free(rows);
+    return out;
+}
 
 static int pic_thread(void *arg)
 {
@@ -1415,6 +1561,17 @@ static int pic_thread(void *arg)
         SDL_UnlockMutex(PIC.mu);
         int c;
         j->px = stbi_load(j->path, &j->w, &j->h, &c, 4);
+        j->src_h = j->px ? j->h : 0;
+        if (j->px && j->max_h > 0 && j->h > j->max_h) {
+            const int nh = j->max_h, nw = (int)((double)j->w * nh / j->h + 0.5) > 0 ? (int)((double)j->w * nh / j->h + 0.5) : 1;
+            uint8_t *small = pic_shrink(j->px, j->w, j->h, nw, nh);
+            if (small) {
+                stbi_image_free(j->px);
+                j->px = small;      /* (malloc's: stbi_image_free lets it go too) */
+                j->w = nw;
+                j->h = nh;
+            }
+        }
         SDL_LockMutex(PIC.mu);
         PIC.done[PIC.ndone++] = j;  /* (out <= PIC_MAX: room) */
     }
@@ -1422,9 +1579,9 @@ static int pic_thread(void *arg)
     return 0;
 }
 
-/* The UI's thread: g's picture asked for; false if not (too many waiting:
- * asked again on a later frame) */
-static bool pic_ask(LibGame *g, bool cover)
+/* The UI's thread: g's picture asked for, max_h high at most (0: the
+ * file's); false if not (too many waiting: asked again on a later frame) */
+static bool pic_ask(LibGame *g, bool cover, int max_h)
 {
     if (!PIC.mu) {
         PIC.mu = SDL_CreateMutex();
@@ -1439,7 +1596,7 @@ static bool pic_ask(LibGame *g, bool cover)
     }
     j->g = g;
     j->cover = cover;
-    j->asked = ++g->pic_asked[cover];
+    j->max_h = max_h;
     if (cover) {
         cover_path(g, j->path, sizeof(j->path));
     } else {
@@ -1451,10 +1608,13 @@ static bool pic_ask(LibGame *g, bool cover)
         PicJob *old = PIC.want[0];
         memmove(PIC.want, PIC.want + 1, (size_t)--PIC.nwant * sizeof(PIC.want[0]));
         PIC.out--;
-        if (old->cover) {
-            old->g->cover_tried = false;
+        LibGame *og = old->g;
+        if (old->cover ? og->cover_tex : og->icon_tex) {
+            og->pic_ask_h[old->cover] = og->pic_h[old->cover];  /* a larger one's read: asked again when wanted */
+        } else if (old->cover) {
+            og->cover_tried = false;
         } else {
-            old->g->icon_tried = false;
+            og->icon_tried = false;
         }
         free(old);
     }
@@ -1462,6 +1622,11 @@ static bool pic_ask(LibGame *g, bool cover)
         SDL_UnlockMutex(PIC.mu);
         free(j);
         return false;
+    }
+    j->asked = ++g->pic_asked[cover];
+    g->pic_ask_h[cover] = max_h;
+    if (!(cover ? g->cover_tex : g->icon_tex)) {
+        g->pic_none[cover] = false;
     }
     PIC.want[PIC.nwant++] = j;
     PIC.out++;
@@ -1482,26 +1647,47 @@ static void pic_poll(void)
     }
     PicJob *got[8];
     int n = 0;
+    size_t in = 0;
     SDL_LockMutex(PIC.mu);
     while (PIC.ndone && n < 8) {
-        got[n++] = PIC.done[--PIC.ndone];
+        PicJob *j = PIC.done[--PIC.ndone];
+        in += j->px ? (size_t)j->w * j->h * 4 : 0;
+        got[n++] = j;
         PIC.out--;
     }
     SDL_UnlockMutex(PIC.mu);
+    if (n) {
+        pic_room(PIC_TEX - n, PIC_BYTES > in ? PIC_BYTES - in : 0);
+    }
     for (int i = 0; i < n; i++) {
         PicJob *j = got[i];
         LibGame *g = j->g;
+        const bool c = j->cover;
         UiTex *t = j->px ? ui_texture_rgba(j->px, j->w, j->h) : NULL;
-        if (j->asked != g->pic_asked[j->cover]) {
-            /* asked again since (a new cover): that read's */
-        } else if (j->cover) {
-            if (g->cover_tried && !g->cover_tex) {
-                g->cover_tex = t;
-                t = NULL;
+        if (j->px && !t) {
+            pic_room(0, 0);     /* the table full all the same: all off the screen go */
+            t = ui_texture_rgba(j->px, j->w, j->h);
+        }
+        if (j->asked == g->pic_asked[c]) {
+            /* (asked again since, a new cover: that read's) */
+            if (j->px) {
+                g->pic_src[c] = j->src_h;
             }
-        } else if (g->icon_tried && !g->icon_tex) {
-            g->icon_tex = t;
-            t = NULL;
+            if (t && (c ? g->cover_tried : g->icon_tried) && j->h > g->pic_h[c]) {
+                /* the first, or a larger one for the one there */
+                pic_unmake(g, c);
+                if (c) {
+                    g->cover_tex = t;
+                } else {
+                    g->icon_tex = t;
+                }
+                t = NULL;
+                g->pic_w[c] = j->w;
+                g->pic_h[c] = j->h;
+                g_pic_live++;
+                g_pic_bytes += (size_t)j->w * j->h * 4;
+            }
+            g->pic_none[c] = !(c ? g->cover_tex : g->icon_tex);
         }
         if (t) {
             ui_texture_free(t);
@@ -1534,40 +1720,64 @@ static void pic_shutdown(void)
     PIC.nwant = PIC.ndone = PIC.out = 0;
 }
 
-UiTex *lib_icon(LibGame *g)
+/* g's picture, want high (0: the file's): read if it isn't, read again
+ * larger if a larger one is wanted than the one there (shown till then) */
+static UiTex *pic_get(LibGame *g, bool cover, int want)
 {
-    if (!g->icon_tex && !g->icon_tried) {
-        g->icon_tried = pic_ask(g, false);
-    }
-    return g->icon_tex;
-#else
-UiTex *lib_icon(LibGame *g)
-{
-    if (!g->icon_tex) {
-        char p[1200];
-        icon_path(&g->g, p, sizeof(p));
-        g->icon_tex = lib_load_png(p);
-        if (!g->icon_tex) {
-            g->icon_tex = (UiTex *)1;    /* none: not looked for again */
+    g->pic_used[cover] = ui_time();
+    bool *tried = cover ? &g->cover_tried : &g->icon_tried;
+    UiTex *t = cover ? g->cover_tex : g->icon_tex;
+    if (!t) {
+        if (!*tried) {
+            *tried = pic_ask(g, cover, want);
         }
+    } else if (*tried && g->pic_h[cover] < g->pic_src[cover] && g->pic_ask_h[cover] != 0 &&
+               (want == 0 || (want > g->pic_h[cover] && want > g->pic_ask_h[cover]))) {
+        pic_ask(g, cover, want);
     }
-    return g->icon_tex == (UiTex *)1 ? NULL : g->icon_tex;
-#endif
+    return t;
+}
+
+/* the height a picture drawn h high is made at: the screen's pixels, a
+ * fifth more (a card grows a little when it's picked), up to the next 64 */
+static int pic_fit(float h)
+{
+    if (h <= 0) {
+        return 0;
+    }
+    const int px = ((int)ceilf(h * ui_scale() * 1.2f) + 63) / 64 * 64;
+    return px < 128 ? 128 : px;
+}
+
+UiTex *lib_icon(LibGame *g)
+{
+    return pic_get(g, false, 0);
 }
 
 UiTex *lib_cover(LibGame *g)
 {
-    if (!g->cover_tex && !g->cover_tried) {
-#ifdef XBASED_UWP
-        g->cover_tried = pic_ask(g, true);
-#else
-        char p[1200];
-        cover_path(g, p, sizeof(p));
-        g->cover_tex = lib_load_png(p);
-        g->cover_tried = true;
-#endif
-    }
-    return g->cover_tex;
+    return pic_get(g, true, 0);
+}
+
+UiTex *lib_cover_fit(LibGame *g, float h)
+{
+    return pic_get(g, true, pic_fit(h));
+}
+
+bool lib_cover_wait(const LibGame *g)
+{
+    return g->cover_tried && !g->cover_tex && !g->pic_none[1];
+}
+
+void lib_pictures_trim(void)
+{
+    pic_room(PIC_GAME_TEX, PIC_GAME_BYTES);
+}
+
+void lib_pictures_drop(LibGame *g)
+{
+    pic_drop(g, false);
+    pic_drop(g, true);
 }
 
 /* the same game as g (its key), not merely two discs that couldn't be read */
@@ -1859,10 +2069,7 @@ static void current_set(const LibGame *g, const char *name)
 
 static void cover_reload(LibGame *g)
 {
-    if (g->cover_tex) {
-        ui_texture_free(g->cover_tex);
-        g->cover_tex = NULL;
-    }
+    pic_drop(g, true);
     g->cover_tried = false;
 }
 
@@ -1928,6 +2135,8 @@ static int name_cmp(const void *a, const void *b)
     return SDL_strcasecmp((const char *)a, (const char *)b);
 }
 
+static bool pic_file_bad(const char *path);
+
 int lib_cover_files(LibGame *g, char (*names)[256], int max)
 {
     char dir[1200], cur[1200], in_use[256];
@@ -1936,6 +2145,13 @@ int lib_cover_files(LibGame *g, char (*names)[256], int max)
     current_get(g, in_use, sizeof(in_use));
     char used[1500];
     snprintf(used, sizeof(used), "%s/%s", dir, in_use);
+    if (in_use[0] && pic_file_bad(used)) {
+        remove(used);   /* no picture (a link's text, #812) */
+    }
+    if (pic_file_bad(cur)) {
+        remove(cur);
+        lib_fetch_cover(g);     /* fetched again, followed to the picture */
+    }
     if (SDL_GetPathInfo(cur, NULL) && (!in_use[0] || !SDL_GetPathInfo(used, NULL))) {
         /* a cover from before the folder (fetched, or set): kept in it */
         char safe[200], kp[1500];
@@ -1956,6 +2172,12 @@ int lib_cover_files(LibGame *g, char (*names)[256], int max)
     char **l = SDL_GlobDirectory(dir, NULL, 0, &count);
     for (int i = 0; l && i < count && n < max; i++) {
         if (is_pic_name(l[i]) && !strchr(l[i], '/') && !strchr(l[i], '\\')) {
+            char fp[1500];
+            snprintf(fp, sizeof(fp), "%s/%s", dir, l[i]);
+            if (pic_file_bad(fp)) {
+                remove(fp);     /* no picture (a link's text kept, #812) */
+                continue;
+            }
             snprintf(names[n++], 256, "%s", l[i]);
         }
     }
@@ -2087,7 +2309,7 @@ bool lib_icon_files(const LibGame *g, char *png, size_t pn, char *ico, size_t in
 
 /* ------------------------------------------------------------ box art */
 
-#ifdef XBASED_UWP
+#if defined(XBASED_UWP) || defined(__ANDROID__)
 static bool download(const char *url, const char *to)
 {
     char tmp[1200];
@@ -2111,6 +2333,81 @@ static bool download(const char *url, const char *to)
     }
     remove(to);
     return rename(tmp, to) == 0;
+}
+
+/* a whole picture: a PNG to its IEND, a JPEG to its end mark */
+static bool pic_whole(const uint8_t *d, size_t n)
+{
+    static const uint8_t png[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    static const uint8_t iend[8] = {'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
+    if (n > 40 && !memcmp(d, png, sizeof(png))) {
+        return !memcmp(d + n - sizeof(iend), iend, sizeof(iend));
+    }
+    if (n > 40 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) {
+        for (size_t k = 2; k < 34; k++) {
+            if (d[n - k] == 0xFF && d[n - k + 1] == 0xD9) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* a cover file that's no picture: a few bytes of text, what a box art name
+ * that's a link in the list gave before (#812); read only when that small */
+static bool pic_file_bad(const char *path)
+{
+    SDL_PathInfo pi;
+    if (!SDL_GetPathInfo(path, &pi) || pi.type != SDL_PATHTYPE_FILE || pi.size >= 1024) {
+        return false;
+    }
+    size_t n = 0;
+    uint8_t *d = SDL_LoadFile(path, &n);
+    const bool bad = !d || !pic_whole(d, n);
+    SDL_free(d);
+    return bad;
+}
+
+static void url_escape(const char *s, char *out, size_t n);
+
+/* the list's box art by its name into to. 56 of the list's names are links
+ * to another's picture (the same box as another region's): what they give
+ * is that one's name, fetched instead; nothing but a whole picture replaces
+ * what's there (#812) */
+static bool download_box(const char *name, const char *to)
+{
+    char nm[512], tmp[1200];
+    snprintf(nm, sizeof(nm), "%s", name);
+    snprintf(tmp, sizeof(tmp), "%s.box", to);
+    for (int hop = 0; hop < 3; hop++) {
+        char esc[1600], url[1800];
+        url_escape(nm, esc, sizeof(esc));
+        snprintf(url, sizeof(url), THUMBS "%s", esc);
+        if (!download(url, tmp)) {
+            return false;
+        }
+        size_t n = 0;
+        uint8_t *d = SDL_LoadFile(tmp, &n);
+        if (d && pic_whole(d, n)) {
+            SDL_free(d);
+            remove(to);
+            return rename(tmp, to) == 0;
+        }
+        /* a link: the name of a file beside it, one line */
+        bool link = d && n > 4 && n < sizeof(nm) && !SDL_strncasecmp((char *)d + n - 4, ".png", 4);
+        for (size_t i = 0; link && i < n; i++) {
+            link = d[i] >= 0x20 && d[i] != '/' && d[i] != '\\';
+        }
+        if (link) {
+            snprintf(nm, sizeof(nm), "%.*s", (int)n, (const char *)d);
+        }
+        SDL_free(d);
+        remove(tmp);
+        if (!link) {
+            return false;
+        }
+    }
+    return false;
 }
 
 /* lowercase words, "&" as "and", groups dropped; a dotted acronym one word
@@ -2206,17 +2503,26 @@ static bool names_load(void)
     covers_dir(d, sizeof(d));
     snprintf(p, sizeof(p), "%s/boxart_names.txt", d);
     SDL_PathInfo pi;
-    if (!SDL_GetPathInfo(p, &pi) || pi.size < 1000) {
-        char js[1200];
-        snprintf(js, sizeof(js), "%s/tree.json", d);
+    const bool have = SDL_GetPathInfo(p, &pi) && pi.size >= 1000;
+    SDL_Time now = 0;
+    SDL_GetCurrentTime(&now);
+    /* read again after a week: the list renames its files ("(USA)" became
+     * "(USA, Europe)"), and an old name has no picture (#812) */
+    const bool old = have && now - pi.modify_time > SDL_SECONDS_TO_NS(7 * 24 * 3600);
+    char js[1200], fresh[1200];
+    snprintf(js, sizeof(js), "%s/tree.json", d);
+    snprintf(fresh, sizeof(fresh), "%s.new", p);
+    if (!have || old) {
         snprintf(L.status, sizeof(L.status), "libretro-thumbnails...");
-        if (!download(TREE, js)) {
-            return false;
-        }
+    }
+    if ((!have || old) && !download(TREE, js) && !have) {
+        return false;
+    }
+    if ((!have || old) && SDL_GetPathInfo(js, NULL)) {
         /* the "path" values under Named_Boxarts/ */
         size_t n = 0;
         char *t = SDL_LoadFile(js, &n);
-        FILE *f = t ? fopen(p, "wb") : NULL;
+        FILE *f = t ? fopen(fresh, "wb") : NULL;
         for (char *s = t; f && (s = strstr(s, "\"path\":\"Named_Boxarts/"));) {
             s += 22;    /* past "path":"Named_Boxarts/ */
             char *e = strchr(s, '"');
@@ -2239,11 +2545,20 @@ static bool names_load(void)
             }
             s = e;
         }
+        bool ok = f != NULL;
         if (f) {
-            fclose(f);
+            ok = !ferror(f);
+            ok = fclose(f) == 0 && ok;
         }
         SDL_free(t);
         remove(js);
+        SDL_PathInfo fi;
+        if (ok && SDL_GetPathInfo(fresh, &fi) && fi.size >= 1000) {
+            remove(p);
+            rename(fresh, p);
+        } else {
+            remove(fresh);  /* (the one before kept) */
+        }
     }
     size_t n = 0;
     char *t = SDL_LoadFile(p, &n);
@@ -2574,20 +2889,19 @@ static int fetch_thread(void *arg)
         }
         LibGame *g = L.queue[--L.nq];
         const int left = L.nq;
-#ifdef XBASED_UWP
         const bool if_none = g->fetch_if_none;
         g->fetch_if_none = false;
         SDL_UnlockMutex(L.mu);
         if (if_none) {
             char have[1200];
             key_cover_path(&g->g, have, sizeof(have));
+            if (pic_file_bad(have)) {
+                remove(have);   /* no picture (a link's text, #812): fetched again */
+            }
             if (SDL_GetPathInfo(have, NULL) || key_cover_none(&g->g) || own_on_disk(g)) {
                 continue;   /* it has one, or it was taken off */
             }
         }
-#else
-        SDL_UnlockMutex(L.mu);
-#endif
         if (xd_is_arcade(&g->g)) {
             /* an arcade game: the Xbox list's boxes aren't its (OutRun 2's
              * is its Xbox port's) */
@@ -2611,11 +2925,9 @@ static int fetch_thread(void *arg)
             fetch_ended(g, LIB_COVER_NONE);
             continue;
         }
-        char esc[600], url[800], to[1200];
-        url_escape(nm, esc, sizeof(esc));
-        snprintf(url, sizeof(url), THUMBS "%s", esc);
+        char to[1200];
         key_cover_path(&g->g, to, sizeof(to));
-        if (download(url, to)) {
+        if (download_box(nm, to)) {
             g->cover_tried = false;     /* the UI's thread loads it */
             fetch_ended(g, LIB_COVER_GOT);
         } else {
@@ -2644,9 +2956,7 @@ void lib_fetch_cover(LibGame *g)
     SDL_LockMutex(L.mu);
     g_asked.g = g;
     g_asked.end = 0;
-#ifdef XBASED_UWP
     g->fetch_if_none = false;   /* asked for: fetched */
-#endif
     for (int i = 0; i < L.n; i++) {
         if (L.games[i] == g && L.nq < MAX_GAMES) {
             L.queue[L.nq++] = g;
@@ -2840,10 +3150,7 @@ static int preview_thread(void *arg)
         preview_path(nm, p, sizeof(p));
         SDL_PathInfo pi;
         if (nm[0] && !SDL_GetPathInfo(p, &pi)) {
-            char esc[1600], url[1800];
-            url_escape(nm, esc, sizeof(esc));
-            snprintf(url, sizeof(url), THUMBS "%s", esc);
-            if (!download(url, p)) {
+            if (!download_box(nm, p)) {
                 SDL_LockMutex(P.mu);
                 snprintf(P.failed, sizeof(P.failed), "%s", nm);
                 SDL_UnlockMutex(P.mu);
@@ -2875,6 +3182,9 @@ UiTex *lib_cover_preview(const char *name, bool *failed)
     char p[1200];
     preview_path(name, p, sizeof(p));
     SDL_PathInfo pi;
+    if (pic_file_bad(p)) {
+        remove(p);      /* a link's text kept before (#812): fetched again */
+    }
     if (SDL_GetPathInfo(p, &pi) && pi.size > 0) {
         UiTex *t = lib_load_png(p);
         if (t) {
@@ -2885,6 +3195,10 @@ UiTex *lib_cover_preview(const char *name, bool *failed)
             snprintf(s_name, sizeof(s_name), "%s", name);
             return s_tex;
         }
+        /* there and not shown (a picture it can't read): said so, not
+         * "Downloading..." for good, read again each frame (#810) */
+        *failed = true;
+        return NULL;
     }
     if (!P.mu) {
         P.mu = SDL_CreateMutex();
@@ -2936,27 +3250,33 @@ bool lib_has_key(const char *key)
     return have;
 }
 
+bool lib_has_title(uint32_t title_id)
+{
+    if (!L.mu) {
+        return false;
+    }
+    bool have = false;
+    SDL_LockMutex(L.mu);
+    for (int i = 0; i < L.n && !have; i++) {
+        have = !L.games[i]->gone && L.games[i]->g.title_id == title_id;
+    }
+    SDL_UnlockMutex(L.mu);
+    return have;
+}
+
 void lib_fetch_all_covers(void)
 {
-#ifdef XBASED_UWP
-    /* those with a cover already left out by the fetching thread: a look at
-     * a file is the broker's quarter second on the Xbox, not for this one */
+    /* those with a cover already left out by the fetching thread: four or
+     * five looks at files a game, 1300 for this library of 215, held the
+     * dashboard's second frame 110 ms here (#831), and seconds on a disk
+     * asleep or a network folder; on the Xbox a look is the broker's
+     * quarter second */
     SDL_LockMutex(L.mu);
     for (int i = L.n - 1; i >= 0; i--) {
         LibGame *g = L.games[i];
         if (!g->gone && !g->dup && !g->fetch_tried && L.nq < MAX_GAMES) {
             g->fetch_tried = true;      /* once a run (none online: not asked again each scan) */
             g->fetch_if_none = true;
-#else
-    SDL_LockMutex(L.mu);
-    for (int i = L.n - 1; i >= 0; i--) {
-        char p[1200];
-        LibGame *g = L.games[i];
-        cover_path(g, p, sizeof(p));
-        if (!g->gone && !g->dup && !g->fetch_tried && !SDL_GetPathInfo(p, NULL) && !cover_none(g) &&
-            L.nq < MAX_GAMES) {
-            g->fetch_tried = true;      /* once a run (none online: not asked again each scan) */
-#endif
             L.queue[L.nq++] = g;
         }
     }
@@ -2972,9 +3292,7 @@ const char *lib_fetch_status(void)
 void lib_poll(void)
 {
     /* covers fetched: their textures reload (cover_tried cleared) */
-#ifdef XBASED_UWP
     pic_poll();
-#endif
     if (!L.mu) {
         return;
     }
@@ -2982,8 +3300,7 @@ void lib_poll(void)
     for (int i = 0; i < L.n; i++) {
         LibGame *g = L.games[i];
         if (!g->cover_tried && g->cover_tex) {
-            ui_texture_free(g->cover_tex);
-            g->cover_tex = NULL;
+            pic_drop(g, true);
         }
     }
     SDL_UnlockMutex(L.mu);
@@ -2998,21 +3315,11 @@ void lib_shutdown(void)
     if (L.fetch) {
         SDL_WaitThread(L.fetch, NULL);
     }
-#ifdef XBASED_UWP
     pic_shutdown();
     for (int i = 0; i < L.n; i++) {
         LibGame *g = L.games[i];
-        if (g->icon_tex) {
-#else
-    for (int i = 0; i < L.n; i++) {
-        LibGame *g = L.games[i];
-        if (g->icon_tex && g->icon_tex != (UiTex *)1) {
-#endif
-            ui_texture_free(g->icon_tex);
-        }
-        if (g->cover_tex) {
-            ui_texture_free(g->cover_tex);
-        }
+        pic_drop(g, false);
+        pic_drop(g, true);
         free(g);
     }
     L.n = 0;

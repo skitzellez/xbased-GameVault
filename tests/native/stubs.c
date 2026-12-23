@@ -13,6 +13,9 @@
 #include "native/arcade/profiles.h"
 #include "native/core/chd_image.h"
 #include "native/core/gdox_image.h"
+#include "native/core/memscan.h"
+#include "native/core/nbd_image.h"
+#include "native/core/ram_image.h"
 
 #include <string.h>
 #include <time.h>
@@ -43,6 +46,15 @@ bool nc_chihiro_bootid_file(const char *dir, NcChihiroBootId *out)
     return false;
 }
 
+bool nc_arc_path(const char *dir, const char *rel, char *out, size_t cap)
+{
+    (void)dir;
+    (void)rel;
+    (void)out;
+    (void)cap;
+    return false;
+}
+
 void nc_chihiro_com_read(uint32_t off, uint8_t *buf, uint32_t len)
 {
     (void)off;
@@ -57,6 +69,19 @@ void nc_chihiro_com_write(uint32_t off, const uint8_t *buf, uint32_t len, uint8_
     (void)len;
     (void)host;
     (void)ctx;
+}
+
+void nc_chihiro_sys_read(uint64_t off, uint8_t *buf, uint32_t len)
+{
+    (void)off;
+    memset(buf, 0, len);
+}
+
+void nc_chihiro_sys_write(uint64_t off, const uint8_t *buf, uint32_t len)
+{
+    (void)off;
+    (void)buf;
+    (void)len;
 }
 
 const NcArcGame *nc_arc_game_boot(const char *game_id)
@@ -164,4 +189,22 @@ uint64_t nc_gdox_size(int fd)
 {
     (void)fd;
     return 0;
+}
+
+void nc_gdox_abort_wait(void)
+{
+}
+
+/* the end of a run (core/xdvdfs.c nc_disc_abort and nc_disc_end, core/mods.c):
+ * no network disc, RAM image or memory scan in these tests to let go of */
+void nc_nbd_abort(void)
+{
+}
+
+void nc_ram_image_end(void)
+{
+}
+
+void nc_memscan_end(void)
+{
 }

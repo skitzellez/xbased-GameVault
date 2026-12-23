@@ -39,11 +39,17 @@ static uint32_t cfg[HLE_UBER_WORDS];
 
 static void test_text(void)
 {
-    size_t n = hle_uber_vs_glsl(buf, sizeof(buf), 2);
+    size_t n = hle_uber_vs_glsl(buf, sizeof(buf), 2, false);
     HT_CHECK(n > 0 && n == strlen(buf));
     HT_CHECK(strstr(buf, "layout(set = 2, binding = 0, std140) uniform UberCfg { uvec4 u[") != NULL);
     HT_CHECK(strstr(buf, "int(ix % 192u)") != NULL && strstr(buf, "vFog = fogw ? oFog.x") != NULL);
     dump("uber.vert");
+    /* the arrays read by the stage itself: no inputs, the push block's words */
+    n = hle_uber_vs_glsl(buf, sizeof(buf), 2, true);
+    HT_CHECK(n > 0 && n == strlen(buf));
+    HT_CHECK(strstr(buf, "in vec4 vin") == NULL && strstr(buf, "uvec4 mvp[4];") != NULL);
+    HT_CHECK(strstr(buf, "uintBitsToFloat(pc.mvp[2]).y") != NULL && strstr(buf, "uint p = pc.mvp[b >> 2]") != NULL);
+    dump("uber_pull.vert");
     static const unsigned k_depth[2] = { 0, 3 };
     static const char *const k_names[2][2] = { { "uber0b.frag", "uber0.frag" }, { "uber3b.frag", "uber3.frag" } };
     for (unsigned d = 0; d < 2; d++) {
@@ -81,13 +87,12 @@ static void test_ff(void)
     HT_CHECK(!hle_uber_ff_ok(&vk, &k_prog[0][0], NSLOTS));
     HT_CHECK(!hle_uber_ff(&k_prog[0][0], NSLOTS, cfg));
     /* its text: ffhw.c's arithmetic from the key's bytes (D3D's spot, pow for the specular) */
-    const size_t n = hle_uber_ff_vs_glsl(buf, sizeof(buf), 2);
+    const size_t n = hle_uber_vs_glsl(buf, sizeof(buf), 2, false);
     HT_CHECK(n > 0);
     HT_CHECK(strstr(buf, "uint kb(uint i)") != NULL);
     HT_CHECK(strstr(buf, "rho <= cphi") != NULL);
     HT_CHECK(strstr(buf, "pow(nh, c[CPAR].x)") != NULL);
-    dump("uber_ff.vert");
-    HT_EQ_INT(hle_uber_ff_vs_glsl(buf, 64, 2), 0);
+    HT_EQ_INT(hle_uber_vs_glsl(buf, 64, 2, false), 0);
 }
 
 static void test_prog(void)
@@ -216,8 +221,11 @@ static void test_gates(void)
     b.shadow = 0x41;                            /* a shadow buffer on stage 0 */
     b.compare |= HLE_PSH_TKIND_BIT(2);
     HT_CHECK(hle_uber_ps_ok(&b));
-    b.compare |= 1u << 20;                      /* past the base's bits */
+    b.compare |= 1u << 25;                      /* past the base's bits */
     HT_CHECK(!hle_uber_ps_ok(&b));
+    b = pk;
+    b.compare |= 1u << 24 | 1u << 20;           /* in YCbCr, stage 0's texture YUY2 (HLE_PSH_YUV) */
+    HT_CHECK(hle_uber_ps_ok(&b));
     b = pk;
     b.vol |= HLE_PSH_RECT;
     HT_CHECK(hle_uber_ps_ok(&b));

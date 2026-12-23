@@ -21,9 +21,12 @@
 /* xbased native core: the device on the core's MMIO window (0xFE800000) and
  * interrupt line 5, its frame thread, and its settings. */
 
+#include "native/core/devenv.h"
+#include "native/core/waitline.h"
 #include "native/dev/apu/apu_int.h"
 #include "native/core/mmio.h"
 #include "native/core/vm.h"
+#include "native/core/debugopts.h"
 #include "native/dev/dev.h"
 
 /* XBASED_APU_STATS=1 -> 1 Hz xbased-apu line (audio evidence) */
@@ -43,6 +46,10 @@ ApuConfig g_apu_config = {
     .volume_limit = 1.0f,
     .num_workers = 0,
 };
+unsigned g_apu_run = 1;     /* apu_base.h apu_once */
+/* NC_TRACE_APU's thread (joined at the run's stop) */
+static pthread_t g_trace_thread;
+static bool g_trace_on;
 
 /* ------------------------------------------------------------ platform */
 
@@ -127,16 +134,17 @@ static uint32_t gscnt_now(void)
  * both): the count goes on as the APU's time did, as DirectMusic's synth
  * clock, kept beside a buffer the APU plays, needs. In the register, so
  * that a savestate keeps it. */
+static uint64_t g_held_ns;      /* the run's time held, all told */
+static uint32_t g_held_counted; /* ... in samples, as the register has them */
+
 void nc_dev_apu_time_held(uint64_t ns)
 {
-    static uint64_t held_ns;
-    static uint32_t counted;
-    held_ns += ns;
-    const uint32_t s = (uint32_t)(held_ns * 6 / 125000);
+    g_held_ns += ns;
+    const uint32_t s = (uint32_t)(g_held_ns * 6 / 125000);
     if (g_state) {
-        apu_st(&g_state->regs[NV_PAPU_XGSCNT], apu_ld(&g_state->regs[NV_PAPU_XGSCNT]) - (s - counted));
+        apu_st(&g_state->regs[NV_PAPU_XGSCNT], apu_ld(&g_state->regs[NV_PAPU_XGSCNT]) - (s - g_held_counted));
     }
-    counted = s;
+    g_held_counted = s;
 }
 
 static uint64_t mcpx_apu_read(MCPXAPUState *d, uint32_t addr, unsigned int size)
@@ -507,7 +515,7 @@ static void se_frame(MCPXAPUState *d)
 static int getenv_int_clamped(const char *name, int min_value, int max_value,
                               int fallback)
 {
-    const char *value = getenv(name);
+    const char *value = nc_devenv(name);
     if (!value || value[0] == '\0') {
         return fallback;
     }
@@ -561,7 +569,10 @@ static void monitor_fit(MCPXAPUState *d, int drain_bytes)
 
 static void monitor_init(MCPXAPUState *d)
 {
-    const char *st = getenv("XBASED_APU_STATS");
+    const char *st = nc_devenv("XBASED_APU_STATS");
+    if (!st) {
+        st = nc_debug_get("audiostats");    /* the ini's debug.audiostats (#794) */
+    }
     g_apu_stats = st && atoi(st) != 0;
     d->monitor.queued_bytes_low = 0;
     d->monitor.queued_bytes_high = 0;
@@ -714,6 +725,7 @@ static void *mcpx_apu_frame_thread(void *arg)
         se_frame(d);
     }
     pthread_mutex_unlock(&d->lock);
+    nc_pause_idle(true);                        /* (gone: nothing waits for it to park) */
     return NULL;
 }
 
@@ -742,8 +754,13 @@ static void config_init(void)
 static void *apu_trace_thread(void *arg)
 {
     MCPXAPUState *d = arg;
-    for (;;) {
-        sleep(2);
+    while (!apu_ld(&d->exiting)) {
+        for (int i = 0; i < 20 && !apu_ld(&d->exiting); i++) {
+            usleep(100000);                     /* 2 s, the run's end looked at meanwhile */
+        }
+        if (apu_ld(&d->exiting)) {
+            break;
+        }
         nc_log("xbased-native-apu",
                "ien %08x ists %08x fectl %08x sectl %08x fenaddr %08x | 2d %04x/%04x 3d %04x/%04x mp %04x/%04x",
                d->regs[NV_PAPU_IEN], d->regs[NV_PAPU_ISTS], d->regs[NV_PAPU_FECTL], d->regs[NV_PAPU_SECTL],
@@ -822,16 +839,93 @@ void nc_dev_apu_init(NcVm *vm)
     mcpx_apu_reset(d);
 
     apu_thread_start(&d->apu_thread, "apu.frame", mcpx_apu_frame_thread, d, true);
-    if (getenv("NC_TRACE_APU")) {
-        pthread_t t;
-        apu_thread_start(&t, "apu.trace", apu_trace_thread, d, false);
+    if (nc_devenv("NC_TRACE_APU")) {
+        apu_thread_start(&g_trace_thread, "apu.trace", apu_trace_thread, d, true);
+        g_trace_on = true;
     }
+}
+
+/* The run's end, phase 1 (nc_dev_stop): the frame thread, the trace's, the
+ * voice workers and the output's drain end and are joined; the output
+ * stream (the process's) plays silence, paused, and nothing of the run's is
+ * touched from its callback any more. */
+void nc_dev_apu_stop(void)
+{
+    MCPXAPUState *d = g_state;
+    if (!d) {
+        return;
+    }
+    pthread_mutex_lock(&d->lock);
+    apu_st(&d->exiting, true);
+    pthread_cond_broadcast(&d->cond);
+    pthread_mutex_unlock(&d->lock);
+    pthread_join(d->apu_thread, NULL);
+    if (g_trace_on) {
+        pthread_join(g_trace_thread, NULL);
+        g_trace_on = false;
+    }
+    mcpx_apu_vp_stop(d);
+    apu_out_stop();
+}
+
+/* Phase 2 (nc_dev_end): the APU's memory freed (its state, the DSPs' and the
+ * recompiler's code, the voice workers'), its settings back at their
+ * defaults; the next nc_dev_apu_init as a new process's. */
+void nc_dev_apu_end(void)
+{
+    MCPXAPUState *d = g_state;
+    if (d) {
+        mcpx_apu_vp_end(d);
+        mcpx_apu_dsp_end(d);
+        pthread_mutex_destroy(&d->lock);
+        pthread_mutex_destroy(&d->irq_lock);
+        pthread_cond_destroy(&d->cond);
+        free(d);
+    }
+    apu_out_end();
+    g_state = NULL;
+    if (nc_vm_grow_hooks[1] == apu_grow) {
+        nc_vm_grow_hooks[1] = NULL;
+    }
+    g_apu_ram = NULL;
+    g_apu_ram_size = 0;
+    g_apu_stats = false;
+    g_apu_fifo_min = INT_MAX;
+    g_apu_fifo_max = 0;
+    g_trap_park = false;
+    /* the options' defaults: a run's NC_APU_* and hrtf= are its own */
+    g_apu_config.use_dsp = false;
+    __atomic_store_n(&g_apu_config.hrtf, true, __ATOMIC_RELAXED);
+    g_apu_config.num_workers = 0;
+    g_held_ns = 0;
+    g_held_counted = 0;
+    /* the once-a-run logs (apu_once) may say theirs again */
+    __atomic_add_fetch(&g_apu_run, 1, __ATOMIC_RELAXED);
 }
 
 void nc_dev_apu_spin_wait(const uint32_t *word)
 {
     mcpx_apu_spin_wait(); /* GP frames run to completion meanwhile */
-    for (int i = 0; i < 1000 && __atomic_load_n(word, __ATOMIC_ACQUIRE); i++) {
-        usleep(1);
+#if defined(__aarch64__)
+    if ((uintptr_t)word & 3) {
+        /* (LDAXR wants the word aligned, a title's may not be) */
+        for (int i = 0; i < 1000 && __atomic_load_n(word, __ATOMIC_ACQUIRE); i++) {
+            usleep(1);
+        }
+        return;
+    }
+#endif
+    /* The word's line watched for a millisecond at most, then the title looks
+     * again itself, its interrupts let in: a sleep here is half a millisecond
+     * at least on Windows, and a thousand of them held the CPU for as long as
+     * half a second when the APU's frames stood still. */
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (uint32_t v; (v = __atomic_load_n(word, __ATOMIC_ACQUIRE)) != 0;) {
+        nc_wait_line(word, v);
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        if ((t.tv_sec - t0.tv_sec) * 1000000000ll + (t.tv_nsec - t0.tv_nsec) > 1000000) {
+            break;
+        }
     }
 }

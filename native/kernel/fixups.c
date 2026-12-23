@@ -621,6 +621,14 @@ void nc_kernel_section_fixups(NcKernel *k, uint32_t va, uint32_t len, const char
 
 /* After a savestate's load: the sections loaded then, as the run that saved
  * them had them (a build before a fixup, unpatched). */
+void nc_fixups_end(void)
+{
+    g_ssam_pace = -1;                   /* read again from the next run's options */
+    g_ssam_start_ns = 0;
+    g_ssam_start_flips = 0;
+    memset(g_xmv_stubs, 0, sizeof(g_xmv_stubs));
+}
+
 void nc_kernel_loaded_fixups(NcKernel *k)
 {
     const uint32_t base = k->xbe_base;

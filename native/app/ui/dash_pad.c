@@ -1342,6 +1342,7 @@ static void remap_queue(const int *inputs, int n)
     D.remap_qi = 0;
     D.remap_last_key = 0;
     D.remap_last_pad = -1;
+    D.remap_second = false;
     D.remap_target = D.remap_queue[0];
     D.remap_since = ui_time();
     D.remap_set = g_set;
@@ -1659,9 +1660,10 @@ void scr_padmap(void)
     if (!D.editing_game && g_wk < 0) {
         tops[ntop++] = TOP_VIEW;
     }
-    const float top_y = 108, top_h = 36;
+    /* under the header's line (110) with room around it, apart from each other */
+    const float top_y = 124, top_h = 32, top_gap = 8;
     Layout L;
-    layout(&L, top_y + ntop * (top_h + 4) + 10);
+    layout(&L, top_y + ntop * (top_h + top_gap) + 2);
     /* the selection: row r of the rows over the picture (col 0), 100 + row
      * the left column, 200 + row the right */
     int *sel = &D.sel[SCR_PADMAP];
@@ -1731,11 +1733,10 @@ void scr_padmap(void)
         const bool s0 = col == 0 && row == i && !testing;
         snprintf(line, sizeof(line), "%s   %s%s%s", T(k_top_label[tops[i]]), s0 ? "<  " : "", val, s0 ? "  >" : "");
         const float tw = fminf(ui_text_width(line, 20, UI_FONT_BOLD) + 48, W - 160), bx = (W - tw) / 2;
-        const float by = top_y + i * (top_h + 4);
-        ui_round(bx, by, tw, top_h, top_h / 2, s0 ? ui_alpha(UI_GREEN, 0.22f) : ui_alpha(UI_GREEN_DARK, 0.9f));
-        ui_round_outline(bx, by, tw, top_h, top_h / 2, s0 ? 2.0f : 1.2f, s0 ? UI_GREEN_HI : ui_alpha(UI_GREEN, 0.4f));
-        ui_text_fit(W / 2, by + 7, line, 20, s0 ? UI_FONT_BOLD : UI_FONT_REGULAR, s0 ? UI_GREEN_HI : UI_GREEN,
-                    UI_ALIGN_CENTER, tw - 24);
+        const float by = top_y + i * (top_h + top_gap);
+        ui_capsule(bx, by, tw, top_h, s0, 1);
+        ui_capsule_text(W / 2, by + 5, line, 20, s0 ? UI_FONT_BOLD : UI_FONT_REGULAR, s0 ? UI_WHITE : UI_GREY,
+                        UI_ALIGN_CENTER, tw - 24);
         if (focused && !testing && D.in.mx >= bx && D.in.mx < bx + tw && D.in.my >= by && D.in.my < by + top_h) {
             if (D.in.moved) {
                 *sel = i;
@@ -1835,6 +1836,15 @@ void scr_padmap(void)
                 }
             }
             dash_save_cfg();
+        } else if (binds && g_set == SET_DUKE && D.in.start) {
+            /* a second button of the controller's for it, the first one kept:
+             * either presses it (a face button and a back paddle, #760) */
+            int q[4];
+            for (int i = 0; i < it->ways; i++) {
+                q[i] = it->input + i;
+            }
+            remap_queue(q, it->ways);
+            D.remap_second = true;
         } else if (g_set == SET_DUKE && it && it->ways == 1 && it->input < IM_MODES && (D.in.lt || D.in.rt)) {
             /* the button's mode: as it is, toggle, hold (#543) */
             im_cycle_mode(dash_pad_edit(), c, D.player, it->input, D.in.lt ? -1 : 1);
@@ -1899,15 +1909,28 @@ void scr_padmap(void)
         ui_text_fit(W / 2, ui_h() - 84, line, 16, UI_FONT_REGULAR, UI_GREY, UI_ALIGN_CENTER, W - 120);
     }
     const bool binds = si && si->ways;
-    float px = draw_hints(binds || (si && si->input == IT_TEST) ? T(S_CHANGE) : NULL, T(S_BACK),
-                          binds ? T(S_CLEAR) : NULL, T(S_MAP_ALL));
+    const char *change = binds || (si && si->input == IT_TEST) ? T(S_CHANGE) : NULL;
+    const bool second = binds && g_set == SET_DUKE && D.in.pad;
+    /* (all of them at 1280 x 720 and in the longer languages: smaller where
+     * they'd pass the right edge) */
+    float w = (change ? hint_width(0, NULL, change) : 0) + hint_width(1, NULL, T(S_BACK)) +
+              (binds ? hint_width(2, NULL, T(S_CLEAR)) : 0) + hint_width(3, NULL, T(S_MAP_ALL)) +
+              (moded ? hint_width(4, NULL, T(S_MODE)) : 0) +
+              (second ? hint_width(0, "Start", T(S_ADD_SECOND)) : 0) + hint_width(5, NULL, T(S_RESET_DEFAULTS)) +
+              (g_wk < 0 ? hint_width(0, glyph, T(S_PAD_TEST)) : 0);
+    draw_hints_fit(w);
+    float px = draw_hints(change, T(S_BACK), binds ? T(S_CLEAR) : NULL, T(S_MAP_ALL));
     if (moded) {
         px = draw_hint_at(px, 4, T(S_MODE));
+    }
+    if (second) {
+        px = draw_hint_named(px, "Start", T(S_ADD_SECOND), 0);
     }
     px = draw_hint_at(px, 5, T(S_RESET_DEFAULTS));
     if (g_wk < 0) {
         draw_hint_named(px, glyph, T(S_PAD_TEST), hold);
     }
+    draw_hints_fit(0);
 }
 
 /* The remapping screen's picture: the Duke, the input being set lit */

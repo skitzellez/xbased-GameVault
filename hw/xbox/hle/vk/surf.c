@@ -8,7 +8,9 @@
 #include "hw/xbox/hle/tex/xdk.h"
 #include "hw/xbox/hle/vk/back_int.h"
 #include "hw/xbox/hle/vk/idhint.h"
+#include "hw/xbox/hle/vk/quirks.h"
 #include "hw/xbox/hle/vk/retire.h"
+#include "native/core/devenv.h"
 
 #define T (g_hvk.t)
 /* The decoder's objects (pb/pbdraw.c: MAX_OBJS targets, and the cubes' and
@@ -91,7 +93,7 @@ static uint32_t surf_scale(const HleSurfDesc *d, VkImageAspectFlags aspect)
      * mips_of_targets: its levels are copies of those targets, at their scale.
      * Scaled, each of Fable's 128 x 128 ripple map's texels took a 4 x 4 block
      * of the image, its pond a grid of squares) */
-    bool small = !d->role && !d->pitch && !d->parent && d->faces <= 1 &&
+    bool small = !d->pitch && !d->parent && d->faces <= 1 &&
                  MAX(d->w, d->h) <= SURF_UNSCALED_MAX;
     if (small || d->native) {
         return 1;
@@ -104,13 +106,12 @@ static uint32_t surf_scale(const HleSurfDesc *d, VkImageAspectFlags aspect)
      * stands against a lit background (Prince of Persia: The Sands of Time's
      * Prince, 640 -> 320 -> 160 -> ... -> 16, #151). debug:
      * XBASED_HLE_HALFSCALE=0, scaled as before (A/B). */
-    static int half = -1;
+    HLE_RUN_STATIC(int, half, -1)
     if (half < 0) {
-        const char *e = getenv("XBASED_HLE_HALFSCALE");
+        const char *e = nc_devenv("XBASED_HLE_HALFSCALE");
         half = !e || strcmp(e, "0");
     }
-    if (half && d->pitch && !d->role && !d->parent && d->w <= 360 &&
-        d->h <= 288) {
+    if (half && d->pitch && !d->parent && d->w <= 360 && d->h <= 288) {
         return 1;
     }
     /* The largest whole scale the device's images take: at 7x and 8x a
@@ -272,13 +273,8 @@ HleVkSurf *hle_surf_define(const HleSurfDesc *d)
         s->d.parent == d->parent && s->d.levels == d->levels && s->d.faces == d->faces &&
         s->d.level == d->level && s->d.face == d->face && s->d.native == d->native) {
         /* Same image identity. pa/pitch are READBACK metadata (Swap's Data
-         * rotation and header re-resolution change them every frame), and the
-         * role set by DEVICE_CREATE survives an OBJ_CREATE with role 0. */
-        uint32_t role = s->d.role;
+         * rotation and header re-resolution change them every frame). */
         s->d = *d;
-        if (!d->role) {
-            s->d.role = role;
-        }
         return s;
     }
     if (s) {
@@ -312,7 +308,7 @@ HleVkSurf *hle_surf_rescaled(HleVkSurf *s, uint32_t scale)
     }
     s->destroy_after = HLE_SURF_PARKED;
     unhint(s);
-    static unsigned s_logged;
+    HLE_RUN_STATIC(unsigned, s_logged, 0)
     if (s_logged++ < 16) {
         hle_log("xbased-hle-back", "surface %u: %ux%u fmt 0x%x at %ux, as the view it is drawn with (first 16 logged)",
                 d.id, d.w, d.h, d.xfmt, scale);
@@ -353,7 +349,7 @@ static HleVkSurf *surf_new(const HleSurfDesc *d, uint32_t scale)
                 hle_log("xbased-hle-back", "surface %u: format 0x%x not renderable",
                         d->id, d->xfmt);
             }
-            static unsigned s_logged;
+            HLE_RUN_STATIC(unsigned, s_logged, 0)
             if (s->general && s_logged < 48) {
                 s_logged++;
                 hle_log("xbased-hle-back", "surface %u: %s %ux%u fmt 0x%x levels %u faces %u "
@@ -361,7 +357,7 @@ static HleVkSurf *surf_new(const HleSurfDesc *d, uint32_t scale)
                         d->w, d->h, d->xfmt, s->nlevels, s->nfaces, d->parent, d->level,
                         d->face);
             }
-            static unsigned s_unscaled;
+            HLE_RUN_STATIC(unsigned, s_unscaled, 0)
             if (s->scale != g_hle_rscale && s_unscaled < 16) {
                 s_unscaled++;
                 hle_log("xbased-hle-back", "surface %u: %ux%u fmt 0x%x at guest resolution",
@@ -370,7 +366,7 @@ static HleVkSurf *surf_new(const HleSurfDesc *d, uint32_t scale)
             return s;
         }
     }
-    static unsigned s_full;
+    HLE_RUN_STATIC(unsigned, s_full, 0)
     if (s_full++ < 4) {
         /* what holds the table: live surfaces by size / format / kind */
         struct { uint32_t w, h, f, k, n; } hist[24];
@@ -454,6 +450,7 @@ bool hle_surf_ensure(HleVkSurf *s)
         return false;
     }
     bool depth = !(s->aspect & VK_IMAGE_ASPECT_COLOR_BIT);
+    s->zin = depth && g_hvk.caps.fbfetch && hle_quirk(HLE_QUIRK_EQ_DEPTH_STEP);
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
         .flags = s->nfaces == 6 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
@@ -461,10 +458,12 @@ bool hle_surf_ensure(HleVkSurf *s)
         .arrayLayers = s->nfaces, .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         /* colour targets as input attachments too, for fbfetch, and in
-         * feedback loops (their own draws sample them: vk/draw.c) */
+         * feedback loops (their own draws sample them: vk/draw.c); depth
+         * buffers too for EQUAL passes under HLE_QUIRK_EQ_DEPTH_STEP
+         * (vk/draw.c hle_draw_zeq) */
         .usage = (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                         : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
-                 (g_hvk.caps.fbfetch && !depth ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0) |
+                 (g_hvk.caps.fbfetch && (!depth || s->zin) ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0) |
                  (g_hvk.caps.fbloop && !depth ? VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0) |
                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                  VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -710,6 +709,22 @@ void hle_surf_destroy_all(void)
     }
 }
 
+/* The run's end (render thread, the device idle): every surface, view and
+ * scratch image gone, the table empty (the recording and write generations
+ * go on: they only tell newer from older) */
+void hle_surf_run_end(void)
+{
+    hle_surf_destroy_all();
+    memset(g_surf, 0, sizeof(g_surf));
+    g_surf_top = 0;
+    static const HleIdHint k_hint0 = HLE_IDHINT_INIT;
+    g_surf_hint = k_hint0;
+    memset(g_vretire, 0, sizeof(g_vretire));
+    g_rec_open = false;
+    g_surf_bugs = 0;
+    g_down_tick = 0;
+}
+
 static void barrier_range(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect,
                           VkImageLayout from, VkImageLayout to, uint32_t level,
                           uint32_t nlevels, uint32_t layer, uint32_t nlayers)
@@ -805,7 +820,7 @@ void hle_surf_level_dst(VkCommandBuffer cb, HleVkSurf *s, uint32_t level)
 
 void hle_surf_written(HleVkSurf *s)
 {
-    static uint64_t s_gen;
+    static uint64_t s_gen;                      /* (the process's: on from run to run) */
     s->wgen = ++s_gen;                          /* never repeats, across surfaces too */
 }
 
@@ -985,7 +1000,7 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
     s->oview_ord = ord;
     s->oview_levels = n;
     s->oview_gen = ++g_view_gen;
-    static unsigned s_b8;
+    HLE_RUN_STATIC(unsigned, s_b8, 0)
     if (b8 && s_b8 < 8) {
         s_b8++;
         hle_log("xbased-hle-back", "surface %u: %ux%u 8-bit target read as %s (first 8 logged)", s->id, s->d.w,

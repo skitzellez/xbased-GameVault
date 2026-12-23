@@ -42,6 +42,9 @@ struct alignas(4096) Page {
     uint64_t host_rsp;
     alignas(16) uint8_t guest_fx[512];
     alignas(16) uint8_t host_fx[512];
+#ifdef XBASED_UWP
+    NcJit jit;          /* the code's page (the registers' stays writable) */
+#endif
 };
 
 struct Decoded {
@@ -53,10 +56,57 @@ struct Decoded {
 };
 
 thread_local Page *t_page;
-#ifdef XBASED_UWP
-thread_local NcJit t_jit;
-#endif
 thread_local Decoded t_dec;
+
+/* A thread's page goes when the thread ends: the threads of a run end with
+ * it (the vCPU's, the devices'), and the process goes on to the next run.
+ * The page's own address is the thread's value of a key made once for the
+ * process, whose destructor (Windows: a fiber-local storage callback, at
+ * every thread's exit) gives the page back; nothing else is reached then. */
+#ifdef _WIN32
+void WINAPI page_release(void *v)
+#else
+void page_release(void *v)
+#endif
+{
+    Page *p = static_cast<Page *>(v);
+    if (!p) {
+        return;
+    }
+#ifdef XBASED_UWP
+    nc_jit_forget(&p->jit);
+    nc_jit_release(p, sizeof(Page));
+#elif defined(_WIN32)
+    VirtualFree(p, 0, MEM_RELEASE);
+#else
+    VirtualFree(p, sizeof(Page), MEM_RELEASE);
+#endif
+}
+
+#ifdef _WIN32
+const DWORD g_page_key = FlsAlloc(page_release);
+
+void page_keep(Page *p)
+{
+    if (g_page_key != FLS_OUT_OF_INDEXES) {
+        FlsSetValue(g_page_key, p);
+    }
+}
+#else
+struct PageKey {
+    pthread_key_t key;
+    bool ok;
+    PageKey() : ok(pthread_key_create(&key, page_release) == 0) {}
+};
+const PageKey g_page_key;
+
+void page_keep(Page *p)
+{
+    if (g_page_key.ok) {
+        pthread_setspecific(g_page_key.key, p);
+    }
+}
+#endif
 
 const ZydisRegister k_gpr[16] = {ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX, ZYDIS_REGISTER_RBX,
                                  ZYDIS_REGISTER_RSP, ZYDIS_REGISTER_RBP, ZYDIS_REGISTER_RSI, ZYDIS_REGISTER_RDI,
@@ -203,15 +253,17 @@ extern "C" bool nc_x64_run(void *ctxp, uint8_t data[16])
         if (!t_page) {
             return false;
         }
-        nc_jit_manage(&t_jit, t_page->code, sizeof(t_page->code));
+        nc_jit_manage(&t_page->jit, t_page->code, sizeof(t_page->code));
+        page_keep(t_page);
     }
     Page *p = t_page;
-    nc_jit_writable(&t_jit, p->code, sizeof(p->code));
+    nc_jit_writable(&p->jit, p->code, sizeof(p->code));
 #else
         t_page = (Page *)VirtualAlloc(nullptr, sizeof(Page), MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
         if (!t_page) {
             return false;
         }
+        page_keep(t_page);
     }
     Page *p = t_page;
 #endif
@@ -276,7 +328,7 @@ extern "C" bool nc_x64_run(void *ctxp, uint8_t data[16])
     p->rflags = (c->EFlags & 0x00000CD5u) | 0x202; /* the arithmetic flags and DF */
     memcpy(p->guest_fx, &c->FltSave, 512);
 #ifdef XBASED_UWP
-    nc_jit_executable(&t_jit);
+    nc_jit_executable(&p->jit);
 #endif
     FlushInstructionCache(GetCurrentProcess(), p->code, sizeof(p->code));
     reinterpret_cast<void (*)()>(p->code)();

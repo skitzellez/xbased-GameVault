@@ -12,6 +12,8 @@
 #ifndef NATIVE_KERNEL_KERNEL_H
 #define NATIVE_KERNEL_KERNEL_H
 
+#include <pthread.h>
+
 #include "native/core/irq.h"
 #include "native/core/vm.h"
 #include "native/cpu/cpu.h"
@@ -244,6 +246,7 @@ struct NcKernel {
     uint32_t code_next;        /* kernel-area code allocator (nc_kernel_code_alloc) */
     uint64_t defer_replayed;   /* unused (in the KERN v1 savestate layout) */
     uint64_t apu_spins;        /* DirectSound mailbox waits (stats) */
+    uint64_t spin_waits;       /* spin-wait passes the host waited in (nc_ke_spin; stats) */
     uint32_t seh_nested_va, seh_collided_va; /* the kernel's own handlers (seh.c) */
     uint32_t cr2;              /* the last page fault's address */
     uint64_t page_faults;      /* delivered to the title's handler */
@@ -324,7 +327,7 @@ struct NcKernel {
 
     bool stop;
     char stop_reason[512];
-    bool relaunch;             /* stopped for a quick reboot into another XBE (relaunch.bin) */
+    bool relaunch;             /* stopped for a quick reboot into another XBE (its page handed over) */
     bool quit;                 /* stopped as the title left: to the dashboard, a reboot, a shutdown */
     bool quit_no_dash;         /* ... for a dashboard page (an Xbox Live account's) with no dashboard installed */
     bool quit_dash_update;     /* ... for the disc's dashboard update (dashupdate.xbe) with no dashboard to update */
@@ -334,6 +337,32 @@ struct NcKernel {
 };
 
 bool nc_kernel_init(NcKernel *k, NcVm *vm);
+/* A run's end, in two phases, so that nc_kernel_init boots again as in a
+ * fresh process. Both on the thread that ends the run, the guest's CPU
+ * stopped (its thread joined) and every device that calls into the kernel
+ * stopped before (the GPU's flips, interrupts, DMA fences, keep callbacks).
+ * nc_kernel_stop: the kernel's own threads (the clock, the drives' readers,
+ * the closer, the partitions' scan) finish what they were given and are
+ * joined, and the title's files are let go of (nc_io_stop): after it no
+ * kernel code runs on any thread. Guest memory must still be there (a read
+ * in flight lands in it).
+ * nc_kernel_end: everything the run made is freed and every static of the
+ * kernel's is back as a fresh process has it (the app's settings too:
+ * nc_kernel_set_video and the rest are given again before the next boot).
+ * A run that ended in a relaunch (k->relaunch) keeps its handoff for the
+ * next boot (nc_kernel_relaunch_take, nc_mm_keep_restore); any other end
+ * drops it. k's status (stop, stop_reason, relaunch, quit) stays readable. */
+void nc_kernel_stop(NcKernel *k);
+void nc_kernel_end(NcKernel *k);
+/* The last relaunch's handoff dropped (its page, kept memory and RAM): the
+ * app won't boot what it named after all. */
+void nc_kernel_handoff_drop(void);
+/* Any host thread: the guest's CPU leaves the run (k->stop, why its reason,
+ * EIP at the stop stub, so nc_cpu_run returns) at its next kernel entry, the
+ * kernel call it enters there not run; from translated code (an interrupt
+ * asked of the CPU), an idle wait or a pause alike. The first reason given
+ * stands; nc_kernel_end clears it. */
+void nc_kernel_stop_guest(NcKernel *k, const char *why);
 /* Before nc_kernel_init: the boot is for a savestate whose process object is
  * at kprocess (0: none), and the kernel pool's first range goes where the
  * boot that made it put it, under that object (kernel.c POOL_BASE). */
@@ -417,6 +446,8 @@ bool nc_ob_create_named(NcKernel *k, uint32_t attrs, const char *name, enum NcOb
  * ends the wait at the next look at the waits. */
 void nc_ke_frame_wait_request(NcKernel *k);
 void nc_ke_frame_take(NcKernel *k);
+/* NC_SYSOP_SPIN: a spin-wait's pass at eip (cpu/spin.h); it runs after */
+void nc_ke_spin(NcKernel *k, NcFrame *f, uint32_t eip);
 void nc_ke_frame_flipped(void);
 /* the flips so far, the last one's time and now (the same clock) */
 uint32_t nc_ke_frame_flips(uint64_t *last_ns, uint64_t *now_ns);
@@ -555,13 +586,19 @@ void nc_kernel_set_hd_key(NcKernel *k);
 void nc_kernel_set_cert_key(const uint8_t key[16]);
 
 /* XLaunchNewImage: a title quick-reboots (HalReturnToFirmware 2) into another
- * XBE with a launch data page. The page goes to the file at nc_kernel_relaunch_file;
- * the next boot reads it, loads the XBE it names and gives the title the page. */
+ * XBE with a launch data page. The page stays in the process's memory for
+ * the next boot (the run's handoff, nc_kernel_end), which takes it
+ * (nc_kernel_relaunch_take), loads the XBE it names and gives the title the
+ * page. */
 #define NC_LAUNCH_PAGE 0x1000u
 
 /* set while the vCPU runs a system op (a kernel call, an HLE hook) */
 extern volatile int g_nc_in_sysop;
-void nc_kernel_relaunch_file(char *out, size_t n);
+/* The boot after a relaunch: the launch data page the last run handed over,
+ * taken (it goes with this call), and whether a Chihiro's test mode goes on
+ * in the program it names (*test_run); false, *test_run untouched: no
+ * relaunch handed one over. */
+bool nc_kernel_relaunch_take(uint8_t page[NC_LAUNCH_PAGE], bool *test_run);
 /* The launch page's XBE as a device path: on the disc ("\Device\CdRom0\morrowind.xbe")
  * or a hard disk partition ("\Device\Harddisk0\Partition2\xboxdash.xbe"); false
  * when it names neither. */
@@ -603,6 +640,20 @@ void nc_timer_forget(NcKernel *k, uint32_t timer);
 #define NC_FO_EVENT 0x38u
 
 uint64_t nc_ke_now_ns(void);
+/* Which thread runs this, to compare: the kernel asks at every entry. On
+ * Windows its TEB's address, one instruction (winpthreads' pthread_self goes
+ * through four functions: 5 of the 47 % of a core Far Cry Instincts' guest
+ * CPU took on a Ryzen Z2). */
+static inline uintptr_t nc_thread_token(void)
+{
+#if defined(_WIN32) && defined(__x86_64__)
+    uintptr_t teb;
+    __asm__("movq %%gs:0x30, %0" : "=r"(teb));
+    return teb;
+#else
+    return (uintptr_t)pthread_self();
+#endif
+}
 /* nc_kernel_sysop, on the guest's thread: an entry begins and ends; within
  * it nc_ke_now_ns reads the clock once (nc_ke_now_ns in ke.c). Stale: a wait
  * blocked, the next read is fresh. */
@@ -638,6 +689,10 @@ extern NcFrame *volatile g_nc_paused_frame;
 /* The guest's CPU in a kernel entry: blocks while the emulation is paused,
  * its time (kernel and RDTSC) and the hitch monitor stopped meanwhile. */
 void nc_kernel_pause_point(NcKernel *k, NcFrame *f, bool idle);
+/* The guest's CPU, where it may leave (a kernel entry, idle): a stop the host
+ * asked for (nc_kernel_stop_guest) taken, k->stop set with its reason; false
+ * when none is pending. */
+bool nc_kernel_host_stop_take(NcKernel *k);
 /* The host cycle counter when the current pause began (RDTSC stood still
  * from there). */
 uint64_t nc_kernel_pause_cycles(void);
@@ -647,14 +702,15 @@ int nc_x86mmio_site_state(uint32_t eip);
 uint64_t nc_ke_system_time(void);
 uint64_t nc_ke_interrupt_time(void);
 /* Memory kept across a quick reboot (MmPersistContiguousMemory, mm.c): at the
- * reboot the kept ranges and the saved display address go to a file for the
- * next boot; nc_mm_keep_restore (that boot, before the title loads) puts them
- * back, allocated, and returns the saved display address (0: none);
- * nc_mm_kept lists the kept ranges' physical addresses and sizes. */
+ * reboot the kept ranges, the saved display address and the RAM the title
+ * left go into the process's memory for the next boot (the run's handoff);
+ * nc_mm_keep_restore (that boot, before the title loads) puts them back,
+ * allocated, lets go of them and returns the saved display address (0:
+ * none); nc_mm_kept lists the kept ranges' physical addresses and sizes. */
 void nc_mm_keep_save(NcKernel *k, uint32_t saved);
 uint32_t nc_mm_keep_restore(NcKernel *k);
 /* The kept range at va kept no more: the launch data page XLaunchNewImage
- * persists goes to the next boot in the relaunch file (a new page there);
+ * persists goes to the next boot with the relaunch's page (a new page there);
  * kept as well, its old page stayed allocated mid-memory relaunch after
  * relaunch, and Forza's updated XBE found no 30 MB contiguous run. */
 void nc_mm_keep_drop(uint32_t va);
@@ -726,14 +782,34 @@ bool nc_xc_security_sector(NcKernel *k, uint8_t *d, uint32_t n);
 /* Where the hard disk's partitions live on the host (PartitionN under it). */
 void nc_io_set_hdd_root(const char *path);
 const char *nc_io_hdd_root(void);
-/* The run goes, the next one in its place: every file of the title's
- * closed now (written, synced), so the next run can overwrite or delete them */
-void nc_io_release(void);
 #ifdef XBASED_UWP
 /* the raw sectors' files (<hdd>/raw-partitionN.bin), kept open for the run,
  * closed: before something else rewrites or removes them (a state's) */
 void nc_io_raw_forget(void);
 #endif
+/* --- internal: each module's part of nc_kernel_stop / nc_kernel_end --- */
+/* io.c: the drives' readers finish their jobs, the title's files are let go
+ * of, the closer and the partitions' scan stop; their threads joined. */
+void nc_io_stop(NcKernel *k);
+/* Each module's run state freed and back to a fresh process's. relaunch: the
+ * run's handoff (the launch page, the kept memory, the RAM) stays. */
+void nc_io_end(void);
+void nc_ex_end(bool relaunch);
+void nc_mm_end(bool relaunch);
+void nc_ke_end(void);
+void nc_ob_end(void);
+void nc_ps_end(void);
+void nc_timer_end(void);
+void nc_intr_end(void);
+void nc_x86mmio_end(void);
+void nc_paging_end(void);
+void nc_fixups_end(void);
+void nc_kstate_end(void);
+void nc_pool_end(void);
+void nc_seh_end(void);
+/* the relaunch's own part of the handoff (ex.c's page, mm.c's memory) dropped */
+void nc_ex_handoff_drop(void);
+void nc_mm_handoff_drop(void);
 /* A file on a hard disk partition ("\Device\Harddisk0\Partition2\xboxdash.xbe",
  * names matched as FATX does): its host path in out; false when the path
  * isn't on a partition or names no file. */
@@ -743,6 +819,8 @@ void nc_io_set_launch_dir(const char *dir);
 /* Console timing: reads take the console's drives' time, their thread waiting
  * (io.c): mode 0 off, 1 a quarter of it, 2 all of it (devtime=). */
 void nc_io_set_device_time(int mode);
+/* E:'s size in GiB, the console's when smaller (hdde=, #777) */
+void nc_io_set_e_size(unsigned gib);
 /* ... the drives' own time for the titles that need it, the options not
  * having chosen (at boot, the XBE's title id and its certificate's name) */
 void nc_io_title_device_time(uint32_t title_id, const char *name);

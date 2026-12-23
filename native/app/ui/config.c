@@ -2,8 +2,12 @@
  * xbased front end — settings files (config.h).
  */
 #include "native/app/ui/config.h"
+#include "native/core/debugopts.h"
 #ifdef XBASED_UWP
 #include "native/compat/uwp/uwp.h"
+#endif
+#ifdef __ANDROID__
+#include "native/compat/android/android_app.h"
 #endif
 
 #include <SDL3/SDL.h>
@@ -96,7 +100,11 @@ void cfg_load(Config *c, const char *path)
     while (fgets(line, sizeof(line), f)) {
         trim(line);
         if (!line[0] || line[0] == '#') {
-            if (head && line[0] == '#' && strlen(c->comments) + strlen(line) + 2 < sizeof(c->comments)) {
+            /* the file's own comments: those before its first empty line
+             * or option (the notes cfg_save puts above each option come
+             * after an empty line, and are written again each time) */
+            head = head && line[0];
+            if (head && strlen(c->comments) + strlen(line) + 2 < sizeof(c->comments)) {
                 strcat(c->comments, line);
                 strcat(c->comments, "\n");
             }
@@ -137,10 +145,24 @@ bool cfg_save(const Config *c)
     if (!f) {
         return false;
     }
-    /* the header: the file's own comments, or xbased's */
-    const char *head = "# xbased options, one a line (the command line's come after and win)\n";
-    fputs(c->comments[0] ? c->comments : head, f);
+    /* the header: the file's own comments, or xbased's (a game's file
+     * saying what it is over the global one's), an empty line after it */
+    static const char k_head[] = "# xbased options, one a line (the command line's come after and win)\n";
+    static const char k_game_head[] = "# This game's own options, over xbased.ini's (the command line's come after "
+                                      "and win).\n# Take a line out and the game uses the global setting again.\n";
+    const bool game = strcmp(c->path, cfg_global_path()) != 0;
+    const bool own = c->comments[0] && strcmp(c->comments, k_head) && strcmp(c->comments, k_game_head);
+    fputs(own ? c->comments : game ? k_game_head : k_head, f);
+    fputs("\n", f);
+    /* each option with a note on what it does above it, once for a run of
+     * them that share one (a player's buttons, the game folders) (#794) */
+    const char *last = NULL;
     for (int i = 0; i < c->n; i++) {
+        const char *doc = cfg_doc(c->key[i]);
+        if (doc && doc != last) {
+            fprintf(f, "# %s\n", doc);
+        }
+        last = doc;
         if (c->flag[i]) {
             fprintf(f, "%s\n", c->key[i]);
         } else {
@@ -254,6 +276,45 @@ bool cfg_shaders_migrate(Config *c)
         cfg_unset(c, "shaders");
         cfg_set(c, "shaders.reset", "5");
     }
+    reset = cfg_get(c, "shaders.reset");
+    if (atoi(reset) < 6) {
+        /* 6 (1.4.0): the sticks round with a 5% dead zone by default; the
+         * old defaults (square, 10%), saved by stepping through them, go
+         * once */
+        static const char *const shape[] = {"stick.shape", "stick.lshape", "stick.rshape"};
+        static const char *const dz[] = {"deadzone", "stick.ldeadzone", "stick.rdeadzone"};
+        for (int i = 0; i < 3; i++) {
+            const char *v = cfg_get(c, shape[i]);
+            if (v && !strcmp(v, "square")) {
+                cfg_unset(c, shape[i]);
+                had = true;
+            }
+            v = cfg_get(c, dz[i]);
+            if (v && atoi(v) == 10) {
+                cfg_unset(c, dz[i]);
+                had = true;
+            }
+        }
+        cfg_set(c, "shaders.reset", "6");
+    }
+    /* the crops (1.3.8, #756): each side on its own, cropl, cropr, cropt and
+     * cropb; the old pair's value (croph, cropv: both sides at once) goes
+     * to each of its two, unless set already */
+    static const char *const crops[2][3] = {{"croph", "cropl", "cropr"}, {"cropv", "cropt", "cropb"}};
+    for (int i = 0; i < 2; i++) {
+        const char *v = cfg_get(c, crops[i][0]);
+        if (v) {
+            char b[16];
+            snprintf(b, sizeof(b), "%s", v);
+            for (int k = 1; k <= 2; k++) {
+                if (!cfg_get(c, crops[i][k])) {
+                    cfg_set(c, crops[i][k], b);
+                }
+            }
+            cfg_unset(c, crops[i][0]);
+            had = true;
+        }
+    }
     /* the GPU precision (1.1.2's exact or fast): this layer hasn't it */
     if (cfg_get(c, "precision")) {
         cfg_unset(c, "precision");
@@ -320,6 +381,18 @@ void cfg_remove_value(Config *c, const char *key, const char *val)
 
 const char *cfg_exe_dir(void)
 {
+#ifdef __ANDROID__
+    /* the APK's fonts, mods, cheats: copied out by the app (android/: its
+     * xbasedAppDir), a separator at the end; XBASED_APP_DIR (tests) first */
+    static char app[1024];
+    const char *a = getenv("XBASED_APP_DIR");
+    if (a && a[0]) {
+        return a;
+    }
+    if (app[0] || nc_android_string("xbasedAppDir", app, sizeof(app))) {
+        return app;
+    }
+#endif
     const char *b = SDL_GetBasePath();
     return b ? b : "./";
 }
@@ -425,6 +498,19 @@ const char *cfg_data_dir(void)
         snprintf(dir, sizeof(dir), "%s", p ? p : exe);
         SDL_free(p);
     }
+#elif defined(__ANDROID__)
+    /* the folder the app picked (android/: its xbasedDataDir):
+     * /storage/emulated/0/xbased with the access to all files, the app's
+     * own external folder without it; XBASED_DATA_DIR (tests) first */
+    (void)probe;
+    const char *d = getenv("XBASED_DATA_DIR");
+    if (d && d[0]) {
+        snprintf(dir, sizeof(dir), "%s", d);
+    } else if (!nc_android_string("xbasedDataDir", dir, sizeof(dir))) {
+        char *p = SDL_GetPrefPath("", "xbased");
+        snprintf(dir, sizeof(dir), "%s", p ? p : exe);
+        SDL_free(p);
+    }
 #else
     if (SDL_GetPathInfo(probe, NULL)) {
         snprintf(dir, sizeof(dir), "%s", exe);
@@ -485,6 +571,55 @@ int cfg_game_settings_move(void)
     }
     SDL_free(names);
     return moved;
+}
+
+/* one file's debug options on, appended to out as "<where>: debug.a=1, debug.b=2"
+ * ("where": the file's name; files apart by a dot) */
+static int debug_scan_file(Config *c, const char *path, const char *where, char *out, size_t n, size_t *len)
+{
+    int count = 0;
+    cfg_load(c, path);
+    for (int i = 0; i < c->n; i++) {
+        if (!strncmp(c->key[i], "debug.", 6) && nc_debug_on(c->key[i] + 6, c->flag[i] ? "1" : c->val[i])) {
+            if (*len < n) {
+                const char *v = c->flag[i] ? "1" : c->val[i];
+                *len += count ? (size_t)snprintf(out + *len, n - *len, ", %s=%s", c->key[i], v)
+                              : (size_t)snprintf(out + *len, n - *len, "%s%s: %s=%s", *len ? " \u00b7 " : "", where,
+                                                 c->key[i], v);
+            }
+            count++;
+        }
+    }
+    return count;
+}
+
+int cfg_debug_scan(char *out, size_t n)
+{
+    size_t len = 0;
+    int count = 0;
+    out[0] = 0;
+    Config *c = malloc(sizeof(*c));
+    if (!c) {
+        return 0;
+    }
+    count += debug_scan_file(c, cfg_global_path(), "xbased.ini", out, n, &len);
+    char d[1100];
+    settings_dir(d, sizeof(d));
+    int nf = 0;
+    char **names = SDL_GlobDirectory(d, "*.ini", SDL_GLOB_CASEINSENSITIVE, &nf);
+    for (int i = 0; names && i < nf; i++) {
+        if (strchr(names[i], '/') || strchr(names[i], '\\')) {
+            continue;
+        }
+        /* (where the file is: its name is the game's key, "4d530064.1.ini") */
+        char path[1300], where[200];
+        snprintf(path, sizeof(path), "%s/%s", d, names[i]);
+        snprintf(where, sizeof(where), "settings/%s", names[i]);
+        count += debug_scan_file(c, path, where, out, n, &len);
+    }
+    SDL_free(names);
+    free(c);
+    return count;
 }
 
 bool cfg_run(const char *const *args)
@@ -585,5 +720,11 @@ bool cfg_make_dir(const char *dir)
 bool cfg_fetch(const char *url, const char *to, int max_s, const char *accept)
 {
     return uwp_http_get(url, to, max_s, accept);
+}
+#endif
+#ifdef __ANDROID__
+bool cfg_fetch(const char *url, const char *to, int max_s, const char *accept)
+{
+    return nc_android_fetch(url, to, max_s, accept);
 }
 #endif

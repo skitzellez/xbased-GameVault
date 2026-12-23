@@ -20,6 +20,10 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#ifdef __APPLE__
+#define send(...) card_send(__VA_ARGS__)    /* (macOS: sys/socket.h's in every source, nc_macos.h) */
+#endif
+
 #define STX 0x02
 #define ETX 0x03
 #define ENQ 0x05
@@ -41,6 +45,15 @@ enum { S_IDLE = 0x30, S_ILLEGAL = 0x32, S_RUNNING = 0x33, S_WAITING = 0x34, S_ST
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static NcCardState g;
+
+/* The run ended (chihiro.c nc_arc_end): the reader empty, as before the
+ * first run (a card held in it was written to its file as it changed) */
+void nc_card_end(void)
+{
+    pthread_mutex_lock(&g_lock);
+    memset(&g, 0, sizeof(g));
+    pthread_mutex_unlock(&g_lock);
+}
 
 static void file_path(char *out, size_t cap)
 {

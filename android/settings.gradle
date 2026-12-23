@@ -1,0 +1,18 @@
+// xbased's Android app: SDL3's activity (its Java from deps/SDL3) and
+// libmain.so, built with the NDK by CMake beforehand (tools/release/package_android.sh)
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = "xbased"
+include ':app'

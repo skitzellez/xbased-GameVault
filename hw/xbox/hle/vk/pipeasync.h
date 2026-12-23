@@ -37,6 +37,8 @@ void hle_pipe_lower_priority(void);
  * hle_pipe_init): hybrid's new shaders built asynchronously instead, their
  * draws waiting a little for them (hle_pipe_wait_on). */
 void hle_pipe_no_interpreters(void);
+/* Nor do the draws wait there (hle_pipe_wait_on false). */
+void hle_pipe_no_waits(void);
 /* The interpreters are built whole (no pipeline libraries; draw.c uber_init,
  * before hle_pipe_init): the draws' own pipelines built asynchronously, a
  * key the interpreters can't draw yet waiting a little for its own. */
@@ -52,6 +54,16 @@ unsigned hle_pipe_build_threads(bool in_game, unsigned least);
  * variant: a suffix of the record's name for keys of another kind (the
  * vertex layout in them: "-vi"), so either kind keeps its own; "" none. */
 void hle_pipe_init(size_t key_size, HlePipeBuildFn build, const char *variant);
+/* A run's start, before the interpreters decide (draw.c): the last run's
+ * decisions gone. Then hle_pipe_options: the app's settings and the debug
+ * switches read again (hle_pipe_init reads them the first time). */
+void hle_pipe_title_reset(void);
+void hle_pipe_options(void);
+/* The run's end: queued jobs dropped (hle_pipe_take still gives the ones
+ * being built), then with none in flight the title's record written and
+ * closed. */
+void hle_pipe_drop_queued(void);
+void hle_pipe_title_end(void);
 /* The asynchronous branch is on. */
 bool hle_pipe_async(void);
 /* No disk caches this run: SPIR-V, the pipeline cache and the record are

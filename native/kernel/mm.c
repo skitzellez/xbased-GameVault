@@ -62,7 +62,36 @@ typedef struct Contig {
 
 static Contig g_contig[MAX_CONTIG];
 static unsigned g_ncontig;
+
+/* The protection MmSetAddressProtect gave a page of a contiguous block, by
+ * its physical page (0: none, the block's own). Each page has its own on the
+ * console: Fireblade takes its levels' memory from one 50 MB block, makes
+ * the GPU's parts write-combined and asks the next free page's protection
+ * before each piece, to start another page where the kind changes. With one
+ * for the whole block every small piece took a page of its own, and the
+ * first mission ran out of it (a null pointer written, #221). Not in the
+ * savestates: after one is loaded the block's own again. */
+#define PROT_PAGES 0x10000u
+static uint16_t g_page_prot[PROT_PAGES];
+
+/* the pages [va, va + size) of the window: this protection (0: their block's) */
+static void page_prot_set(uint32_t va, uint32_t size, uint32_t protect)
+{
+    const uint32_t p0 = (va & ~NC_CONTIG_WINDOW) / NC_PAGE;
+    const uint64_t end = ((uint64_t)(va & ~NC_CONTIG_WINDOW) + size + NC_PAGE - 1) / NC_PAGE;
+    for (uint64_t p = p0; p < end && p < PROT_PAGES; p++) {
+        g_page_prot[p] = (uint16_t)protect;
+    }
+}
 static uint32_t g_gpu_instance_end;
+
+/* The counts behind the logs a run makes only a few of (each run logs as a
+ * fresh process did: nc_mm_end), and contig_alloc's failures since its last
+ * success. */
+static struct {
+    bool holders;               /* log_holders: once */
+    unsigned slack_given, protects, unknown_frees, locked_moved, moves, failed;
+} g_mm_logs;
 
 void nc_mm_usage(NcKernel *k, uint32_t *contig_bytes, uint32_t *virtual_bytes, unsigned *contig_blocks)
 {
@@ -91,11 +120,10 @@ static uint32_t caller_of(NcKernel *k, NcFrame *f)
  * contiguous blocks summed by caller and the regions with the most committed. */
 static void log_holders(NcKernel *k, const char *why)
 {
-    static bool s_done;
-    if (s_done) {
+    if (g_mm_logs.holders) {
         return;
     }
-    s_done = true;
+    g_mm_logs.holders = true;
     enum { N = 64 };
     uint32_t ra[N], bytes[N], blocks[N];
     unsigned n = 0;
@@ -239,8 +267,7 @@ static uint32_t contig_slack_give_back(NcKernel *k, uint32_t want)
             c->slack = 0;
         }
     }
-    static unsigned s_logged;
-    if (given && s_logged++ < 4) {
+    if (given && g_mm_logs.slack_given++ < 4) {
         nc_log("xbased-native", "mm: RAM ran out: the %u KiB over aligned blocks given back", given >> 10);
     }
     return given;
@@ -297,6 +324,12 @@ static bool commit(NcKernel *k, uint32_t va, uint32_t size, bool zero)
         }
         /* Largest contiguous physical piece we can get for this run. */
         uint32_t piece = run, pa = UINT32_MAX;
+#if defined(__aarch64__)
+        if (g_nc_grp > 1) {
+            /* (host pages larger than the guest's: placed to keep them whole, vm.c) */
+            pa = nc_vm_alloc_phys_va(k->vm, p, run, &piece);
+        } else
+#endif
         while (piece >= NC_PAGE && (pa = nc_vm_alloc_phys(k->vm, piece, 0, k->vm->ram_size)) == UINT32_MAX) {
             piece = piece > NC_PAGE ? nc_align_up(piece / 2, NC_PAGE) : 0;
         }
@@ -544,10 +577,9 @@ static uint64_t NtProtectVirtualMemory(NcKernel *k, NcFrame *f, const uint32_t *
     if (k->cpu) {
         nc_cpu_invalidate(k->cpu, base, size);
     }
-    static unsigned s_logged; /* JSRF flips a region's protection every frame */
-    if (s_logged < 16) {
+    if (g_mm_logs.protects < 16) {      /* JSRF flips a region's protection every frame */
         nc_log("xbased-native-mm", "protect %08x+%x %x (was %x)%s", base, size, a[2], old,
-               ++s_logged == 16 ? " (no more protect logs)" : "");
+               ++g_mm_logs.protects == 16 ? " (no more protect logs)" : "");
     }
     return NC_STATUS_SUCCESS;
 }
@@ -710,29 +742,48 @@ static void log_phys_map(NcKernel *k)
  * executable sets up its frame buffers where its menu's were and draws the
  * Pong of its loading screen over the menu's last frame (a TV set) without
  * clearing them: here they started black, the TV gone. The core boots
- * afresh for each XBE, so at the reboot the pages with anything in them go
- * to a file (the GPU's images over them written back first), and the
- * first contiguous block over each of them, the next boot, gets them back
- * instead of zeros; the rest is cleared as before. */
-static uint8_t *g_stale;        /* RAM as the last title left it, or NULL */
-static uint8_t *g_stale_page;   /* per page: still the last title's */
+ * afresh for each XBE, so at the reboot the pages with anything in them are
+ * copied out (the GPU's images over them written back first) and handed to
+ * the next boot (g_stale_hand), whose first contiguous block over each of
+ * them gets them back instead of zeros; the rest is cleared as before. */
+static uint8_t *g_stale;        /* the pages the last title left, NC_PAGE each, or NULL */
+static uint32_t *g_stale_at;    /* per page of RAM: its place in g_stale + 1 while still the last title's, 0 */
 static uint32_t g_stale_left;   /* pages of it not taken yet */
 
-#define STALE_MAGIC 0x4C415453u /* "STAL" */
+/* The handoff's part (nc_mm_keep_save to the next boot's stale_restore,
+ * kept in the process over nc_kernel_end): RAM's size then, 0 none, and
+ * each page with anything in it, its number and bytes. */
+static struct {
+    uint32_t ram_size, npages;
+    uint32_t *page_no;
+    uint8_t *pages;
+} g_stale_hand;
 
-static void stale_file(char *out, size_t n)
+static void stale_hand_drop(void)
 {
-    snprintf(out, n, "%s/../stale.bin", nc_io_hdd_root());
+    free(g_stale_hand.page_no);
+    free(g_stale_hand.pages);
+    memset(&g_stale_hand, 0, sizeof(g_stale_hand));
 }
 
+static void stale_drop(void)
+{
+    free(g_stale);
+    free(g_stale_at);
+    g_stale = NULL;
+    g_stale_at = NULL;
+    g_stale_left = 0;
+}
+
+/* (pa a page's: a contiguous block's start) */
 static void stale_fill(NcKernel *k, uint32_t pa, uint32_t size)
 {
     bool any = false;
     for (uint32_t o = 0; o < size; o += NC_PAGE) {
         const uint32_t p = (pa + o) / NC_PAGE, n = size - o < NC_PAGE ? size - o : NC_PAGE;
-        if (g_stale && g_stale_page[p]) {
-            memcpy(k->vm->ram + pa + o, g_stale + pa + o, n);
-            g_stale_page[p] = 0;
+        if (g_stale && g_stale_at[p]) {
+            memcpy(k->vm->ram + pa + o, g_stale + (size_t)(g_stale_at[p] - 1) * NC_PAGE, n);
+            g_stale_at[p] = 0;
             g_stale_left--;
             any = true;
         } else {
@@ -743,68 +794,76 @@ static void stale_fill(NcKernel *k, uint32_t pa, uint32_t size)
         nc_vm_dma.wrote(pa, size);      /* the GPU's copies of it are old */
     }
     if (g_stale && !g_stale_left) {
-        free(g_stale);
-        free(g_stale_page);
-        g_stale = g_stale_page = NULL;
+        stale_drop();
     }
+}
+
+static bool page_in_use(const uint8_t *page)
+{
+    const uint64_t *w = (const uint64_t *)page;
+    for (unsigned i = 0; i < NC_PAGE / 8; i++) {
+        if (w[i]) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void stale_save(NcKernel *k)
 {
-    char path[512];
-    stale_file(path, sizeof(path));
-    FILE *fp = fopen(path, "wb");
+    stale_hand_drop();
     const uint32_t pages = k->vm->ram_size / NC_PAGE;
-    uint32_t hdr[3] = {STALE_MAGIC, k->vm->ram_size, 0};
-    bool ok = fp && fwrite(hdr, sizeof(hdr), 1, fp) == 1;
-    for (uint32_t p = 0; ok && p < pages; p++) {
-        const uint64_t *w = (const uint64_t *)(k->vm->ram + (size_t)p * NC_PAGE);
-        unsigned i = 0;
-        while (i < NC_PAGE / 8 && !w[i]) {
-            i++;
+    uint32_t n = 0;
+    for (uint32_t p = 0; p < pages; p++) {
+        n += page_in_use(k->vm->ram + (size_t)p * NC_PAGE);
+    }
+    bool ok = true;
+    if (n) {
+        g_stale_hand.page_no = malloc(sizeof(uint32_t) * n);
+        g_stale_hand.pages = malloc((size_t)n * NC_PAGE);
+        ok = g_stale_hand.page_no && g_stale_hand.pages;
+        for (uint32_t p = 0, i = 0; ok && p < pages && i < n; p++) {
+            const uint8_t *page = k->vm->ram + (size_t)p * NC_PAGE;
+            if (page_in_use(page)) {
+                g_stale_hand.page_no[i] = p;
+                memcpy(g_stale_hand.pages + (size_t)i * NC_PAGE, page, NC_PAGE);
+                i++;
+            }
         }
-        if (i < NC_PAGE / 8) {
-            ok = fwrite(&p, sizeof(p), 1, fp) == 1 && fwrite(w, NC_PAGE, 1, fp) == 1;
-            hdr[2]++;
-        }
     }
-    ok = ok && fseek(fp, 0, SEEK_SET) == 0 && fwrite(hdr, sizeof(hdr), 1, fp) == 1;
-    if (fp) {
-        fclose(fp);
+    if (ok) {
+        g_stale_hand.ram_size = k->vm->ram_size;
+        g_stale_hand.npages = n;
+    } else {
+        stale_hand_drop();
     }
-    if (!ok) {
-        unlink(path);
-    }
-    nc_log("xbased-native-mm", "the last title's RAM: %u KiB in use%s", hdr[2] * (NC_PAGE >> 10),
-           ok ? ", for the next title" : ": not written");
+    nc_log("xbased-native-mm", "the last title's RAM: %u KiB in use%s", n * (NC_PAGE >> 10),
+           ok ? ", for the next title" : ": no memory to keep it");
 }
 
 static void stale_restore(NcKernel *k)
 {
-    char path[512];
-    stale_file(path, sizeof(path));
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
+    if (!g_stale_hand.ram_size) {
         return;
     }
-    uint32_t hdr[3] = {0}, p;
-    if (fread(hdr, sizeof(hdr), 1, fp) == 1 && hdr[0] == STALE_MAGIC && hdr[1] == k->vm->ram_size &&
-        (g_stale = malloc(k->vm->ram_size)) && (g_stale_page = calloc(k->vm->ram_size / NC_PAGE, 1))) {
-        for (uint32_t i = 0; i < hdr[2] && fread(&p, sizeof(p), 1, fp) == 1 && p < k->vm->ram_size / NC_PAGE &&
-                             fread(g_stale + (size_t)p * NC_PAGE, NC_PAGE, 1, fp) == 1;
-             i++) {
-            g_stale_page[p] = 1;
-            g_stale_left++;
+    const uint32_t pages = k->vm->ram_size / NC_PAGE;
+    stale_drop();
+    if (g_stale_hand.ram_size == k->vm->ram_size && (g_stale_at = calloc(pages, sizeof(uint32_t)))) {
+        for (uint32_t i = 0; i < g_stale_hand.npages; i++) {
+            const uint32_t p = g_stale_hand.page_no[i];
+            if (p < pages && !g_stale_at[p]) {
+                g_stale_at[p] = i + 1;
+                g_stale_left++;
+            }
         }
+        g_stale = g_stale_hand.pages;   /* the handoff's bytes, taken over */
+        g_stale_hand.pages = NULL;
         nc_log("xbased-native-mm", "the last title's RAM: %u KiB back for its blocks", g_stale_left * (NC_PAGE >> 10));
     }
+    stale_hand_drop();
     if (!g_stale_left) {
-        free(g_stale);
-        free(g_stale_page);
-        g_stale = g_stale_page = NULL;
+        stale_drop();
     }
-    fclose(fp);
-    unlink(path);
 }
 
 /* The highest window for a block in the pages an aligned block's alignment
@@ -913,7 +972,6 @@ static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t h
      * past 0xFFFFF000 the rounding wrapped to nothing, which "succeeded") */
     size = size > k->vm->ram_size ? k->vm->ram_size + NC_PAGE : nc_align_up(size ? size : 1, NC_PAGE);
     uint32_t pa = UINT32_MAX, moved = 0, rest = 0;
-    static unsigned s_failed;           /* failures since the last success (reports below) */
     if (g_ncontig < MAX_CONTIG && size <= k->vm->ram_size) {
         pa = slack_window(size, lo, hi, align, &rest);
     }
@@ -939,8 +997,7 @@ static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t h
     const bool hidden = pa == UINT32_MAX && high_ok && g_ncontig < MAX_CONTIG && size <= k->vm->ram_size &&
                         (pa = hidden_place(k, size, lo, hi, align)) != UINT32_MAX;
     if (pa != UINT32_MAX && moved) {
-        static unsigned s_moves;
-        const unsigned n = ++s_moves;
+        const unsigned n = ++g_mm_logs.moves;
         if (n <= 8 || !(n & (n - 1))) {
             nc_log("xbased-native", "mm: contiguous allocation of %u KiB at %08x: %u pages relocated (#%u)",
                    size >> 10, pa, moved, n);
@@ -954,7 +1011,7 @@ static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t h
          * The first 4 failures since a success, then every power of two, are
          * reported: a run's own failure later (Amped 2's 1.4 MiB at a level's
          * load, after ~2500 sizing its heap at boot) is reported whole. */
-        const unsigned n = ++s_failed;
+        const unsigned n = ++g_mm_logs.failed;
         if (n <= 4 || !(n & (n - 1))) {
             char runs[400];
             nc_vm_free_runs(k->vm, runs, sizeof(runs));
@@ -966,7 +1023,7 @@ static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t h
         }
         return 0;
     }
-    s_failed = 0;
+    g_mm_logs.failed = 0;
     if (hidden) {
         memset(k->vm->phys + pa, 0, size);      /* (no stale bytes past RAM) */
     } else {
@@ -988,6 +1045,7 @@ static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t h
     }
     const uint32_t va = NC_CONTIG_WINDOW | pa;
     g_contig[g_ncontig++] = (Contig){va, size, ra, slack, protect};
+    page_prot_set(va, size + slack, 0);
     return va;
 }
 
@@ -1035,8 +1093,7 @@ static void contig_free(NcKernel *k, uint32_t va, uint32_t ra)
         }
         *c = g_contig[--g_ncontig];
     } else if (va) {
-        static unsigned s_logged; /* a free that matches no block keeps its memory */
-        if (s_logged++ < 16) {
+        if (g_mm_logs.unknown_frees++ < 16) {    /* a free that matches no block keeps its memory */
             nc_log("xbased-native-mm", "contiguous free of %08x from %08x: no such block", va, ra);
         }
     }
@@ -1154,8 +1211,7 @@ static uint64_t MmLockUnlockBufferPages(NcKernel *k, NcFrame *f, const uint32_t 
         }
         if (!unlock) {
             const uint32_t to = nc_vm_settle_low(k->vm, pa);
-            static unsigned s_moved;
-            if (to != pa && s_moved++ < 4) {
+            if (to != pa && g_mm_logs.locked_moved++ < 4) {
                 nc_log("xbased-native", "mm: page of %08x locked at %08x, moved down from %08x first", (uint32_t)va,
                        to, pa);
             }
@@ -1185,11 +1241,11 @@ static uint64_t MmNothing(NcKernel *k, NcFrame *f, const uint32_t *a)
  * memory kept across a quick reboot. D3D's PersistDisplay keeps the frame on
  * screen for the next title (AvSetSavedDataAddress), which draws its loading
  * screen over it (Splinter Cell Chaos Theory's missions). The core boots
- * afresh for the next XBE: at the reboot the kept ranges go to a file (the
- * HLE GPU's images over them written back first), and the next boot puts
- * them back where they were, allocated, before the title loads. */
+ * afresh for the next XBE: at the reboot the kept ranges are copied out (the
+ * HLE GPU's images over them written back first) and handed to the next
+ * boot (g_kept_hand), which puts them back, allocated, before the title
+ * loads: where they were, but for the saved display (kept_low). */
 #define MAX_KEPT   8
-#define KEPT_MAGIC 0x5045454Bu /* "KEEP" */
 
 typedef struct KeptRange {
     uint32_t va, len;
@@ -1197,6 +1253,32 @@ typedef struct KeptRange {
 
 static KeptRange g_kept[MAX_KEPT];
 static unsigned g_nkept;
+
+/* The handoff's part (nc_mm_keep_save to the next boot's
+ * nc_mm_keep_restore, kept in the process over nc_kernel_end): the saved
+ * display's address and the kept ranges with their bytes; n 0: none. */
+static struct {
+    uint32_t saved;
+    unsigned n;
+    struct {
+        uint32_t va, len;
+        uint8_t *bytes;
+    } r[MAX_KEPT];
+} g_kept_hand;
+
+static void kept_hand_drop(void)
+{
+    for (unsigned i = 0; i < g_kept_hand.n; i++) {
+        free(g_kept_hand.r[i].bytes);
+    }
+    memset(&g_kept_hand, 0, sizeof(g_kept_hand));
+}
+
+void nc_mm_handoff_drop(void)
+{
+    kept_hand_drop();
+    stale_hand_drop();
+}
 
 static uint64_t MmPersistContiguousMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
@@ -1229,11 +1311,6 @@ void nc_mm_keep_drop(uint32_t va)
     }
 }
 
-static void kept_file(char *out, size_t n)
-{
-    snprintf(out, n, "%s/../kept.bin", nc_io_hdd_root());
-}
-
 static uint32_t kept_pa(NcKernel *k, uint32_t va)
 {
     return (va & NC_CONTIG_WINDOW) ? va & ~NC_CONTIG_WINDOW : nc_vm_phys(k->vm, va);
@@ -1241,9 +1318,7 @@ static uint32_t kept_pa(NcKernel *k, uint32_t va)
 
 void nc_mm_keep_save(NcKernel *k, uint32_t saved)
 {
-    char path[512];
-    kept_file(path, sizeof(path));
-    unlink(path);
+    nc_mm_handoff_drop();               /* (an earlier relaunch's no boot took) */
     for (unsigned i = 0; i < g_nkept && k->hle_keep; i++) {
         k->hle_keep(kept_pa(k, g_kept[i].va), g_kept[i].len);
     }
@@ -1258,66 +1333,121 @@ void nc_mm_keep_save(NcKernel *k, uint32_t saved)
     if (!g_nkept) {
         return;
     }
-    FILE *fp = fopen(path, "wb");
-    uint32_t hdr[3] = {KEPT_MAGIC, saved, g_nkept}, bytes = 0;
-    bool ok = fp && fwrite(hdr, sizeof(hdr), 1, fp) == 1;
+    uint32_t bytes = 0;
+    bool ok = true;
     for (unsigned i = 0; ok && i < g_nkept; i++) {
         const uint32_t pa = kept_pa(k, g_kept[i].va), len = g_kept[i].len;
-        const uint32_t rec[2] = {g_kept[i].va, len};
-        if (pa < k->vm->ram_size && len <= k->vm->ram_size - pa) {
+        ok = pa < k->vm->ram_size && len <= k->vm->ram_size - pa;
+        if (ok) {
             nc_vm_will_read(NC_CONTIG_WINDOW + pa, len);    /* the window's pages a target closed */
         }
-        ok = pa < k->vm->ram_size && len <= k->vm->ram_size - pa && fwrite(rec, sizeof(rec), 1, fp) == 1 &&
-             fwrite(k->vm->ram + pa, 1, len, fp) == len;
+        uint8_t *copy = ok ? malloc(len ? len : 1) : NULL;
+        ok = copy != NULL;
+        if (ok) {
+            memcpy(copy, k->vm->ram + pa, len);
+            g_kept_hand.r[g_kept_hand.n].va = g_kept[i].va;
+            g_kept_hand.r[g_kept_hand.n].len = len;
+            g_kept_hand.r[g_kept_hand.n++].bytes = copy;
+        }
         bytes += len;
     }
-    if (fp) {
-        fclose(fp);
-    }
-    if (!ok) {
-        unlink(path);
+    if (ok) {
+        g_kept_hand.saved = saved;
+    } else {
+        kept_hand_drop();               /* all of them or none, as the next boot finds them */
     }
     nc_log("xbased-native-mm", "kept memory: %u range(s), %u KiB, saved display %08x%s", g_nkept, bytes >> 10, saved,
-           ok ? " for the next title" : ": not written");
+           ok ? " for the next title" : ": not kept");
+}
+
+/* The saved display goes back in the lowest free pages, not where the last
+ * title had it: the next title finds it by AvGetSavedDataAddress and frees
+ * it once its own frame is up. On the console it sits at the bottom of
+ * RAM, the new title's image above it, the hole each title's frees and
+ * the next one's PersistDisplay takes again (xemu, retail kernel: 1204 KiB
+ * at 0x3D000, Call of Duty 2: Big Red One's two programs both ways). Where
+ * the last title had it, in the middle, it split the free RAM the next
+ * one sizes its memory by: Big Red One's multiplayer program, entered from
+ * the single player menu, took a 51 MiB block above it, left 2.8 MiB for a
+ * heap where the console leaves too little for one (it then keeps all in
+ * its block, as when started alone), and its first disc read into that
+ * heap wrote through a null buffer (#779). The pa of the first free run
+ * of size from the bottom, UINT32_MAX for none. */
+static uint32_t kept_low(NcKernel *k, uint32_t size)
+{
+    const NcVm *vm = k->vm;
+    const uint32_t pages = size / NC_PAGE, all = vm->ram_size / NC_PAGE;
+    for (uint32_t p = 0, run = 0; p < all; p++) {
+        run = vm->page_used[p] ? 0 : run + 1;
+        if (run == pages) {
+            return (p + 1 - pages) * NC_PAGE;
+        }
+    }
+    return UINT32_MAX;
+}
+
+/* The saved display moved (kept_low): it is the D3D surface the next title
+ * gets back (GetPersistedSurface), a header then its pixels, and the
+ * header's Data, the pixels' physical address, goes with it. Left where
+ * the last title had them, Unreal Championship's match program took that
+ * address for its frame buffer and drew its loading screen there, over
+ * its own code (#804). at: the header in the block, old and pa: the
+ * block's physical address before and after. */
+static void kept_surface_moved(NcKernel *k, uint32_t at, uint32_t len, uint32_t old, uint32_t pa)
+{
+    enum { TYPE_MASK = 0x00070000u, TYPE_SURFACE = 0x00050000u };  /* D3DCOMMON_TYPE_* */
+    if (at > len || len - at < 8) {
+        return;
+    }
+    uint8_t *h = k->vm->ram + pa + at;
+    const uint32_t common = nc_rd32(h), data = nc_rd32(h + 4), dpa = data & ~NC_CONTIG_WINDOW;
+    if ((common & TYPE_MASK) == TYPE_SURFACE && dpa >= old && dpa - old < len) {
+        nc_wr32(h + 4, (data & NC_CONTIG_WINDOW) | (dpa - old + pa));
+        nc_log("xbased-native-mm", "the saved display's surface: its pixels %08x now %08x", data,
+               (data & NC_CONTIG_WINDOW) | (dpa - old + pa));
+    }
 }
 
 uint32_t nc_mm_keep_restore(NcKernel *k)
 {
     stale_restore(k);
-    char path[512];
-    kept_file(path, sizeof(path));
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        return 0;
-    }
-    uint32_t hdr[3] = {0};
-    if (fread(hdr, sizeof(hdr), 1, fp) != 1 || hdr[0] != KEPT_MAGIC) {
-        hdr[1] = hdr[2] = 0;
-    }
-    for (unsigned i = 0; i < hdr[2] && i < MAX_KEPT; i++) {
-        uint32_t rec[2];
-        if (fread(rec, sizeof(rec), 1, fp) != 1) {
-            break;
+    uint32_t saved = g_kept_hand.n ? g_kept_hand.saved : 0;
+    for (unsigned i = 0; i < g_kept_hand.n; i++) {
+        const uint32_t len = g_kept_hand.r[i].len, size = nc_align_up(len ? len : 1, NC_PAGE);
+        const uint32_t was = g_kept_hand.r[i].va;
+        uint32_t va = was, pa = va & ~NC_CONTIG_WINDOW;
+        bool moved = false;
+        if (saved && (saved & ~(NC_PAGE - 1)) == va && (va & NC_CONTIG_WINDOW) && len <= k->vm->ram_size) {
+            const uint32_t low = kept_low(k, size);
+            if (low != UINT32_MAX && low < pa) {
+                nc_log("xbased-native-mm", "kept memory %08x+%u: the saved display, to %08x (the bottom of RAM)", va,
+                       len, NC_CONTIG_WINDOW | low);
+                saved = (saved - va) + (NC_CONTIG_WINDOW | low);
+                pa = low;
+                va = NC_CONTIG_WINDOW | low;
+                moved = true;
+            }
         }
-        const uint32_t va = rec[0], len = rec[1], pa = va & ~NC_CONTIG_WINDOW;
-        const uint32_t size = nc_align_up(len ? len : 1, NC_PAGE);
         const bool fits = (va & NC_CONTIG_WINDOW) && pa < k->vm->ram_size && len <= k->vm->ram_size &&
                           size <= k->vm->ram_size - pa && g_ncontig < MAX_CONTIG;
-        if (!fits || !nc_vm_claim_phys(k->vm, pa, size) || fread(k->vm->ram + pa, 1, len, fp) != len) {
+        if (!fits || !nc_vm_claim_phys(k->vm, pa, size)) {
             nc_log("xbased-native-mm", "kept memory %08x+%u: not restored", va, len);
-            if (fits) {
-                fseek(fp, len, SEEK_CUR);
+            if (moved) {
+                saved = 0;      /* (nothing there to show) */
             }
             continue;
+        }
+        memcpy(k->vm->ram + pa, g_kept_hand.r[i].bytes, len);
+        if (moved) {
+            kept_surface_moved(k, saved - va, len, was & ~NC_CONTIG_WINDOW, pa);
         }
         g_contig[g_ncontig++] = (Contig){va, size, 0, 0, PAGE_READWRITE};
         g_kept[g_nkept].va = va;
         g_kept[g_nkept++].len = len;
         nc_log("xbased-native-mm", "kept memory %08x+%u restored", va, len);
     }
-    fclose(fp);
-    unlink(path);
-    return hdr[1];
+    kept_hand_drop();                   /* taken: this boot's alone */
+    return saved;
 }
 
 unsigned nc_mm_kept(uint32_t *pa, uint32_t *len, unsigned max)
@@ -1342,18 +1472,20 @@ static uint64_t MmQueryAddressProtect(NcKernel *k, NcFrame *f, const uint32_t *a
     }
     const Contig *c = contig_holding(a[0]);
     const Region *r = c ? NULL : region_at(a[0]);
-    const uint32_t p = c ? c->protect : r ? r->protect : 0;
+    const uint32_t page = (a[0] & ~NC_CONTIG_WINDOW) / NC_PAGE;
+    const uint32_t p = c ? (page < PROT_PAGES && g_page_prot[page] ? g_page_prot[page] : c->protect) : r ? r->protect : 0;
     return p ? p : PAGE_READWRITE;
 }
 
 /* MmSetAddressProtect(BaseAddress, NumberOfBytes, NewProtect): recorded for
- * MmQueryAddressProtect, for the contiguous block it falls in (memory is flat
- * here: no access checks) */
+ * MmQueryAddressProtect, for the pages it covers of the contiguous block it
+ * falls in (memory is flat here: no access checks) */
 static uint64_t MmSetAddressProtect(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    Contig *c = contig_holding(a[0]);
-    if (c) {
-        c->protect = a[2];
+    const Contig *c = contig_holding(a[0]);
+    if (c && a[1]) {
+        const uint32_t left = c->va + c->size - a[0];
+        page_prot_set(a[0], a[1] < left ? a[1] : left, a[2]);
     }
     return 0;
 }
@@ -1474,6 +1606,24 @@ static uint32_t ram_short(NcVm *vm, uint32_t want)
     return given >= want ? given : given + nc_ps_over_give_back(g_short_k, want - given);
 }
 
+void nc_mm_end(bool relaunch)
+{
+    memset(g_regions, 0, sizeof(g_regions));
+    g_nregions = 0;
+    memset(g_contig, 0, sizeof(g_contig));
+    g_ncontig = 0;
+    memset(g_page_prot, 0, sizeof(g_page_prot));
+    g_gpu_instance_end = 0;
+    memset(g_kept, 0, sizeof(g_kept));
+    g_nkept = 0;
+    stale_drop();                       /* (pages no block took) */
+    memset(&g_mm_logs, 0, sizeof(g_mm_logs));
+    g_short_k = NULL;                   /* (the hook itself goes with nc_vm_end) */
+    if (!relaunch) {
+        nc_mm_handoff_drop();
+    }
+}
+
 void nc_mm_register(NcKernel *k)
 {
     g_short_k = k;
@@ -1574,6 +1724,7 @@ bool nc_mm_state_load(NcRd *r, unsigned v)
     memset(g_regions, 0, sizeof(g_regions));
     memset(g_contig, 0, sizeof(g_contig));
     memset(g_kept, 0, sizeof(g_kept));
+    memset(g_page_prot, 0, sizeof(g_page_prot));
     nc_recs_get(r, &nc_rec_Region, g_regions, sizeof(g_regions[0]), st.nregions, v);
     nc_recs_get(r, &nc_rec_Contig, g_contig, sizeof(g_contig[0]), st.ncontig, v);
     nc_recs_get(r, &nc_rec_KeptRange, g_kept, sizeof(g_kept[0]), st.nkept, v);

@@ -3,6 +3,7 @@
  */
 #include "native/app/ui/input_map.h"
 #include "native/arcade/profiles.h"
+#include "native/core/nc.h"
 #include "native/dev/usb.h"
 
 #include <math.h>
@@ -106,53 +107,82 @@ static void map_key(int player, int input, char *out, size_t n)
     snprintf(out, n, "map.p%d.%s", player + 1, k_name[input]);
 }
 
-/* "<key name>|<pad element>" -> its parts */
-static void parse_value(const char *v, SDL_Keycode *key, int *pad)
+/* a pad element ("b3", "a5+", "a1-") up to the next '|', 0 none */
+static int parse_elem(const char *p)
+{
+    const char *bar = strchr(p, '|');
+    if (p[0] == 'b') {
+        return 1 + atoi(p + 1);
+    }
+    if (p[0] == 'a') {
+        const char *minus = strchr(p, '-');
+        return 1000 + atoi(p + 1) * 2 + (minus && (!bar || minus < bar));
+    }
+    return 0;
+}
+
+/* "<key name>|<pad element>|<second pad element>" -> its parts (the second:
+ * the Duke's inputs alone, #760; a version before it reads up to it) */
+static void parse_value2(const char *v, SDL_Keycode *key, int *pad, int *pad2)
 {
     char kb[64];
     const char *bar = strchr(v, '|');
     snprintf(kb, sizeof(kb), "%.*s", bar ? (int)(bar - v) : (int)strlen(v), v);
     *key = kb[0] ? key_from_name(kb) : SDLK_UNKNOWN;
     const char *p = bar ? bar + 1 : "";
-    if (p[0] == 'b') {
-        *pad = 1 + atoi(p + 1);
-    } else if (p[0] == 'a') {
-        const int a = atoi(p + 1);
-        *pad = 1000 + a * 2 + (strchr(p, '-') != NULL);
-    } else {
-        *pad = 0;
+    *pad = parse_elem(p);
+    const char *bar2 = bar ? strchr(p, '|') : NULL;
+    *pad2 = bar2 ? parse_elem(bar2 + 1) : 0;
+}
+
+static void parse_value(const char *v, SDL_Keycode *key, int *pad)
+{
+    int pad2;
+    parse_value2(v, key, pad, &pad2);
+}
+
+static void elem_str(int pad, char *pe, size_t n)
+{
+    pe[0] = 0;
+    if (pad >= 1000) {
+        snprintf(pe, n, "a%d%c", (pad - 1000) / 2, (pad & 1) ? '-' : '+');
+    } else if (pad > 0) {
+        snprintf(pe, n, "b%d", pad - 1);
     }
+}
+
+static void value_str2(SDL_Keycode key, int pad, int pad2, char *v, size_t n)
+{
+    char pe[16], pe2[16];
+    elem_str(pad, pe, sizeof(pe));
+    elem_str(pad2, pe2, sizeof(pe2));
+    snprintf(v, n, "%s|%s%s%s", key ? key_name(key) : "", pe, pad2 ? "|" : "", pe2);
 }
 
 static void value_str(SDL_Keycode key, int pad, char *v, size_t n)
 {
-    char pe[16] = "";
-    if (pad >= 1000) {
-        snprintf(pe, sizeof(pe), "a%d%c", (pad - 1000) / 2, (pad & 1) ? '-' : '+');
-    } else if (pad > 0) {
-        snprintf(pe, sizeof(pe), "b%d", pad - 1);
-    }
-    snprintf(v, n, "%s|%s", key ? key_name(key) : "", pe);
+    value_str2(key, pad, 0, v, n);
 }
 
 /* the Duke's input's, the defaults where absent */
-static void parse(const Config *c, int player, int input, SDL_Keycode *key, int *pad)
+static void parse2(const Config *c, int player, int input, SDL_Keycode *key, int *pad, int *pad2)
 {
     char k[48];
     map_key(player, input, k, sizeof(k));
     const char *v = cfg_get(c, k);
     *key = player == 0 ? k_kb_def[input] : SDLK_UNKNOWN;
     *pad = k_pad_def[input];
+    *pad2 = 0;
     if (v) {
-        parse_value(v, key, pad);
+        parse_value2(v, key, pad, pad2);
     }
 }
 
-static void store(Config *c, int player, int input, SDL_Keycode key, int pad)
+static void store2(Config *c, int player, int input, SDL_Keycode key, int pad, int pad2)
 {
     char k[48], v[96];
     map_key(player, input, k, sizeof(k));
-    value_str(key, pad, v, sizeof(v));
+    value_str2(key, pad, pad2 != pad ? pad2 : 0, v, sizeof(v));
     cfg_set(c, k, v);
 }
 
@@ -175,61 +205,86 @@ static void pad_name(int pad, char *out, size_t n)
     }
 }
 
-void im_binding_name(const Config *c, int player, int input, char *out, size_t n)
+/* the pad's element and the second one: "A", "A, RB", "RB" (the first one cleared) */
+static void pad_names(int p, int p2, char *out, size_t n)
 {
-    SDL_Keycode k;
-    int p;
-    parse(c, player, input, &k, &p);
-    char pn[48];
-    pad_name(p, pn, sizeof(pn));
-    snprintf(out, n, "%s  /  %s", k ? key_name(k) : "-", pn);
+    char a[48], b[48];
+    pad_name(p, a, sizeof(a));
+    if (!p2) {
+        snprintf(out, n, "%s", a);
+        return;
+    }
+    pad_name(p2, b, sizeof(b));
+    if (p) {
+        snprintf(out, n, "%s, %s", a, b);
+    } else {
+        snprintf(out, n, "%s", b);
+    }
 }
 
 void im_binding_parts(const Config *c, int player, int input, char *key, size_t kn, char *pad, size_t pn)
 {
     SDL_Keycode k;
-    int p;
-    parse(c, player, input, &k, &p);
+    int p, p2;
+    parse2(c, player, input, &k, &p, &p2);
     snprintf(key, kn, "%s", k ? key_name(k) : "-");
-    pad_name(p, pad, pn);
+    pad_names(p, p2, pad, pn);
 }
 
 int im_binding_pad(const Config *c, int player, int input)
 {
     SDL_Keycode k;
-    int p;
-    parse(c, player, input, &k, &p);
-    return p;
+    int p, p2;
+    parse2(c, player, input, &k, &p, &p2);
+    return p ? p : p2;
 }
 
 void im_bind_key(Config *c, int player, int input, SDL_Keycode key)
 {
     SDL_Keycode k;
-    int p;
-    parse(c, player, input, &k, &p);
-    store(c, player, input, key, p);
+    int p, p2;
+    parse2(c, player, input, &k, &p, &p2);
+    store2(c, player, input, key, p, p2);
+}
+
+/* the pad's element (second: the second one, #760; the other one kept) */
+static void bind_elem(Config *c, int player, int input, int pe, bool second)
+{
+    SDL_Keycode k;
+    int p, p2;
+    parse2(c, player, input, &k, &p, &p2);
+    if (second) {
+        store2(c, player, input, k, p, pe);
+    } else {
+        store2(c, player, input, k, pe, p2);
+    }
 }
 
 void im_bind_button(Config *c, int player, int input, int button)
 {
-    SDL_Keycode k;
-    int p;
-    parse(c, player, input, &k, &p);
-    store(c, player, input, k, 1 + button);
+    bind_elem(c, player, input, 1 + button, false);
 }
 
 void im_bind_axis(Config *c, int player, int input, int sa)
 {
-    SDL_Keycode k;
-    int p;
-    parse(c, player, input, &k, &p);
     const int a = (sa < 0 ? -sa : sa) - 1;
-    store(c, player, input, k, 1000 + a * 2 + (sa < 0));
+    bind_elem(c, player, input, 1000 + a * 2 + (sa < 0), false);
+}
+
+void im_bind_button2(Config *c, int player, int input, int button)
+{
+    bind_elem(c, player, input, 1 + button, true);
+}
+
+void im_bind_axis2(Config *c, int player, int input, int sa)
+{
+    const int a = (sa < 0 ? -sa : sa) - 1;
+    bind_elem(c, player, input, 1000 + a * 2 + (sa < 0), true);
 }
 
 void im_unbind(Config *c, int player, int input)
 {
-    store(c, player, input, SDLK_UNKNOWN, 0);
+    store2(c, player, input, SDLK_UNKNOWN, 0, 0);
 }
 
 /* ---- the buttons' modes (#543): "mode.p1.a=toggle|hold", with the mapping */
@@ -283,26 +338,6 @@ void im_clear_map(Config *c, int player)
         if (i < IM_MODES) {
             mode_key(player, i, k, sizeof(k));
             cfg_unset(c, k);
-        }
-    }
-}
-
-void im_copy_map(Config *to, const Config *from, int player)
-{
-    for (int i = 0; i < IM_INPUTS; i++) {
-        SDL_Keycode k;
-        int p;
-        parse(from, player, i, &k, &p);
-        store(to, player, i, k, p);
-        if (i < IM_MODES) {
-            char mk[48];
-            mode_key(player, i, mk, sizeof(mk));
-            const int m = im_mode(from, player, i);
-            if (m == IM_MODE_NORMAL) {
-                cfg_unset(to, mk);
-            } else {
-                cfg_set(to, mk, k_mode_name[m]);
-            }
         }
     }
 }
@@ -431,7 +466,7 @@ bool im_wgroup_name(const Config *c, int player, int wheel, int input, char *out
     } else if (ways == 4 && wheel >= 0) {
         /* one hat's four ways (its codes up, right, down, left) */
         const int h = (e[0] - WH_HAT) / 4, b = WH_HAT + h * 4;
-        if (e[0] >= WH_HAT && e[0] == b && e[1] == b + 2 && e[2] == b + 3 && e[3] == b + 1) {
+        if (e[0] >= WH_HAT && e[0] < WH_EXT && e[0] == b && e[1] == b + 2 && e[2] == b + 3 && e[3] == b + 1) {
             snprintf(out, n, h ? "%s %d" : "%s", T(S_IN_DPAD), h + 1);
             return true;
         }
@@ -867,7 +902,7 @@ int im_kind_of(int game_set, int global_set, int player, bool device_is_wheel, u
 
 bool im_keyboard(void)
 {
-#ifdef XBASED_UWP
+#if defined(XBASED_UWP) || defined(__ANDROID__)
     return SDL_HasKeyboard();
 #else
     return true;
@@ -891,12 +926,71 @@ static int device_of(const Config *c, int player)
     if (!strncmp(v, "wheel", 5) && atoi(v + 5) > 0) {
         return IM_DEV_WHEEL + atoi(v + 5);
     }
+#ifdef __ANDROID__
+    if (!strcmp(v, "touch")) {
+        return IM_DEV_TOUCH;
+    }
+#endif
     return !strncmp(v, "pad", 3) ? atoi(v + 3) : 0;
 }
 
 int im_device(const Config *c, int player)
 {
     return device_of(c, player);
+}
+
+void im_digital_triggers(SDL_JoystickID id)
+{
+#ifdef __ANDROID__
+    /* A handheld whose L2 and R2 send KEYCODE_BUTTON_L2 and R2 alone (no
+     * trigger axes, #829): SDL makes them the joystick's buttons 15
+     * and 16, and the layout it makes for an Android controller leaves
+     * them out (it maps triggers from axes only), so LT and RT had
+     * nothing. Its GUID holds which keys the device has (bit 15: L2). */
+    const SDL_GUID g = SDL_GetJoystickGUIDForID(id);
+    const unsigned keys = (unsigned)g.data[12] | (unsigned)g.data[13] << 8;
+    char *m = SDL_GetGamepadMappingForID(id);
+    if (m && (keys & 0x8000u) && !strstr(m, "lefttrigger:") && !strstr(m, "righttrigger:")) {
+        const size_t n = strlen(m);
+        char *fix = SDL_malloc(n + 40);
+        if (fix) {
+            snprintf(fix, n + 40, "%s%slefttrigger:b15,righttrigger:b16,", m, n && m[n - 1] != ',' ? "," : "");
+            SDL_AddGamepadMapping(fix);
+            nc_log("xbased-app", "controller \"%s\": its L2 and R2 keys as the triggers",
+                   SDL_GetJoystickNameForID(id) ? SDL_GetJoystickNameForID(id) : "?");
+            SDL_free(fix);
+        }
+    }
+    SDL_free(m);
+#else
+    (void)id;
+#endif
+}
+
+int im_touch_player_of(const int device[4])
+{
+#ifdef __ANDROID__
+    for (int p = 0; p < 4; p++) {
+        if (device[p] == IM_DEV_TOUCH) {
+            return p;
+        }
+    }
+    /* auto: a controller connected takes player 1, and the touch screen's
+     * goes away */
+    return device[0] == 0 && !SDL_HasGamepad() ? 0 : -1;
+#else
+    (void)device;
+    return -1;
+#endif
+}
+
+int im_touch_player(const Config *global, const Config *game)
+{
+    int d[4];
+    for (int p = 0; p < 4; p++) {
+        d[p] = im_device_for(global, game, p);
+    }
+    return im_touch_player_of(d);
 }
 
 bool im_device_own(const Config *game, int player)
@@ -1073,7 +1167,23 @@ void im_device_name(const Config *c, int player, char *out, size_t n)
         snprintf(out, n, "%s", T(S_NONE));
     } else if (d == IM_DEV_KEYBOARD) {
         snprintf(out, n, "%s", T(S_KB_MOUSE));
+#ifdef __ANDROID__
+    } else if (d == IM_DEV_TOUCH) {
+        snprintf(out, n, "%s", T(S_TOUCH_DEV));
+#endif
     } else if (d == 0) {
+#ifdef __ANDROID__
+        /* player 1 on auto with no controller connected: the touch screen's
+         * (none set to it elsewhere) */
+        int dev[4];
+        for (int p = 0; p < 4; p++) {
+            dev[p] = device_of(c, p);
+        }
+        if (player == 0 && im_touch_player_of(dev) == 0) {
+            snprintf(out, n, "%s (%s)", T(S_AUTO), T(S_TOUCH_DEV));
+            return;
+        }
+#endif
         snprintf(out, n, "%s", T(S_AUTO));
     } else if (d > IM_DEV_WHEEL) {
         /* a wheel, by its name; one that isn't set up yet says so */
@@ -1115,13 +1225,19 @@ void im_cycle_device(Config *c, int player, int delta)
     int cnt = 0;
     SDL_free(SDL_GetGamepads(&cnt));
     const int wheels = wh_count();
-    /* auto, keyboard and mouse, pad1..padN, wheel1..wheelM, none (the Xbox
-     * without a keyboard: none there) */
-    const int kb = im_keyboard() ? 1 : 0;
+    /* auto, the touch screen (Android), keyboard and mouse, pad1..padN,
+     * wheel1..wheelM, none (the Xbox without a keyboard: none there) */
+#ifdef __ANDROID__
+    const int tc = 1;
+#else
+    const int tc = 0;
+#endif
+    const int kb = (im_keyboard() ? 1 : 0) + tc;
     const int slots = 1 + kb + cnt + wheels + 1;
     const int d = device_of(c, player);
     int pos = d == 0                ? 0
-              : d == IM_DEV_KEYBOARD ? 1
+              : d == IM_DEV_TOUCH    ? 1
+              : d == IM_DEV_KEYBOARD ? 1 + tc
               : d == IM_DEV_NONE     ? slots - 1
               : d > IM_DEV_WHEEL     ? 1 + kb + cnt + (d - IM_DEV_WHEEL - 1)
                                      : kb + d;
@@ -1131,7 +1247,9 @@ void im_cycle_device(Config *c, int player, int delta)
     snprintf(k, sizeof(k), "pad.p%d", player + 1);
     if (pos == 0) {
         snprintf(v, sizeof(v), "auto");
-    } else if (kb && pos == 1) {
+    } else if (tc && pos == 1) {
+        snprintf(v, sizeof(v), "touch");
+    } else if (kb > tc && pos == 1 + tc) {
         snprintf(v, sizeof(v), "keyboard");
     } else if (pos == slots - 1) {
         snprintf(v, sizeof(v), "none");
@@ -1229,6 +1347,17 @@ static const struct { const char *v, *label; int code; } k_hkp[] = {
     {"back+down", "Back + D-pad down", IM_HKP_BACK_WITH + SDL_GAMEPAD_BUTTON_DPAD_DOWN},
     {"back+left", "Back + D-pad left", IM_HKP_BACK_WITH + SDL_GAMEPAD_BUTTON_DPAD_LEFT},
     {"back+right", "Back + D-pad right", IM_HKP_BACK_WITH + SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+    /* the back paddles alone (an Elite's P1-P4, a Steam Deck's R4 R5 L4 L5,
+     * a DualSense Edge's), and the extra buttons past Share */
+    {"paddle1", "Paddle P1 (R4)", IM_HKP_ALONE + SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1},
+    {"paddle2", "Paddle P2 (R5)", IM_HKP_ALONE + SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2},
+    {"paddle3", "Paddle P3 (L4)", IM_HKP_ALONE + SDL_GAMEPAD_BUTTON_LEFT_PADDLE1},
+    {"paddle4", "Paddle P4 (L5)", IM_HKP_ALONE + SDL_GAMEPAD_BUTTON_LEFT_PADDLE2},
+    {"misc2", "Misc 2", IM_HKP_ALONE + SDL_GAMEPAD_BUTTON_MISC2},
+    {"misc3", "Misc 3", IM_HKP_ALONE + SDL_GAMEPAD_BUTTON_MISC3},
+    {"misc4", "Misc 4", IM_HKP_ALONE + SDL_GAMEPAD_BUTTON_MISC4},
+    {"misc5", "Misc 5", IM_HKP_ALONE + SDL_GAMEPAD_BUTTON_MISC5},
+    {"misc6", "Misc 6", IM_HKP_ALONE + SDL_GAMEPAD_BUTTON_MISC6},
 #ifdef XBASED_UWP
     /* (the menu's, which Back + Start opens whatever is set: the Xbox's
      * menu row says so) */
@@ -1302,7 +1431,69 @@ static int hkpad_code(const char *v)
             return k_hkp[hkp_at(i)].code;
         }
     }
+    int n = -1;
+    if (v && !SDL_strncasecmp(v, "button", 6) && SDL_sscanf(v + 6, "%d", &n) == 1 && n >= 0 && n < 64) {
+        return IM_HKP_RAW + n;  /* (a joystick's button by its number) */
+    }
     return IM_HKP_NONE;
+}
+
+void im_hkpad_key(int h, char *out, size_t n)
+{
+    snprintf(out, n, "hkpad.%s", k_hk_name[h]);
+}
+
+void im_hkpad_label_of(const char *v, char *out, size_t n)
+{
+    const int code = hkpad_code(v);
+    if (code >= IM_HKP_RAW) {
+        snprintf(out, n, "Button %d", code - IM_HKP_RAW);
+        return;
+    }
+    for (int i = 0; i < im_hkpad_count(); i++) {
+        if (k_hkp[hkp_at(i)].code == code) {
+            snprintf(out, n, "%s", im_hkpad_label(i));
+            return;
+        }
+    }
+    snprintf(out, n, "%s", T(S_NONE));
+}
+
+void im_hkpad_value_of(int code, char *out, size_t n)
+{
+    out[0] = 0;
+    if (code >= IM_HKP_RAW && code < IM_HKP_RAW + 64) {
+        snprintf(out, n, "button%d", code - IM_HKP_RAW);
+        return;
+    }
+    for (int i = 0; code != IM_HKP_NONE && i < im_hkpad_count(); i++) {
+        if (k_hkp[hkp_at(i)].code == code) {
+            snprintf(out, n, "%s", im_hkpad_value(i));
+            return;
+        }
+    }
+}
+
+bool im_hkp_alone(int b)
+{
+    return (b >= SDL_GAMEPAD_BUTTON_MISC1 && b <= SDL_GAMEPAD_BUTTON_TOUCHPAD) ||
+           (b >= SDL_GAMEPAD_BUTTON_MISC2 && b <= SDL_GAMEPAD_BUTTON_MISC6);
+}
+
+int im_pad_extra_button(SDL_JoystickID id, int raw)
+{
+    SDL_Gamepad *g = SDL_GetGamepadFromID(id);
+    if (!g || raw < 0 || raw >= 64 || im_duke_bw_shoulder(id, raw) >= 0) {
+        return -1;
+    }
+    int n = 0;
+    SDL_GamepadBinding **b = SDL_GetGamepadBindings(g, &n);
+    bool used = false;
+    for (int i = 0; b && i < n && !used; i++) {
+        used = b[i]->input_type == SDL_GAMEPAD_BINDTYPE_BUTTON && b[i]->input.button == raw;
+    }
+    SDL_free(b);
+    return used ? -1 : raw;
 }
 
 /* a stick's inverted axes (stick.linvert, stick.rinvert: off, y, x, xy),
@@ -1316,10 +1507,14 @@ static uint8_t invert_bits(const Config *game, const Config *global, const char 
     return (strchr(v, 'x') ? 1 : 0) | (strchr(v, 'y') ? 2 : 0);
 }
 
-static const char *const k_sk_both[IM_SK_COUNT] = {"deadzone", "stick.antidz", "stick.range", "stick.shape"};
+static const char *const k_sk_both[IM_SK_COUNT] = {"deadzone",  "stick.antidz", "stick.range",
+                                                    "stick.shape", "stick.curve", "stick.cp1",
+                                                    "stick.cp2", "stick.cp3",   "stick.cp4"};
 static const char *const k_sk[2][IM_SK_COUNT] = {
-    {"stick.ldeadzone", "stick.lantidz", "stick.lrange", "stick.lshape"},
-    {"stick.rdeadzone", "stick.rantidz", "stick.rrange", "stick.rshape"},
+    {"stick.ldeadzone", "stick.lantidz", "stick.lrange", "stick.lshape", "stick.lcurve", "stick.lcp1", "stick.lcp2",
+     "stick.lcp3", "stick.lcp4"},
+    {"stick.rdeadzone", "stick.rantidz", "stick.rrange", "stick.rshape", "stick.rcurve", "stick.rcp1", "stick.rcp2",
+     "stick.rcp3", "stick.rcp4"},
 };
 
 const char *im_stick_key(int stick, int what)
@@ -1340,6 +1535,50 @@ const char *im_stick_value(const Config *game, const Config *global, int stick, 
         }
     }
     return NULL;
+}
+
+/* The response curves (#356): the output at 20, 40, 60 and 80 % of the
+ * stick's travel. Many Xbox shooters turn the camera on a steep curve of
+ * their own, slow over most of the travel and fast at its end: aggressive
+ * (the travel to the power of 2/3) and strong (its square root) give the
+ * game more early, so that curve comes out about even (x^1.5 and x^2
+ * undone); relaxed (x^1.5) gives it less, for finer aim. */
+bool im_stick_curve(const Config *game, const Config *global, int stick, float out[4])
+{
+    static const struct {
+        const char *name;
+        int p[4];
+    } k_curves[] = {
+        {"relaxed", {9, 25, 46, 72}},
+        {"aggressive", {34, 54, 71, 86}},
+        {"strong", {45, 63, 77, 89}},
+    };
+    const char *v = im_stick_value(game, global, stick, IM_SK_CURVE);
+    if (!v || !strcmp(v, "linear")) {
+        return false;
+    }
+    int p[4] = {20, 40, 60, 80};
+    if (!strcmp(v, "custom")) {
+        for (int i = 0; i < 4; i++) {
+            const char *c = im_stick_value(game, global, stick, IM_SK_CP1 + i);
+            p[i] = c ? atoi(c) : p[i];
+        }
+    } else {
+        bool known = false;
+        for (size_t i = 0; i < sizeof(k_curves) / sizeof(k_curves[0]); i++) {
+            if (!strcmp(v, k_curves[i].name)) {
+                memcpy(p, k_curves[i].p, sizeof(p));
+                known = true;
+            }
+        }
+        if (!known) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        out[i] = (p[i] < 0 ? 0 : p[i] > 100 ? 100 : p[i]) / 100.0f;
+    }
+    return true;
 }
 
 bool im_stick_split(Config *c)
@@ -1376,7 +1615,7 @@ void im_resolve(ImMap *m, const Config *global, const Config *game)
         char k[48];
         for (int i = 0; i < IM_INPUTS; i++) {
             map_key(p, i, k, sizeof(k));
-            parse(pick(global, own, k), p, i, &m->key[p][i], &m->pad[p][i]);
+            parse2(pick(global, own, k), p, i, &m->key[p][i], &m->pad[p][i], &m->pad2[p][i]);
         }
         for (int i = 0; i < IW_INPUTS; i++) {
             wmap_key(p, i, k, sizeof(k));
@@ -1445,13 +1684,14 @@ void im_resolve(ImMap *m, const Config *global, const Config *game)
     }
     for (int s = 0; s < 2; s++) {
         const char *v = im_stick_value(game, global, s, IM_SK_DEADZONE);
-        m->deadzone[s] = (v ? atoi(v) : 10) / 100.0f;
+        m->deadzone[s] = (v ? atoi(v) : 5) / 100.0f;
         v = im_stick_value(game, global, s, IM_SK_ANTIDZ);
         m->stick_antidz[s] = (v ? atoi(v) : 0) / 100.0f;
         v = im_stick_value(game, global, s, IM_SK_RANGE);
         m->stick_range[s] = (v ? atoi(v) : 100) / 100.0f;
         v = im_stick_value(game, global, s, IM_SK_SHAPE);
-        m->stick_round[s] = v && !strcmp(v, "round");
+        m->stick_round[s] = !v || strcmp(v, "square");
+        m->curve_on[s] = im_stick_curve(game, global, s, m->curve[s]);
     }
     m->linvert = invert_bits(game, global, "stick.linvert");
     m->rinvert = invert_bits(game, global, "stick.rinvert");
@@ -1485,6 +1725,11 @@ void im_resolve(ImMap *m, const Config *global, const Config *game)
     const Config *gs = game && cfg_get(game, "gun.sight") ? game : global;
     const char *sight = cfg_get(gs, "gun.sight");
     m->gun_sight = !sight ? 2 : !strcmp(sight, "off") ? 0 : !strcmp(sight, "stick") ? 1 : 2;
+    /* a stick aiming a light gun: it moves the sight (move), or points at
+     * the spot, the frame's middle at rest (point, xbased.ini only, #771) */
+    const Config *ga = game && cfg_get(game, "gun.aim") ? game : global;
+    const char *aim = cfg_get(ga, "gun.aim");
+    m->gun_point = aim && !strcmp(aim, "point");
 }
 
 static bool g_face_swap;
@@ -1558,9 +1803,9 @@ static float pad_pressure(SDL_Gamepad *g, int button)
  * leaves out; SDL numbers the joystick's buttons in evdev code order (A 0,
  * B 1, C 2, X 3, Y 4, Z 5), so they are its raw buttons 2 and 5. Read as
  * well as the mapped ones, on those pads only (#286). */
-static bool duke_bw(SDL_Gamepad *g, bool black)
-{
 #ifdef __linux__
+static bool is_duke(SDL_Gamepad *g)
+{
     if (!g || SDL_GetGamepadVendor(g) != 0x045e) {
         return false;
     }
@@ -1569,7 +1814,14 @@ static bool duke_bw(SDL_Gamepad *g, bool black)
         return false;
     }
     SDL_Joystick *j = SDL_GetGamepadJoystick(g);
-    return j && SDL_GetNumJoystickButtons(j) >= 6 && SDL_GetJoystickButton(j, black ? 2 : 5);
+    return j && SDL_GetNumJoystickButtons(j) >= 6;
+}
+#endif
+
+static bool duke_bw(SDL_Gamepad *g, bool black)
+{
+#ifdef __linux__
+    return is_duke(g) && SDL_GetJoystickButton(SDL_GetGamepadJoystick(g), black ? 2 : 5);
 #else
     (void)g;
     (void)black;
@@ -1577,17 +1829,34 @@ static bool duke_bw(SDL_Gamepad *g, bool black)
 #endif
 }
 
-/* A stick as the Duke gave it. Today's sticks move in a circle: pushed fully
- * diagonal they read about 0.7 on each axis, where the Duke's read nearly
- * full on both, and its games were tuned to that (Tony Hawk's Pro Skater
- * 2x's tricks, a direction and a button, took a diagonal for a straight
- * one, or none). So the dead zone is a circle around the centre, not a band
- * along each axis (that cut diagonals further), and the circle is stretched
- * onto the square: full deflection is full on both axes at any angle (round:
- * kept a circle). The range scales the result, for a stick that doesn't
- * reach its edge (above 100%) or games too quick to it (below). Keys
- * already give the square's corners and stay as they are. */
+int im_duke_bw_shoulder(SDL_JoystickID id, int raw)
+{
+#ifdef __linux__
+    if ((raw == 2 || raw == 5) && is_duke(SDL_GetGamepadFromID(id))) {
+        return raw == 5 ? SDL_GAMEPAD_BUTTON_LEFT_SHOULDER : SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER;
+    }
+#else
+    (void)id;
+    (void)raw;
+#endif
+    return -1;
+}
+
+/* A stick as the game gets it. The dead zone is a circle around the centre,
+ * not a band along each axis (that cut diagonals), and the stick keeps its
+ * circle (round, the default): pushed fully diagonal it reads about 0.7 on
+ * each axis. Square stretches the circle onto the square, full on both axes
+ * at any angle, for a game that wants its corners (aim on a diagonal is then
+ * faster than straight: Halo 2's). The range scales the result, for a stick
+ * that doesn't reach its edge (above 100%) or games too quick to it (below).
+ * Keys already give the square's corners and stay as they are. */
 void im_stick(float x, float y, float dz, float antidz, float range, bool round, float *ox, float *oy)
+{
+    im_stick_c(x, y, dz, antidz, range, round, NULL, ox, oy);
+}
+
+void im_stick_c(float x, float y, float dz, float antidz, float range, bool round, const float *curve, float *ox,
+                float *oy)
 {
     const float r = sqrtf(x * x + y * y);
     *ox = *oy = 0;
@@ -1596,6 +1865,14 @@ void im_stick(float x, float y, float dz, float antidz, float range, bool round,
     }
     float len = (r - dz) / (1 - dz);
     len = len > 1 ? 1 : len;
+    if (curve) {
+        /* the response curve: straight lines through 0, its four points
+         * and the end (#356) */
+        const float at[6] = {0, curve[0], curve[1], curve[2], curve[3], 1};
+        const int i = len >= 1 ? 4 : (int)(len * 5);
+        const float f = len * 5 - (float)i;
+        len = at[i] + (at[i + 1] - at[i]) * f;
+    }
     /* the anti dead zone: past its own dead zone the stick starts at antidz,
      * not at 0, so a game's dead zone of that size is crossed at once (many
      * Xbox games ignore the first quarter or more of the travel themselves,
@@ -1626,8 +1903,8 @@ static void stick(const ImMap *m, int s, float xpos, float xneg, float ypos, flo
                   int16_t *oy)
 {
     float x, y;
-    im_stick(xpos - xneg, ypos - yneg, m->deadzone[s], m->stick_antidz[s], m->stick_range[s], m->stick_round[s], &x,
-             &y);
+    im_stick_c(xpos - xneg, ypos - yneg, m->deadzone[s], m->stick_antidz[s], m->stick_range[s], m->stick_round[s],
+               m->curve_on[s] ? m->curve[s] : NULL, &x, &y);
     *ox = (int16_t)((inv & 1 ? -x : x) * 32767);
     *oy = (int16_t)((inv & 2 ? -y : y) * 32767);
 }
@@ -1700,6 +1977,21 @@ static bool mouse_stick(const ImMap *m, float *ox, float *oy)
     return true;
 }
 
+/* a Duke's input as a pad's element gives it */
+static float elem_value(const ImMap *m, SDL_Gamepad *pad, int i, int pe)
+{
+    float pv = pad_value(pad, pe);
+    if (i >= IM_A && i <= IM_WHITE && pe > 0 && pe < 1000) {
+        /* the Duke's pressure-sensitive buttons: a controller's own pressure */
+        const float pr = pad_pressure(pad, im_face(pe - 1));
+        pv = pr >= 0 ? pr : pv;
+    } else if (i >= IM_A && i <= IM_WHITE && (pe - 1000) / 2 >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER) {
+        /* ... or a trigger's travel, as the triggers take it */
+        pv = im_trigger(pv, m->trigger_dz, m->trigger_full);
+    }
+    return pv;
+}
+
 void im_read_mouse(const ImMap *m, int p, const bool *keys, SDL_Gamepad *pad, bool mouse, ImPad *out)
 {
     float v[IM_INPUTS];
@@ -1712,15 +2004,10 @@ void im_read_mouse(const ImMap *m, int p, const bool *keys, SDL_Gamepad *pad, bo
             const SDL_Scancode sc = SDL_GetScancodeFromKey(k, NULL);
             kv = keys[sc] ? 1.0f : 0.0f;
         }
-        const int pe = m->pad[p][i];
-        float pv = pad_value(pad, pe);
-        if (i >= IM_A && i <= IM_WHITE && pe > 0 && pe < 1000) {
-            /* the Duke's pressure-sensitive buttons: a controller's own pressure */
-            const float pr = pad_pressure(pad, im_face(pe - 1));
-            pv = pr >= 0 ? pr : pv;
-        } else if (i >= IM_A && i <= IM_WHITE && (pe - 1000) / 2 >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER) {
-            /* ... or a trigger's travel, as the triggers take it */
-            pv = im_trigger(pv, m->trigger_dz, m->trigger_full);
+        float pv = elem_value(m, pad, i, m->pad[p][i]);
+        if (m->pad2[p][i]) {
+            /* the second element (#760): the one pressed further */
+            pv = fmaxf(pv, elem_value(m, pad, i, m->pad2[p][i]));
         }
         if ((i == IM_BLACK || i == IM_WHITE) && pv < 1 && duke_bw(pad, i == IM_BLACK)) {
             pv = 1;

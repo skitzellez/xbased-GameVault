@@ -24,7 +24,7 @@ fetch() {
   git -C "$dir" checkout -q FETCH_HEAD
 }
 
-fetch SDL3          https://github.com/libsdl-org/SDL.git                                    829a65d769d935c4852f8159e964312c0957260a
+fetch SDL3          https://github.com/libsdl-org/SDL.git                                    4efb4a0d95e8187a77f2574d197e6843e483c5bf
 fetch zydis         https://github.com/zyantific/zydis.git                                   a2278f1d254e492f6a6b39f6cb5d1f5d515659dc
 fetch libslirp      https://gitlab.freedesktop.org/slirp/libslirp.git                        26be815b86e8d49add8c9a8b320239b9594ff03d
 fetch xxhash        https://github.com/Cyan4973/xxHash.git                                   e626a72bc2321cd320e953a0ccf1584cad60f363
@@ -49,8 +49,8 @@ fi
 # librashader (RetroArch's slang shader presets, hw/xbox/hle/vk/slang.c): a
 # library loaded at run time from beside the program, a build without it
 # only lacks the presets. Windows: its release's DLL (checked against its
-# SHA-256); Linux: built from its source with Rust's cargo when there, as
-# no Linux build is published.
+# SHA-256); Linux and macOS: built from its source with Rust's cargo when
+# there, as no build of theirs is published.
 LIBRA_TAG=librashader-v0.12.0
 LIBRA_REV=87e8a97b50516d997defeaa168173dcd185d4022
 LIBRA_ZIP_SHA=521fe0f364bfa705883f9e99fb1733a3a24f0f403bcc5591b6b78f6cff289183
@@ -71,18 +71,48 @@ MINGW*|MSYS*|CYGWIN*)
   fi
   ;;
 *)
-  if [ -f "$LIBRA/librashader.so" ] && [ -f "$LIBRA/.$LIBRA_TAG" ]; then
+  LIB=librashader.so
+  [ "$(uname -s)" = Darwin ] && LIB=librashader.dylib
+  if [ -f "$LIBRA/$LIB" ] && [ -f "$LIBRA/.$LIBRA_TAG" ]; then
     echo "librashader: up to date"
   elif command -v cargo >/dev/null; then
     fetch librashader-src https://github.com/SnowflakePowered/librashader.git "$LIBRA_REV"
     (cd "$DEPS/librashader-src" && cargo run -q -p librashader-build-script -- --profile optimized)
     mkdir -p "$LIBRA"
-    cp "$DEPS/librashader-src/target/optimized/librashader.so" "$LIBRA/"
-    strip --strip-unneeded "$LIBRA/librashader.so" 2>/dev/null || true
+    cp "$DEPS/librashader-src/target/optimized/$LIB" "$LIBRA/"
+    if [ "$LIB" = librashader.dylib ]; then
+      strip -x "$LIBRA/$LIB" 2>/dev/null || true
+      codesign --force --sign - "$LIBRA/$LIB"   # (arm64 code runs signed alone: strip took the linker's)
+    else
+      strip --strip-unneeded "$LIBRA/$LIB" 2>/dev/null || true
+    fi
     touch "$LIBRA/.$LIBRA_TAG"
   else
     echo "librashader: no cargo (Rust), the shader presets left out of this build"
   fi
   ;;
 esac
+# MoltenVK (macOS): Khronos's release build of the Vulkan driver over Metal,
+# the one the app carries in its Frameworks (cmake/macos.cmake), checked
+# against its SHA-256 (the same as PR #277's macOS port)
+if [ "$(uname -s)" = Darwin ]; then
+  MVK_TAG=v1.4.2
+  MVK_SHA=f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e
+  MVK="$DEPS/MoltenVK"
+  if [ -f "$MVK/libMoltenVK.dylib" ] && [ -f "$MVK/.$MVK_TAG" ]; then
+    echo "MoltenVK: up to date"
+  else
+    echo "MoltenVK: release $MVK_TAG"
+    tmp=$(mktemp -d)
+    curl -fsSL -o "$tmp/m.tar" "https://github.com/KhronosGroup/MoltenVK/releases/download/$MVK_TAG/MoltenVK-macos.tar"
+    if ! echo "$MVK_SHA  $tmp/m.tar" | shasum -a 256 -c - >/dev/null; then
+      echo "MoltenVK: the download's SHA-256 isn't the expected one"; shasum -a 256 "$tmp/m.tar"; exit 1
+    fi
+    tar -xf "$tmp/m.tar" -C "$tmp" MoltenVK/LICENSE MoltenVK/MoltenVK/dynamic/dylib/macOS
+    rm -rf "$MVK"; mkdir -p "$MVK"
+    cp "$tmp/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" "$tmp/MoltenVK/LICENSE" "$MVK/"
+    touch "$MVK/.$MVK_TAG"
+    rm -rf "$tmp"
+  fi
+fi
 echo "deps ready in $DEPS"

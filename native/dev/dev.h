@@ -24,6 +24,8 @@ void nc_dev_nv2a_pal60_vblank(bool on);
  * push-buffer decoder's display size; fb, the frame buffer it shows (a title
  * drawing it with the CPU). */
 void nc_dev_nv2a_display_mode(uint32_t pitch, uint32_t xfmt, unsigned hz, uint32_t fb);
+/* AV_OPTION_BLANK_SCREEN: the output black while on (the decoder's display) */
+void nc_dev_nv2a_display_blank(bool on);
 /* The AV mode AvSetDisplayMode last set (0 none): its output kind, the WSS
  * flag and the register table index (the picture's shape: app/present.c) */
 void nc_dev_nv2a_av_mode_set(uint32_t mode);
@@ -97,6 +99,33 @@ uint32_t nc_dev_nvnet_link_state(void);
 /* x86 I/O ports (IN/OUT); bytes is 1, 2 or 4. */
 uint32_t nc_port_in(uint16_t port, unsigned bytes);
 void nc_port_out(uint16_t port, unsigned bytes, uint32_t value);
+/* the run ended: each port's first accesses logged again */
+void nc_port_end(void);
+
+/* The run's end (native/core/core.c nc_core_end), the guest's CPU thread
+ * already gone:
+ * nc_dev_stop, phase 1 (after nc_hle_stop, before nc_kernel_stop): every
+ * device thread joined (the vblank, PTIMER's alarm, AC'97's PCM, the APU's
+ * frame, voice workers and drain, OHCI's frames, the NIC's and the
+ * network's), the communicator's microphone and earpiece closed, the
+ * wheel's forces off. Nothing of the run's devices runs after it, on any
+ * thread; the audio output stream (the process's) plays silence.
+ * nc_dev_end, phase 2 (after nc_hle_end, before nc_kernel_end): what the
+ * run allocated freed and every device's statics as before the first run
+ * (the MMIO and interrupt registries too), so the next nc_core_boot's
+ * device inits run as in a new process. The next run's options (core/
+ * options.c: audio=, hrtf=, net=...) are applied after it. */
+void nc_dev_stop(void);
+void nc_dev_end(void);
+/* each device's part of them (nc_dev_stop / nc_dev_end call these) */
+void nc_dev_nv2a_stop(void);
+void nc_dev_nv2a_end(void);
+void nc_dev_apu_stop(void);
+void nc_dev_apu_end(void);
+void nc_dev_aci_stop(void);
+void nc_dev_aci_end(void);
+void nc_dev_nvnet_stop(void);
+void nc_dev_nvnet_end(void);
 
 #ifdef __cplusplus
 }

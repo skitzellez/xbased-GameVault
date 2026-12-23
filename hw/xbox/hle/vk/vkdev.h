@@ -94,6 +94,14 @@ typedef struct HleCaps {
                                    restart enables are too, and strips aren't batched */
     /* enabled where present */
     bool gpl, eds3, descriptor_buffer, maint5, sscaled, local_read;
+    bool eds3_ub;               /* eds3 with the depth clamp and polygon mode: the
+                                   interpreters built whole keep no state of the draw's
+                                   (vk/draw.c uber_key) */
+    bool any_topology;          /* (with it) a pipeline drawn with any primitive, not its
+                                   topology's class (dynamicPrimitiveTopologyUnrestricted) */
+    bool unused_att;            /* (with it) a pipeline drawn with a target or a depth buffer
+                                   it has and the pass has not
+                                   (VK_EXT_dynamic_rendering_unused_attachments) */
     bool fbfetch;               /* local read (+ push descriptors or pooled sets):
                                    combiner stages that sample the bound colour target
                                    read it as an input attachment (vk/draw.c
@@ -103,13 +111,15 @@ typedef struct HleCaps {
                                    the target itself, its pass reopened after the earlier
                                    draws' writes, not a copy made before it (vk/draw.c
                                    hle_draw_loop_begin) */
-    bool exec_props, aniso;
+    bool aniso;
     bool host_query_reset, occl_precise;        /* visibility tests */
 #ifdef XBASED_DOZEN
     bool large_points;          /* points wider than one pixel (Dozen, D3D12: none, a point sprite
                                  * one pixel) */
     bool point_quads;           /* no large points, a geometry stage: wider points drawn as
                                    squares it makes (vk/draw.c point_quads) */
+    bool line_quads;            /* no wide lines, a geometry stage: lines wider than a pixel
+                                   drawn as rectangles it makes (vk/draw.c line_quads) */
 #endif
     bool wide_lines;            /* enabled when present: lines as wide as the NV2A's
                                    SET_LINE_WIDTH */
@@ -121,10 +131,8 @@ typedef struct HleCaps {
                                    presenter (vk/swapchain.c) */
     bool present_wait;          /* Linux: VK_KHR_present_id and VK_KHR_present_wait, the
                                    display's vsyncs from the presents (vk/swapchain.c) */
-    bool share;                 /* Windows: images and timeline semaphores exported as NT
-                                   handles (the game's frame presents them: vk/share.h) */
-    uint8_t luid[8];            /* the device's LUID (luid_valid), the frame's device found by it */
-    bool luid_valid;
+    bool lod_bias;              /* samplers take a LOD bias, else the shaders add it
+                                   (shader/ff.h hle_glsl_lod_bias; bindless off with it) */
     float max_lod_bias;         /* maxSamplerLodBias */
     float max_aniso;            /* maxSamplerAnisotropy (0: no anisotropic filtering) */
 } HleCaps;

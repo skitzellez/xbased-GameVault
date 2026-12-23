@@ -17,6 +17,8 @@ extern "C" {
 
 /* The reader as the machine starts: empty, no command running. */
 void nc_card_reset(void);
+/* the run ended: the reader empty (chihiro.c nc_arc_end) */
+void nc_card_end(void);
 /* n bytes the game sent it. */
 void nc_card_rx(const uint8_t *b, int n);
 /* Its bytes for the game, at most cap of them in out: how many. */

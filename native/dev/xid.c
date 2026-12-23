@@ -20,6 +20,7 @@
  * it from a file (a long script).
  */
 #include "native/dev/usb.h"
+#include "native/core/devenv.h"
 #include "native/core/irq.h"
 #include "hw/xbox/hle/vk/back.h"
 
@@ -38,7 +39,10 @@ typedef struct Xid {
     uint8_t last[26];
     bool sent;
     unsigned epoch;
+    struct Xid *next;               /* the run's pads (nc_xid_end) */
 } Xid;
+
+static Xid *g_xids;
 
 /* Bumped by a savestate's load: each pad's next poll reports, whatever it last
  * sent (the title's copy is the state's) */
@@ -163,11 +167,11 @@ static bool script_button(const char *name, size_t n, ScriptStep *st)
 
 static void script_load(void)
 {
-    const char *s = getenv("NC_PAD_SCRIPT");
+    const char *s = nc_devenv("NC_PAD_SCRIPT");
     if (!s || g_nscript) {
         return;
     }
-    static char file[2048];
+    static char file[2048];     /* (scratch: the file's text while it is parsed) */
     if (*s == '@') {
         FILE *f = fopen(s + 1, "r");
         const size_t n = f ? fread(file, 1, sizeof(file) - 1, f) : 0;
@@ -411,6 +415,12 @@ static void xid_reset(NcUsbDev *d)
     xid_descs((Xid *)d);
 }
 
+/* each pad's first poll logged, and its buttons as last read (their
+ * changes logged, the first 200) */
+static bool g_polled[XID_PLAYERS];
+static uint16_t g_buttons_seen[XID_PLAYERS];
+static unsigned g_buttons_logged;
+
 static int xid_data(NcUsbDev *d, bool in, int ep, uint8_t *buf, int len)
 {
     Xid *x = (Xid *)d;
@@ -422,9 +432,8 @@ static int xid_data(NcUsbDev *d, bool in, int ep, uint8_t *buf, int len)
         return NC_USB_STALL;
     }
     if (in) {
-        static bool polled[XID_PLAYERS];
-        if (!polled[x->player]) {
-            polled[x->player] = true;
+        if (!g_polled[x->player]) {
+            g_polled[x->player] = true;
             nc_log("xbased-native-usb", "gamepad %u: polled", x->player);
         }
         uint8_t r[26];
@@ -443,15 +452,13 @@ static int xid_data(NcUsbDev *d, bool in, int ep, uint8_t *buf, int len)
         x->sent = true;
         x->epoch = ep;
         {   /* button changes as the title reads them (a few a second at most) */
-            static uint16_t s_last[XID_PLAYERS];
-            static unsigned s_logged;
             const uint16_t b = (uint16_t)(r[2] | r[3] << 8);
-            if (b != s_last[x->player] && s_logged < 200 && rn == 20) {
-                s_logged++;
+            if (b != g_buttons_seen[x->player] && g_buttons_logged < 200 && rn == 20) {
+                g_buttons_logged++;
                 nc_log("xbased-native-usb", "gamepad %u: buttons %04x -> %04x (A %02x)", x->player,
-                       s_last[x->player], b, r[4]);
+                       g_buttons_seen[x->player], b, r[4]);
             }
-            s_last[x->player] = b;
+            g_buttons_seen[x->player] = b;
         }
         const int n = MIN(len, rn);
         memcpy(buf, r, n);
@@ -464,6 +471,11 @@ static int xid_data(NcUsbDev *d, bool in, int ep, uint8_t *buf, int len)
 NcUsbDev *nc_xid_gamepad_new(unsigned player)
 {
     Xid *x = calloc(1, sizeof(Xid));
+    if (!x) {
+        return NULL;
+    }
+    x->next = g_xids;
+    g_xids = x;
     x->player = player % XID_PLAYERS;
     xid_descs(x);
     x->dev.control = xid_control;
@@ -714,4 +726,34 @@ void nc_pad_rumble(unsigned player, uint16_t *left, uint16_t *right)
     if (nc_paused()) {
         *left = *right = 0;
     }
+}
+
+/* The run ended (ohci.c nc_dev_ohci_end, nothing polls the pads any more):
+ * its pads freed, and what the title left in them as before the first run
+ * (the rumble, the Steel Battalion's lights, a savestate's positions, the
+ * wheel's forces, the pad script). The players' own input and their
+ * controllers' kinds are the front end's, kept. */
+void nc_xid_end(void)
+{
+    while (g_xids) {
+        Xid *x = g_xids;
+        g_xids = x->next;
+        free(x);
+    }
+    pthread_mutex_lock(&g_lock);
+    memset(g_rumble, 0, sizeof(g_rumble));
+    memset(g_rumble_end, 0, sizeof(g_rumble_end));
+    memset(g_sbc_out, 0, sizeof(g_sbc_out));
+    memset(&g_rest, 0, sizeof(g_rest));
+    g_rest_pending = 0;
+    memset(&g_force, 0, sizeof(g_force));
+    g_push_end = g_shake_end = 0;
+    pthread_mutex_unlock(&g_lock);
+    __atomic_store_n(&g_xid_epoch, 0, __ATOMIC_RELAXED);
+    memset(g_script, 0, sizeof(g_script));
+    g_nscript = 0;
+    g_script_t0 = 0;
+    memset(g_polled, 0, sizeof(g_polled));
+    memset(g_buttons_seen, 0, sizeof(g_buttons_seen));
+    g_buttons_logged = 0;
 }

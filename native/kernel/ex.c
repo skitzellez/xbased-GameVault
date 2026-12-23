@@ -9,6 +9,7 @@
 #include "native/kernel/kernel.h"
 #include "native/arcade/chihiro.h"
 #include "native/arcade/jvs.h"
+#include "native/core/devenv.h"
 #include "native/core/xbe_load.h"
 #include "native/core/xdvdfs.h"
 #include "native/dev/dev.h"
@@ -269,6 +270,11 @@ static void mid_hmac(const uint32_t mid[2][5], const uint8_t *data, size_t len, 
     nc_sha1_final(&s, out);
 }
 
+void nc_cert_hmac(const uint8_t *data, size_t len, uint8_t out[20])
+{
+    mid_hmac(k_cert_key, data, len, out);
+}
+
 static void sec_hmac(unsigned key, const uint8_t *data, size_t len, uint8_t out[20])
 {
     mid_hmac(k_eeprom_keys[key], data, len, out);
@@ -463,9 +469,9 @@ static void eeprom_upgrade(void)
     nc_log("xbased-native", "ex: the console has an identity of its own for the network (its HD key kept)");
 }
 
-/* The app asked for a new identity (<hdd>/eeprom.renew): another console on
- * the network had this one's (nc_net_twin), the hard disk copied from one
- * device to the other. */
+/* A new identity asked for (<hdd>/eeprom.renew, net.c nc_net_found_twin):
+ * another console on the network had this one's, the folder or the hard disk
+ * copied from one to the other. */
 static void eeprom_renew(void)
 {
     char p[330];
@@ -475,7 +481,7 @@ static void eeprom_renew(void)
     }
     eeprom_reidentify();
     unlink(p);
-    nc_log("xbased-native", "ex: a new identity for the console, as the app asked (its HD key kept)");
+    nc_log("xbased-native", "ex: a new identity for the console, as the network asked (its HD key kept)");
 }
 
 /* The image, whole or not at all: a new file put in the old one's place. */
@@ -589,13 +595,36 @@ static uint8_t *eeprom(NcKernel *k)
         memcpy(g_eeprom_disk, g_eeprom, sizeof(g_eeprom_disk));
         /* The regions follow the running title (a library mixes NTSC and
          * PAL discs); the rest stays as stored. A title always sees the
-         * same image. */
-        const bool pal = k->game_region == 4;
+         * same image. A disc for several regions plays with the region of
+         * the market its language is from, the video staying NTSC-M:
+         * - North America and Japan both: Japan's when the language is
+         *   Japanese, Korean or Chinese. Capcom Fighting Evolution's World
+         *   disc reads the region, not the language, and is Capcom
+         *   Fighting Jam on a Japanese console.
+         * - North America and Europe both: Europe's when the language is
+         *   German, French, Spanish, Italian or Portuguese. Carve offers
+         *   English and Spanish in North America and its other languages
+         *   elsewhere only, so French played in English (#788). PAL video
+         *   as well, as a European console's, had the games without a
+         *   60 Hz mode of their own at 50 (TOCA Race Driver 3), where they
+         *   ran at 60 before. */
+        const uint32_t lang = g_language ? (uint32_t)g_language : nc_rd32(g_eeprom + 0x90);
+        bool video_stays = false;
+        if (k->game_region == 1 && (k->game_regions & 2) && (lang == 2 || lang == 7 || lang == 8)) {
+            k->game_region = 2;
+            video_stays = true;
+            nc_log("xbased-native", "ex: a disc for several regions, the language %u's: Japan", lang);
+        } else if (k->game_region == 1 && (k->game_regions & 4) && ((lang >= 3 && lang <= 6) || lang == 9)) {
+            k->game_region = 4;
+            video_stays = true;
+            nc_log("xbased-native", "ex: a disc for several regions, the language %u's: Europe", lang);
+        }
+        const bool pal = k->game_region == 4 && !video_stays;
         nc_wr32(g_sec + 0x2C, k->game_region ? k->game_region : 1);
         if (g_sec_plain) {
             memcpy(g_eeprom + 0x2C, g_sec + 0x2C, 4);
         }
-        nc_wr32(g_eeprom + 0x58, video_standard(k));
+        nc_wr32(g_eeprom + 0x58, video_stays ? 0x00400100u : video_standard(k));
         nc_wr32(g_eeprom + 0xBC, pal ? 2 : 1);
         /* So do the video settings: the app's (widescreen, 480p...). */
         if (g_video_flags >= 0) {
@@ -630,20 +659,6 @@ static uint8_t *eeprom(NcKernel *k)
          * Not what an EEPROM kept: one left at surround or mono by another
          * console played that way without a word in the settings. */
         nc_wr32(g_eeprom + 0x98, g_audio_surround ? 0x00010002u : 0);
-        /* A disc for North America and Japan both plays as a Japanese
-         * console's when the language is Japanese, Korean or Chinese (a
-         * console of those markets): Capcom Fighting Evolution's World disc
-         * reads the region, not the language, and is Capcom Fighting Jam on
-         * a Japanese console. Both regions NTSC, so the video stays. */
-        const uint32_t lang_now = nc_rd32(g_eeprom + 0x90);
-        if (k->game_region == 1 && (k->game_regions & 2) && (lang_now == 2 || lang_now == 7 || lang_now == 8)) {
-            k->game_region = 2;
-            nc_wr32(g_sec + 0x2C, 2);
-            if (g_sec_plain) {
-                memcpy(g_eeprom + 0x2C, g_sec + 0x2C, 4);
-            }
-            nc_log("xbased-native", "ex: a disc for several regions, the language %u's: Japan", lang_now);
-        }
         /* And the time zone: the one the dashboard set, kept with its
          * daylight saving rules, as the console keeps it. None set (a new
          * EEPROM's zeros), or one given (tz=): the computer's offset from UTC
@@ -674,13 +689,14 @@ static uint8_t *eeprom(NcKernel *k)
     return g_eeprom;
 }
 
+static int g_nv_no_sections = -1;       /* debug: NC_NV_NO_SECTIONS=1, XC_MAX_OS / FACTORY unknown (A/B) */
+
 static const NvSetting *nv_find(uint32_t index)
 {
-    static int no_sections = -1;        /* debug: NC_NV_NO_SECTIONS=1, XC_MAX_OS / FACTORY unknown (A/B) */
-    if (no_sections < 0) {
-        no_sections = getenv("NC_NV_NO_SECTIONS") != NULL;
+    if (g_nv_no_sections < 0) {
+        g_nv_no_sections = nc_devenv("NC_NV_NO_SECTIONS") != NULL;
     }
-    if (no_sections && (index == XC_MAX_OS || index == XC_MAX_FACTORY)) {
+    if (g_nv_no_sections && (index == XC_MAX_OS || index == XC_MAX_FACTORY)) {
         return NULL;
     }
     for (unsigned i = 0; i < sizeof(k_nv) / sizeof(k_nv[0]); i++) {
@@ -778,7 +794,22 @@ static uint64_t XeLoadSection(NcKernel *k, NcFrame *f, const uint32_t *a)
     uint8_t *dst = nc_vm_host(k->vm, va);
     memset(dst, 0, vsize);
     const uint32_t n = rsize < vsize ? rsize : vsize;
-    if (k->xbe_fd >= 0 ? !nc_xbe_host_read(k->xbe_fd, raw, dst, n) : !nc_disc_read(k->disc, k->xbe_file, raw, dst, n)) {
+    uint8_t *to = dst;
+#if defined(__aarch64__)
+    if (g_nc_grp > 1 && n && !(to = malloc(n))) {
+        return NC_STATUS_NO_MEMORY;     /* (large host pages: read here, copied in, xbe_load.c xbe_read) */
+    }
+#endif
+    const bool ok = k->xbe_fd >= 0 ? nc_xbe_host_read(k->xbe_fd, raw, to, n) : nc_disc_read(k->disc, k->xbe_file, raw, to, n);
+#if defined(__aarch64__)
+    if (to != dst) {
+        if (ok) {
+            memcpy(dst, to, n);
+        }
+        free(to);
+    }
+#endif
+    if (!ok) {
         return 0xC000009Cu; /* STATUS_DEVICE_DATA_ERROR */
     }
     nc_kernel_section_fixups(k, va, vsize, section_name(k, s));
@@ -955,6 +986,8 @@ static uint64_t DbgBreakPoint(NcKernel *k, NcFrame *f, const uint32_t *a)
 /* ------------------------------------------------------------- HAL, AV */
 
 static uint32_t g_av_saved;
+static unsigned g_av_saved_logged;      /* AvGetSavedDataAddress's, the first 4 */
+static uint32_t g_tv_option_logged;     /* AvSendTVEncoderOption's, each option once (a bit each) */
 
 uint32_t nc_kernel_av_saved(void)
 {
@@ -968,8 +1001,7 @@ void nc_kernel_av_saved_set(uint32_t va)
 
 static uint64_t AvGetSavedDataAddress(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    static unsigned s_logged;
-    if (s_logged++ < 4) {
+    if (g_av_saved_logged++ < 4) {
         nc_log("xbased-native", "AvGetSavedDataAddress: %08x", g_av_saved);
     }
     return g_av_saved;
@@ -983,6 +1015,7 @@ static uint64_t AvSetSavedDataAddress(NcKernel *k, NcFrame *f, const uint32_t *a
 }
 
 #define AV_QUERY_AV_CAPABILITIES 6u
+#define AV_OPTION_BLANK_SCREEN   9u
 #define AV_STANDARD_MASK         0x00000F00u
 #define AV_REFRESH_MASK          0x00C00000u
 
@@ -1030,10 +1063,12 @@ static uint64_t AvSendTVEncoderOption(NcKernel *k, NcFrame *f, const uint32_t *a
         r = av_pack_caps() | (nc_rd32(e + 0x58) & (AV_STANDARD_MASK | AV_REFRESH_MASK)) |
             (nc_rd32(e + 0x94) & ~(AV_STANDARD_MASK | 0xFFu));
     }
-    static uint32_t s_logged;
-    if (!(s_logged & (1u << (a[1] & 31)))) {
-        s_logged |= 1u << (a[1] & 31);
+    if (!(g_tv_option_logged & (1u << (a[1] & 31)))) {
+        g_tv_option_logged |= 1u << (a[1] & 31);
         nc_log("xbased-native", "av: TV encoder option %u param %08x -> %08x", a[1], a[2], r);
+    }
+    if (a[1] == AV_OPTION_BLANK_SCREEN) {
+        nc_dev_nv2a_display_blank(a[2] != 0);
     }
     if (a[3]) {
         nc_vm_wr32(k->vm, a[3], r);
@@ -1129,6 +1164,9 @@ void nc_kernel_av_title_scan(NcKernel *k, NcFrame *f)
 static uint64_t AvSetDisplayMode(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     nc_log("xbased-native", "av: display mode %08x format %08x pitch %u fb %08x", a[2], a[3], a[4], a[5]);
+    /* a mode set turns the output on, blanked or not (D3D turns it on right
+     * after the call anyway) */
+    nc_dev_nv2a_display_blank(false);
     if (a[2]) {
         /* AV mode bit 30: the 50 Hz modes (PAL 576-line timings, as
          * 0x58030314 is); the 480-line, 480p and HD modes are 60 Hz. A VGA
@@ -1185,9 +1223,30 @@ static uint64_t PhyInitialize(NcKernel *k, NcFrame *f, const uint32_t *a)
 
 static uint32_t data_va(NcKernel *k, const char *name);
 
-void nc_kernel_relaunch_file(char *out, size_t n)
+/* The relaunch's launch data page for the boot after it, and whether a
+ * Chihiro's test mode goes on in the program it names: kept in the process
+ * over nc_kernel_end (as the console's RAM keeps the page over its quick
+ * reboot), taken by that boot (nc_kernel_relaunch_take), dropped by an end
+ * that wasn't a relaunch. */
+static struct {
+    bool have, test_run;
+    uint8_t page[NC_LAUNCH_PAGE];
+} g_handoff;
+
+bool nc_kernel_relaunch_take(uint8_t page[NC_LAUNCH_PAGE], bool *test_run)
 {
-    snprintf(out, n, "%s/../relaunch.bin", nc_io_hdd_root());
+    if (!g_handoff.have) {
+        return false;
+    }
+    memcpy(page, g_handoff.page, NC_LAUNCH_PAGE);
+    *test_run = g_handoff.test_run;
+    nc_ex_handoff_drop();
+    return true;
+}
+
+void nc_ex_handoff_drop(void)
+{
+    memset(&g_handoff, 0, sizeof(g_handoff));
 }
 
 /* LAUNCH_DATA_PAGE: Header { LaunchDataType, TitleId, szLaunchPath[520], Flags },
@@ -1348,20 +1407,11 @@ static bool chihiro_next(NcKernel *k, NcFrame *f, uint32_t routine, uint32_t pag
     }
     const bool in_test = chihiro_in_test(k);
     const char *to = !in_test && id->test[0] && nc_jvs_test_pressed() ? id->test : id->exe;
-    static uint8_t pg[NC_LAUNCH_PAGE];
-    memset(pg, 0, sizeof(pg));
-    snprintf((char *)pg + LAUNCH_PATH_OFF, LAUNCH_PATH_LEN, "\\Device\\CdRom0%s%s", to[0] == '\\' ? "" : "\\", to);
-    char path[512];
-    nc_kernel_relaunch_file(path, sizeof(path));
-    FILE *fp = fopen(path, "wb");
-    const bool ok = fp && fwrite(pg, 1, NC_LAUNCH_PAGE, fp) == NC_LAUNCH_PAGE && fputc(to == id->test, fp) != EOF;
-    if (fp) {
-        fclose(fp);
-    }
-    if (!ok) {
-        nc_log("xbased-native", "relaunch: can't write %s", path);
-        return false;
-    }
+    memset(g_handoff.page, 0, sizeof(g_handoff.page));
+    snprintf((char *)g_handoff.page + LAUNCH_PATH_OFF, LAUNCH_PATH_LEN, "\\Device\\CdRom0%s%s",
+             to[0] == '\\' ? "" : "\\", to);
+    g_handoff.test_run = to == id->test;
+    g_handoff.have = true;
     k->relaunch = true;
     if (page) {
         nc_mm_keep_drop(page);
@@ -1373,12 +1423,12 @@ static bool chihiro_next(NcKernel *k, NcFrame *f, uint32_t routine, uint32_t pag
 
 /* HalReturnToFirmware(Routine): 2 (ReturnFirmwareQuickReboot) with a launch
  * data page is XLaunchNewImage. The core can't reboot in place (its state
- * lives for one run), so the page goes to a file and the front end starts
- * the core again, which boots the XBE the page names: on the
+ * lives for one run), so the page is handed over (g_handoff) and the front
+ * end starts the core again, which boots the XBE the page names: on the
  * disc, on the hard disk (when it's there), or the dashboard a title asked
  * a page of (dashboard_page). */
 /* The launch data page names an XBE to boot (another of the disc's, one on the hard disk, or the dashboard for one
- * of its pages): it goes to the relaunch file and the core stops to boot it; true when it did */
+ * of its pages): it is handed over (g_handoff) and the core stops to boot it; true when it did */
 static bool relaunch_page(NcKernel *k, NcFrame *f, uint32_t page)
 {
     char xbe[LAUNCH_PATH_LEN] = "", host[512];
@@ -1404,24 +1454,15 @@ static bool relaunch_page(NcKernel *k, NcFrame *f, uint32_t page)
               (!strncasecmp(xbe, "\\Device\\CdRom0", 14) || nc_io_host_file(xbe, host, sizeof(host))));
     }
     if (go) {
-        char path[512];
-        nc_kernel_relaunch_file(path, sizeof(path));
-        FILE *fp = fopen(path, "wb");
-        /* a Chihiro's test mode goes on in the program it chains to: a
-         * byte after the page says so (core.c) */
-        const bool ok = fp && fwrite(nc_vm_host(k->vm, page), 1, NC_LAUNCH_PAGE, fp) == NC_LAUNCH_PAGE &&
-                        (!nc_chihiro_on() || fputc(chihiro_in_test(k), fp) != EOF);
-        if (fp) {
-            fclose(fp);
-        }
-        if (ok) {
-            k->relaunch = true;
-            nc_mm_keep_drop(page);              /* it goes in the relaunch file */
-            nc_mm_keep_save(k, g_av_saved);
-            nc_kernel_request_stop(k, f, "relaunch into %s (launch type %u)", xbe, nc_vm_rd32(k->vm, page));
-            return true;
-        }
-        nc_log("xbased-native", "relaunch: can't write %s", path);
+        memcpy(g_handoff.page, nc_vm_host(k->vm, page), NC_LAUNCH_PAGE);
+        /* a Chihiro's test mode goes on in the program it chains to (core.c) */
+        g_handoff.test_run = nc_chihiro_on() && chihiro_in_test(k);
+        g_handoff.have = true;
+        k->relaunch = true;
+        nc_mm_keep_drop(page);              /* it goes with the handed over page */
+        nc_mm_keep_save(k, g_av_saved);
+        nc_kernel_request_stop(k, f, "relaunch into %s (launch type %u)", xbe, nc_vm_rd32(k->vm, page));
+        return true;
     }
     return false;
 }
@@ -1431,24 +1472,13 @@ static bool relaunch_page(NcKernel *k, NcFrame *f, uint32_t page)
  * the disc. Without a disc, the dashboard closes as before. */
 static bool dashboard_starts_disc(NcKernel *k, NcFrame *f)
 {
-    char path[512];
     if (strcasecmp(k->image_path, NC_DASHBOARD_PATH) || !k->disc || k->disc->fd < 0) {
         return false;
     }
-    static uint8_t page[NC_LAUNCH_PAGE];
-    memset(page, 0, sizeof(page));
-    nc_wr32(page, 0xFFFFFFFFu);
-    snprintf((char *)page + LAUNCH_PATH_OFF, LAUNCH_PATH_LEN, "%s", "\\Device\\CdRom0;default.xbe");
-    nc_kernel_relaunch_file(path, sizeof(path));
-    FILE *fp = fopen(path, "wb");
-    const bool ok = fp && fwrite(page, 1, sizeof(page), fp) == sizeof(page);
-    if (fp) {
-        fclose(fp);
-    }
-    if (!ok) {
-        nc_log("xbased-native", "relaunch: can't write %s", path);
-        return false;
-    }
+    nc_ex_handoff_drop();
+    nc_wr32(g_handoff.page, 0xFFFFFFFFu);
+    snprintf((char *)g_handoff.page + LAUNCH_PATH_OFF, LAUNCH_PATH_LEN, "%s", "\\Device\\CdRom0;default.xbe");
+    g_handoff.have = true;
     k->relaunch = true;
     nc_mm_keep_save(k, g_av_saved);
     nc_kernel_request_stop(k, f, "the dashboard starts the disc");
@@ -1498,14 +1528,15 @@ static uint64_t HalInitiateShutdown(NcKernel *k, NcFrame *f, const uint32_t *a)
 }
 
 /* HalReadSMBusValue(Address, Command, ReadWord, DataValue): SMC version, tray, AV pack. */
+static unsigned g_smc_version_idx;      /* the SMC's version string, read a byte at a time */
+
 static uint64_t HalReadSMBusValue(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     static const char version[3] = {'P', '0', '1'};
-    static unsigned version_idx;
     uint32_t v = 0;
     if ((a[0] & 0xFE) == 0x20) {
         switch (a[1]) {
-        case 0x01: v = (uint8_t)version[version_idx++ % 3]; break;
+        case 0x01: v = (uint8_t)version[g_smc_version_idx++ % 3]; break;
         case 0x03: v = k->disc && k->disc->fd >= 0 ? 0x60 : 0x40; break; /* tray closed, media present or not */
         case 0x04: v = av_pack_smc(); break; /* the AV pack, as the TV encoder reports it */
         default: break;
@@ -1605,7 +1636,11 @@ static uint64_t KeStallExecutionProcessor(NcKernel *k, NcFrame *f, const uint32_
             const struct timespec nap = {0, (long)(until - now - 200000u)};
             nanosleep(&nap, NULL);      /* the long ones mostly asleep: the host's other threads run */
         } else {
+#if defined(__aarch64__)
+            __asm__ volatile("yield");
+#else
             __builtin_ia32_pause();
+#endif
         }
     }
     nc_ke_time_stale();                 /* the call's cached time is past */
@@ -1794,6 +1829,35 @@ void nc_kernel_set_hd_key(NcKernel *k)
         nc_wr16(p + 2, (uint16_t)k_disk[i].len);
         nc_wr32(p + 4, s + 8);
         memcpy(p + 8, text, k_disk[i].len);
+    }
+}
+
+void nc_ex_end(bool relaunch)
+{
+    /* the EEPROM read again from its file by the next run, with that run's
+     * settings over it (the app gives them again before it boots) */
+    memset(g_eeprom, 0, sizeof(g_eeprom));
+    memset(g_eeprom_disk, 0, sizeof(g_eeprom_disk));
+    g_eeprom_ready = false;
+    memset(g_sec, 0, sizeof(g_sec));
+    g_sec_plain = false;
+    g_sec_key = 0;
+    g_video_flags = -1;
+    g_av_pack = NC_AV_PACK_HDTV;
+    g_language = 0;
+    g_language_fixed = false;
+    g_audio_surround = false;
+    g_pal60 = true;
+    g_tz_minutes = 0;
+    g_tz_given = false;
+    g_nv_no_sections = -1;
+    g_av_saved = 0;                 /* the next boot's from the handoff (nc_mm_keep_restore) */
+    g_av_saved_logged = 0;
+    g_tv_option_logged = 0;
+    g_smc_version_idx = 0;
+    g_fsc_pages = 16;
+    if (!relaunch) {
+        nc_ex_handoff_drop();
     }
 }
 

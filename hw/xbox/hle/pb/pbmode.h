@@ -18,6 +18,8 @@
  * model hands its push buffer to the HLE from now on). */
 void hle_pb_start(void);
 void hle_pb_stop(void);
+/* The run's end, after hle_pb_stop: every static of the mode reset */
+void hle_pb_end(void);
 bool hle_pb_active(void);
 /* The host: the guest wrote channel 0's DMA_PUT (any thread). */
 void hle_pb_kick(void);
@@ -63,6 +65,9 @@ uint32_t hle_pb_display_mode_get(uint32_t *pitch, uint32_t *xfmt, unsigned *hz, 
  * the display scans out; one a title draws with the CPU, having no GPU
  * device, is shown (hle_pbd_cpu_display). */
 void hle_pb_display_fb(uint32_t pa);
+/* AvSendTVEncoderOption's AV_OPTION_BLANK_SCREEN (any thread): the output
+ * black while on, whatever the display scans out (hle_pbd_blank). */
+void hle_pb_display_blank(bool on);
 /* The vblank thread, each vblank: when the title hasn't flipped for a while,
  * the decode thread looks whether the CPU changed the frame on screen
  * (hle_pbd_scanout). */

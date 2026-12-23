@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- the dev app's own (build type dev: xbased dev, com.crazyriddler.xbased.dev):
+     its host for the dev tools on the network, never in a release -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application>
+        <service android:name=".XbasedDevHost"
+            android:process=":devhost"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="xbased's dev tools on the local network (the dev app only)" />
+        </service>
+
+        <provider android:name=".XbasedDevStart"
+            android:authorities="${applicationId}.devstart"
+            android:exported="false" />
+    </application>
+</manifest>

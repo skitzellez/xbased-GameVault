@@ -33,9 +33,9 @@ enum { IM_MODE_NORMAL, IM_MODE_TOGGLE, IM_MODE_HOLD, IM_MODE_COUNT };
 #define IM_MODES (IM_DRIGHT + 1)
 
 /* (IM_HK_TURBO_TOGGLE: fast forward on until pressed again, #404; IM_HK_FPS:
- * the frame rate's counter on or off, #468; IM_HK_TEST, IM_HK_SERVICE: an
- * arcade cabinet's Test and Service buttons, held while held, for the test
- * menus' long runs of presses) */
+ * the frame rate's counter's next level, then off, #468 #787; IM_HK_TEST,
+ * IM_HK_SERVICE: an arcade cabinet's Test and Service buttons, held while
+ * held, for the test menus' long runs of presses) */
 enum { IM_HK_MENU, IM_HK_SAVE, IM_HK_LOAD, IM_HK_TURBO, IM_HK_TURBO_TOGGLE, IM_HK_PAUSE, IM_HK_SHOT, IM_HK_FULL,
        IM_HK_FPS, IM_HK_TEST, IM_HK_SERVICE, IM_HOTKEYS };
 
@@ -50,15 +50,18 @@ const char *im_input_label(int i);
 enum UiStr im_hotkey_label(int h);
 
 /* dashboard: names and edits */
-void im_binding_name(const Config *c, int player, int input, char *out, size_t n);
-/* The same apart: the key's name ("-" none) and the controller's element's
- * ("-" none); and the element itself (0 none, 1 + button, 1000 + axis * 2 +
+/* An input's key's name ("-" none) and its controller's element's ("-"
+ * none); and the element itself (0 none, 1 + button, 1000 + axis * 2 +
  * negative), the Duke's picture's (dash_pad.c, #455) */
 void im_binding_parts(const Config *c, int player, int input, char *key, size_t kn, char *pad, size_t pn);
 int im_binding_pad(const Config *c, int player, int input);
 void im_bind_key(Config *c, int player, int input, SDL_Keycode k);
 void im_bind_button(Config *c, int player, int input, int button);
 void im_bind_axis(Config *c, int player, int input, int signed_axis);   /* (axis + 1) * sign */
+/* a second element of the controller's for the input, the first one kept
+ * (either one presses it: a button and a back paddle, #760) */
+void im_bind_button2(Config *c, int player, int input, int button);
+void im_bind_axis2(Config *c, int player, int input, int signed_axis);
 void im_unbind(Config *c, int player, int input);
 /* a button's mode (IM_MODE_*), and the next one in turn (delta +1 or -1)
  * after the one shown, in c (shown: the controls as they are, a game's own
@@ -66,15 +69,25 @@ void im_unbind(Config *c, int player, int input);
 int im_mode(const Config *c, int player, int input);
 void im_cycle_mode(Config *c, const Config *shown, int player, int input, int delta);
 void im_clear_map(Config *c, int player);
-void im_copy_map(Config *to, const Config *from, int player);
 void im_device_name(const Config *c, int player, char *out, size_t n);
 void im_cycle_device(Config *c, int player, int delta);
 /* A player's device as the settings have it: IM_DEV_NONE, IM_DEV_KEYBOARD,
- * 0 auto, k the k-th gamepad, IM_DEV_WHEEL + k the k-th wheel */
+ * IM_DEV_TOUCH (Android: the touch screen's controller), 0 auto, k the k-th
+ * gamepad, IM_DEV_WHEEL + k the k-th wheel */
+#define IM_DEV_TOUCH (-3)
 #define IM_DEV_NONE (-2)
 #define IM_DEV_KEYBOARD (-1)
 #define IM_DEV_WHEEL 100
+/* Android: a controller whose L2 and R2 are keys (no trigger axes) gets
+ * them as the triggers, before it's opened as a gamepad (#829). Nothing
+ * elsewhere. */
+void im_digital_triggers(SDL_JoystickID id);
 int im_device(const Config *c, int player);
+/* The player the touch screen's controller plays, -1 none: the first set to
+ * it, or on auto player 1 while no controller is connected (Android; -1
+ * elsewhere). From the devices as resolved, or from the settings. */
+int im_touch_player_of(const int device[4]);
+int im_touch_player(const Config *global, const Config *game);
 /* A game's own device for a player ("pad.p1" in its settings, "auto" one
  * too), the global one's when it has none; and the game's in turn, none of
  * its own (the global one) before the first */
@@ -172,16 +185,31 @@ void im_set_hotkey(Config *c, int h, SDL_Keycode k, SDL_Keymod mod);
 bool im_clear_hotkey(Config *c, int h);
 
 /* A shortcut's controller combination: none, the Guide button alone (a tap),
- * Guide with another button, the touchpad, Share (buttons the Xbox
- * controller hasn't: no game can mean them), or Back with another button
- * for controllers without a Guide button (the game sees Back pressed, not
- * the button with it) (hkpad.<shortcut>). */
+ * Guide with another button, the touchpad, Share, a back paddle or another
+ * extra button alone (buttons the Xbox controller hasn't: no game can mean
+ * them; a handheld's own, as a Retroid's M1 and M2, outside SDL's mapping:
+ * by their number, #813), or Back with another button for controllers
+ * without a Guide button (the game sees Back pressed, not the button with
+ * it) (hkpad.<shortcut>). */
 enum { IM_HKP_NONE, IM_HKP_GUIDE, IM_HKP_TOUCHPAD, IM_HKP_SHARE, IM_HKP_WITH,
-       IM_HKP_BACK_WITH = IM_HKP_WITH + 64 };   /* IM_HKP_WITH / IM_HKP_BACK_WITH + SDL button */
+       IM_HKP_BACK_WITH = IM_HKP_WITH + 64,     /* IM_HKP_WITH / IM_HKP_BACK_WITH + SDL button */
+       IM_HKP_ALONE = IM_HKP_BACK_WITH + 64,    /* + SDL button: a paddle, MISC2-6 */
+       IM_HKP_RAW = IM_HKP_ALONE + 64 };        /* + the joystick's button: one SDL's mapping hasn't */
 int im_hkpad_count(void);                   /* the choices, for the settings' row */
 const char *im_hkpad_value(int i);          /* "none", "guide", "guide+a", ... */
 const char *im_hkpad_label(int i);          /* "Guide + A" */
 const char *im_hkpad_default(int h);
+/* the setting a shortcut's controller combination is kept in (hkpad.<name>) */
+void im_hkpad_key(int h, char *out, size_t n);
+/* a value's label ("button17": "Button 17"), one the list hasn't too */
+void im_hkpad_label_of(const char *v, char *out, size_t n);
+/* the value of a code (the button pressed for it), "" if none */
+void im_hkpad_value_of(int code, char *out, size_t n);
+/* a gamepad button the game never has (alone it can be a shortcut) */
+bool im_hkp_alone(int sdl_button);
+/* a joystick's button that its gamepad mapping doesn't use (a handheld's
+ * extra buttons on Android, #813): its number, else -1 */
+int im_pad_extra_button(SDL_JoystickID id, int raw);
 
 /* The mouse's buttons, bound in a key's place ("Mouse Left"): this flag
  * and SDL's button (SDL_BUTTON_LEFT..X2); no key's code has it. */
@@ -194,11 +222,16 @@ const char *im_hkpad_default(int h);
  * reports by position into the one it stands for, and back. */
 void im_set_face(const Config *global);
 int im_face(int button);
+/* An original Xbox pad's white or black on Linux's xpad driver (raw
+ * joystick buttons SDL's gamepad mapping leaves out): the shoulder button
+ * it stands for in the menus, white LB and black RB (#793). -1: not one. */
+int im_duke_bw_shoulder(SDL_JoystickID id, int raw);
 
 /* the game: the mapping resolved (the game's file over the global one) */
 typedef struct ImMap {
     SDL_Keycode key[4][IM_INPUTS];
     int pad[4][IM_INPUTS];      /* 0 none; 1 + button; 1000 + axis * 2 + (negative) */
+    int pad2[4][IM_INPUTS];     /* a second one, the same way (#760) */
     int device[4];              /* im_device's */
     int kind[4];                /* IM_KIND_*: the game's choice (auto: none, im_kind_of) */
     int kind_global[4];         /* and the global one */
@@ -224,6 +257,8 @@ typedef struct ImMap {
     float stick_antidz[2];      /* the least a stick out of its dead zone gives, 0..1 */
     float stick_range[2];       /* the output's scale, 1 = the stick's own */
     bool stick_round[2];        /* shape "round": the stick's circle kept, not the Duke's square */
+    bool curve_on[2];           /* a response curve other than linear (#356) */
+    float curve[2][4];          /* ... the output at 20, 40, 60 and 80 % of the travel, 0..1 */
     uint8_t linvert, rinvert;   /* stick.linvert, stick.rinvert: the axes turned over, 1 X, 2 Y */
     float trigger_dz;           /* trigger.deadzone: travel ignored at the start, 0..1 */
     float trigger_full;         /* trigger.full: the travel that is already a full press */
@@ -238,14 +273,19 @@ typedef struct ImMap {
     int mouse_stick;
     float mouse_sens;
     int gun_sight;          /* gun.sight: the light guns' sights drawn, 2 all, 1 those aimed with a stick or keys, 0 none */
+    bool gun_point;         /* gun.aim=point: a stick's push is where the sight is, the middle at rest (#771) */
 } ImMap;
 void im_resolve(ImMap *m, const Config *global, const Config *game);
 
 /* The sticks' settings, each stick its own (#404): stick.ldeadzone,
  * stick.lantidz, stick.lrange and stick.lshape for the left one, the same
  * with "r" for the right one. The keys of before, without a side
- * (deadzone, stick.antidz, stick.range, stick.shape), set both sticks. */
-enum { IM_SK_DEADZONE, IM_SK_ANTIDZ, IM_SK_RANGE, IM_SK_SHAPE, IM_SK_COUNT };
+ * (deadzone, stick.antidz, stick.range, stick.shape), set both sticks.
+ * The response curve (#356): stick.lcurve linear, relaxed, aggressive,
+ * strong or custom, custom's points stick.lcp1-4 (the output in % at 20,
+ * 40, 60 and 80 % of the travel). */
+enum { IM_SK_DEADZONE, IM_SK_ANTIDZ, IM_SK_RANGE, IM_SK_SHAPE, IM_SK_CURVE, IM_SK_CP1, IM_SK_CP2, IM_SK_CP3,
+       IM_SK_CP4, IM_SK_COUNT };
 const char *im_stick_key(int stick, int what);
 /* A stick's setting as it applies: the game's own (its side's key, else the
  * one for both sticks), else the global one the same way; NULL when none
@@ -254,9 +294,16 @@ const char *im_stick_value(const Config *game, const Config *global, int stick, 
 /* A file's keys for both sticks turned into each side's (a side already
  * set keeps its value), so the two can be set apart; true when it changed. */
 bool im_stick_split(Config *c);
+/* A stick's response curve as it applies (game may be NULL): its four
+ * points (0..1) in out; false when it's linear. */
+bool im_stick_curve(const Config *game, const Config *global, int stick, float out[4]);
 /* A stick's position (x, y: -1..1, up positive) as the title gets it,
  * -1..1 on each axis: the dead zone, the shape and the range applied. */
 void im_stick(float x, float y, float deadzone, float antidz, float range, bool round, float *ox, float *oy);
+/* ... with a response curve (its four points, NULL linear) between the dead
+ * zone and the anti dead zone */
+void im_stick_c(float x, float y, float deadzone, float antidz, float range, bool round, const float *curve,
+                float *ox, float *oy);
 /* A trigger's travel (0..1) as the title gets it, 0..1: nothing up to the
  * dead zone, full from full on, in proportion between. */
 float im_trigger(float a, float deadzone, float full);

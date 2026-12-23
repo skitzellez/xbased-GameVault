@@ -933,3 +933,11 @@ void nc_cache_gc(const char *state_path)
         nc_log("xbased-native-state", "cache: %u copies no state uses removed (%.1f MiB)", removed, freed / 1048576.0);
     }
 }
+
+void nc_cache_end(void)
+{
+    free(g_idx);
+    g_idx = NULL;
+    g_nidx = 0;
+    g_capidx = 0;
+}

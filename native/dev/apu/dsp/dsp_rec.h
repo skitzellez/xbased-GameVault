@@ -1,6 +1,7 @@
 /*
  * xbased native core — the GP's DSP56300 program compiled to x86-64
- * (dsp_rec.cpp), word for word what the interpreter (dsp_cpu.c) does.
+ * (dsp_rec.cpp) or AArch64 (dsp_rec_a64.cpp), word for word what the
+ * interpreter (dsp_cpu.c) does.
  */
 #ifndef DSP_REC_H
 #define DSP_REC_H
@@ -23,6 +24,8 @@ bool dsp_rec_ready(DSPState *dsp);
 /* its executable memory there (dsp_rec.cpp) */
 bool dsp_rec_available(DSPState *dsp);
 void dsp_rec_destroy(DSPState *dsp);
+/* the run ended: the settings read from the environment, read again */
+void dsp_rec_end_run(void);
 /* dev: the counters, logged once a second (XBASED_APU_STATS) */
 void dsp_rec_frame_stats(DSPState *dsp);
 /* random programs on both, compared word for word: the differences found

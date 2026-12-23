@@ -22,12 +22,15 @@ typedef struct Config {
 } Config;
 
 void cfg_load(Config *c, const char *path);
-/* A settings file opened to be read ("rb"). On Windows one another process
- * is putting in place (its cfg_save) refuses to open for that moment: tried
- * again, not taken as missing (missing, the defaults were read, and saved
- * over the user's settings later, #601). */
+/* A settings file opened to be read ("rb"). On Windows one another program
+ * is putting in place (another xbased's cfg_save, an editor's) refuses to
+ * open for that moment: tried again, not taken as missing (missing, the
+ * defaults were read, and saved over the user's settings later, #601). */
 FILE *cfg_open(const char *path);
 bool cfg_save(const Config *c);
+/* What an option does, as cfg_save notes it above its line (config_doc.c,
+ * #794): its name in the settings and its values. NULL: none known. */
+const char *cfg_doc(const char *key);
 /* The file written by something else (a text editor, a game) since this
  * process last read or wrote it. */
 bool cfg_changed_outside(const Config *c);
@@ -60,6 +63,10 @@ void cfg_game_path(const char *key, char *out, size_t n);
 /* Every games/<key>.ini moved to settings/ at once (the dashboard's start),
  * so the games folder holds games only. The files moved. */
 int cfg_game_settings_move(void);
+/* The debug options on (#794) in xbased.ini and the games' own files, as
+ * "xbased.ini: debug.nocache=1, debug.gamma=0 · settings/<key>.ini: debug.caps=-bc"
+ * in out; how many. */
+int cfg_debug_scan(char *out, size_t n);
 #ifdef XBASED_UWP
 /* Makes the folder dir if it is not there, once a run: the same folder asked
  * again later is not looked at (it was made, or was there: on the Xbox each
@@ -67,8 +74,7 @@ int cfg_game_settings_move(void);
 bool cfg_make_dir(const char *dir);
 #endif
 /* The global settings' file: xbased.ini in the data folder, or the one the
- * command line named (-c, --config: XBASED_CONFIG, which the game's process
- * and the runs after it inherit). */
+ * command line named (-c, --config) or XBASED_CONFIG names. */
 const char *cfg_global_path(void);
 /* The hard disk's cache partitions (X, Y and Z: Partition3 to 5 and their
  * heads, raw-partition3 to 5.bin) emptied, as a console's cache cleared:
@@ -80,10 +86,11 @@ const char *cfg_exe_dir(void);
 /* Runs a helper program (curl, tar) to its end, with no window of its own
  * (a console's, on Windows); true when it exits with 0. */
 bool cfg_run(const char *const *args);
-#ifdef XBASED_UWP
+#if defined(XBASED_UWP) || defined(__ANDROID__)
 /* url's body into the file to (true for an HTTP 2xx answer within max_s
  * seconds, redirects followed): the system's HTTP (an app on the Xbox
- * starts no programs, curl among them). accept: an Accept header, or NULL. */
+ * starts no programs, curl among them; Android has no curl). accept: an
+ * Accept header, or NULL. */
 bool cfg_fetch(const char *url, const char *to, int max_s, const char *accept);
 #endif
 

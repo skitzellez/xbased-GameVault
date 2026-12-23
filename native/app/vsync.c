@@ -171,6 +171,40 @@ static void *vsync_thread(void *arg)
     }
     return NULL;
 }
+#elif defined(__ANDROID__)
+/* Android: the display's vsyncs from the system's Choreographer. Running
+ * free at 59.94 Hz beside a 60 or 120 Hz panel, the vblank drifted through
+ * its refreshes, and every 16 s two frames fell in one and the next had
+ * none; VK_KHR_present_wait, which gives them to Linux, few phones have. */
+#include <android/choreographer.h>
+#include <android/looper.h>
+
+static void on_frame(int64_t frame_ns, void *data)
+{
+    nc_dev_nv2a_display_vsync((uint64_t)frame_ns);
+    if (nc_paused()) {
+        /* the emulation paused: a look now and then, not each vsync */
+        AChoreographer_postFrameCallbackDelayed64(AChoreographer_getInstance(), on_frame, data, 200);
+        return;
+    }
+    AChoreographer_postFrameCallback64(AChoreographer_getInstance(), on_frame, data);
+}
+
+static void *vsync_thread(void *arg)
+{
+    ALooper_prepare(0);
+    AChoreographer *c = AChoreographer_getInstance();
+    if (!c) {
+        nc_log("xbased-app", "vsync: no Choreographer; the vblank runs free");
+        return NULL;
+    }
+    nc_log("xbased-app", "vsync: the display's, from the Choreographer");
+    AChoreographer_postFrameCallback64(c, on_frame, NULL);
+    for (;;) {
+        ALooper_pollOnce(-1, NULL, NULL, NULL);
+    }
+    return NULL;
+}
 #else
 /* Linux: no compositor's vblanks to wait for here; the presenter hands on
  * the display's from its presents' completions where the driver has them

@@ -2,6 +2,7 @@
  * xbased native core — the debug switches (props.h).
  */
 #include "native/core/props.h"
+#include "native/core/devenv.h"
 
 #include <ctype.h>
 #include <pthread.h>
@@ -22,10 +23,12 @@
 #define PROPS_FILE_MAX (64 * 1024)
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+#if NC_DEV_BUILD
 static char *g_text;                /* props.ini's text, lines NUL-separated */
 static size_t g_len;
 static uint64_t g_stamp;            /* its modification time */
 static uint64_t g_checked_ms;       /* when it was last looked at */
+#endif
 
 /* values set while running (fast forward's debug.xbased.uncap), over the file's */
 static struct {
@@ -33,6 +36,7 @@ static struct {
     char value[NC_PROP_VALUE_MAX];
 } g_set[PROPS_MAX_SET];
 
+#if NC_DEV_BUILD
 static void props_path(char *out, size_t n)
 {
 #ifdef _WIN32
@@ -119,6 +123,7 @@ static void props_refresh(void)
     g_len = n;
     g_stamp = stamp;
 }
+#endif
 
 void nc_prop_set(const char *name, const char *value)
 {
@@ -140,6 +145,7 @@ void nc_prop_set(const char *name, const char *value)
     pthread_mutex_unlock(&g_lock);
 }
 
+#if NC_DEV_BUILD
 /* name's line in the file (the lock held): its value in value, its length; -1 if none. */
 static int props_file_get(const char *name, char *value)
 {
@@ -174,6 +180,7 @@ static int props_file_get(const char *name, char *value)
     }
     return -1;
 }
+#endif
 
 int nc_prop_get(const char *name, char *value)
 {
@@ -186,6 +193,10 @@ int nc_prop_get(const char *name, char *value)
             return (int)strlen(value);
         }
     }
+#if !NC_DEV_BUILD
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+#else
     props_refresh();
     const int got = props_file_get(name, value);
     pthread_mutex_unlock(&g_lock);
@@ -205,4 +216,19 @@ int nc_prop_get(const char *name, char *value)
     }
     snprintf(value, NC_PROP_VALUE_MAX, "%s", e);
     return (int)strlen(value);
+#endif
+}
+
+void nc_props_reset(void)
+{
+    pthread_mutex_lock(&g_lock);
+    memset(g_set, 0, sizeof(g_set));
+#if NC_DEV_BUILD
+    free(g_text);
+    g_text = NULL;
+    g_len = 0;
+    g_stamp = 0;
+    g_checked_ms = 0;
+#endif
+    pthread_mutex_unlock(&g_lock);
 }

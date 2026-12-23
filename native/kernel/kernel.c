@@ -4,6 +4,7 @@
 #include "native/kernel/kernel.h"
 #include "native/state/save.h"
 #include "native/dev/dev.h"
+#include "native/core/devenv.h"
 #include "native/core/mmio.h"
 #include "native/core/mods.h"
 #include "native/core/irq.h"
@@ -365,7 +366,7 @@ static void install_fast_paths(NcKernel *k, uint8_t *km)
                 {"RtlMoveMemory", move_mem, sizeof(move_mem)},
                 {"RtlCompareMemory", cmp_mem, sizeof(cmp_mem)}};
     k->code_next = NC_KERNEL_VA + K_FAST;
-    if (getenv("NC_NO_FAST")) { /* dev switch: every call enters the kernel */
+    if (nc_devenv("NC_NO_FAST")) { /* dev switch: every call enters the kernel */
         return;
     }
     uint32_t off = K_FAST;
@@ -674,6 +675,50 @@ void nc_kernel_request_stop(NcKernel *k, NcFrame *f, const char *fmt, ...)
     k->stop = true;
 }
 
+/* A stop the host asked for (nc_kernel_stop_guest), from any thread: 0 none,
+ * 1 its reason being written, 2 asked. Not in NcKernel, which
+ * nc_kernel_init clears: a stop may be asked while the run boots, and the
+ * guest's CPU takes it at its first kernel entry. */
+static int g_host_stop;
+static char g_host_stop_why[sizeof(((NcKernel *)0)->stop_reason)];
+
+static bool host_stop_asked(void)
+{
+    return __atomic_load_n(&g_host_stop, __ATOMIC_ACQUIRE) == 2;
+}
+
+void nc_kernel_stop_guest(NcKernel *k, const char *why)
+{
+    int none = 0;
+    if (__atomic_compare_exchange_n(&g_host_stop, &none, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        snprintf(g_host_stop_why, sizeof(g_host_stop_why), "%s", why && why[0] ? why : "stopped by the host");
+        __atomic_store_n(&g_host_stop, 2, __ATOMIC_SEQ_CST);
+    }
+    /* The guest's CPU out of wherever it is: translated code (an interrupt
+     * asked of it: the next block start exits to the kernel), an idle or
+     * spin-wait (the work posted ends the wait) or a pause (its wait woken
+     * for work, without resuming). Each after the flag is set: the entry
+     * that follows sees it. */
+    NcCpu *cpu = k ? __atomic_load_n(&k->cpu, __ATOMIC_ACQUIRE) : NULL;
+    if (cpu) {
+        nc_cpu_request_interrupt(cpu);
+    }
+    nc_irq_post_work();
+    nc_pause_kick();
+}
+
+bool nc_kernel_host_stop_take(NcKernel *k)
+{
+    if (!host_stop_asked()) {
+        return false;
+    }
+    if (!k->stop) {
+        snprintf(k->stop_reason, sizeof(k->stop_reason), "%s", g_host_stop_why);
+        k->stop = true;
+    }
+    return true;
+}
+
 /* The last kernel calls, for fault reports. */
 #define RECENT 16
 static struct {
@@ -686,18 +731,19 @@ static unsigned g_nrecent;
 
 /* Recorded before the call runs, so a fault inside it is reported with it. */
 static long g_trace_left = -1;
+/* NC_TRACE_KCALL_AT, read at the run's first event, and whether it is still to come */
+static const char *g_trace_at;
+static bool g_trace_armed = true;
 
 void nc_kernel_trace_trigger(const char *what)
 {
-    static const char *at;
-    static bool armed = true;
-    if (armed && !at) {
-        at = getenv("NC_TRACE_KCALL_AT");
-        armed = at != NULL;
+    if (g_trace_armed && !g_trace_at) {
+        g_trace_at = nc_devenv("NC_TRACE_KCALL_AT");
+        g_trace_armed = g_trace_at != NULL;
     }
-    if (armed && strstr(what, at)) {
-        armed = false;
-        const char *t = getenv("NC_TRACE_KCALL");
+    if (g_trace_armed && strstr(what, g_trace_at)) {
+        g_trace_armed = false;
+        const char *t = nc_devenv("NC_TRACE_KCALL");
         g_trace_left = t ? atol(t) : 2000;
         nc_log("xbased-ktrace", "trace starts at %s", what);
     }
@@ -722,15 +768,33 @@ void nc_kernel_frame_chain(NcKernel *k, NcFrame *f, char *buf, size_t len)
     }
 }
 
-/* Rates for the 5 s kernel statistics line (nc_kernel_stats_tick): in a
+/* Rates for the 5 s kernel statistics line (stats_tick): in a
  * build made to investigate (XBASED_DIAG) only. */
 #if XBASED_DIAG
 static uint32_t g_kcount[NC_KORDINAL_MAX];
-static uint64_t g_kcalls, g_sysops, g_sysop_kind[32];
+static uint64_t g_kcalls, g_sysops, g_sysop_kind[64];
 static void dump_int_samples(NcKernel *k);
+/* the statistics line's: what it had seen at the last line, NC_PEEK, the
+ * on-demand dump's and resume's last property values */
+static struct {
+    uint64_t last_ns;
+    uint64_t faults, mmio, apu, spin, commits, decommits, ticks, dirty, mmio_faults, grp_faults, grp_misfit;
+    bool peek_read, dump_seen;
+    const char *peek;
+    char dump_last[NC_PROP_VALUE_MAX], resume_last[NC_PROP_VALUE_MAX];
+} g_stats;
 #endif
 static uint64_t g_clock_ticks; /* the clock's interrupts for the time alone (clock_thread) */
 NcSchedStats g_nc_sched;
+
+/* The logs a run makes only a few of (each run logs as a fresh process did:
+ * nc_kernel_end): slow calls and entries (10 a second), pages a call found
+ * missing, failed calls, debug prints, the first IRETD to ring 3. */
+static struct {
+    uint64_t slow_window, entry_window;
+    unsigned slow, entry, page_missing, failed, prints;
+    bool ring3;
+} g_klogs;
 
 #if XBASED_DIAG
 /* debug: NC_PEEK="va:len,*va:len" logs guest memory with the stats line:
@@ -738,13 +802,11 @@ NcSchedStats g_nc_sched;
  * va and dumps what it points to. */
 static void peek(NcKernel *k)
 {
-    static const char *spec;
-    static bool read;
-    if (!read) {
-        read = true;
-        spec = getenv("NC_PEEK");
+    if (!g_stats.peek_read) {
+        g_stats.peek_read = true;
+        g_stats.peek = nc_devenv("NC_PEEK");
     }
-    for (const char *s = spec; s && *s;) {
+    for (const char *s = g_stats.peek; s && *s;) {
         const bool deref = *s == '*';
         char *end;
         uint32_t va = (uint32_t)strtoul(s + deref, &end, 16);
@@ -772,17 +834,16 @@ static void peek(NcKernel *k)
 
 static void stats_tick(NcKernel *k)
 {
-    static uint64_t last_ns;
     const uint64_t now = nc_ke_now_ns();
-    if (!last_ns) {
-        last_ns = now;
+    if (!g_stats.last_ns) {
+        g_stats.last_ns = now;
         return;
     }
-    if (now - last_ns < 5000000000ull) {
+    if (now - g_stats.last_ns < 5000000000ull) {
         return;
     }
-    const double s = (double)(now - last_ns) / 1e9;
-    last_ns = now;
+    const double s = (double)(now - g_stats.last_ns) / 1e9;
+    g_stats.last_ns = now;
     peek(k);
     char top[400], isr[256];
     int n = 0, m = 0;
@@ -809,25 +870,23 @@ static void stats_tick(NcKernel *k)
         n += snprintf(top + n, sizeof(top) - (size_t)n, " %s:%.0f", e ? e->name : "?", g_kcount[best] / s);
         g_kcount[best] = 0;
     }
-    static uint64_t faults_seen, mmio_seen, apu_seen, commits_seen, decommits_seen, ticks_seen;
     const uint64_t ticks = __atomic_load_n(&g_clock_ticks, __ATOMIC_RELAXED);
     const uint64_t mmio = nc_mmio_total();
     uint64_t held_out_ns, held_max_ns;
     const unsigned holds = nc_ke_held(&held_out_ns, &held_max_ns);  /* in the window, not per s */
     nc_log("xbased-native-stats",
-           "per s: kcalls %.0f sysops %.0f (int %.0f, of them ticks %.0f; hook %.0f) schedules %.0f switches %.0f idle %.0f "
-           "slices %.0f page faults %.0f mmio %.0f apu waits %.0f vm pages +%.0f -%.0f "
+           "per s: kcalls %.0f sysops %.0f (int %.0f, of them ticks %.0f; hook %.0f; spin %.0f, waited %.0f) schedules %.0f "
+           "switches %.0f idle %.0f slices %.0f page faults %.0f mmio %.0f apu waits %.0f vm pages +%.0f -%.0f "
            "isr%s | dpc max wait %.1f run %.1f ms, %llu over 8 ms | holds %u (longest %.1f ms), %.1f ms left out |%s",
-           g_kcalls / s, g_sysops / s, g_sysop_kind[NC_SYSOP_INTERRUPT] / s, (double)(ticks - ticks_seen) / s,
-           g_sysop_kind[NC_SYSOP_HOOK] / s,
+           g_kcalls / s, g_sysops / s, g_sysop_kind[NC_SYSOP_INTERRUPT] / s, (double)(ticks - g_stats.ticks) / s,
+           g_sysop_kind[NC_SYSOP_HOOK] / s, g_sysop_kind[NC_SYSOP_SPIN] / s, (double)(k->spin_waits - g_stats.spin) / s,
            g_nc_sched.schedules / s, g_nc_sched.switches / s, g_nc_sched.idles / s, g_nc_sched.slices / s,
-           (double)(k->page_faults - faults_seen) / s, (double)(mmio - mmio_seen) / s,
-           (double)(k->apu_spins - apu_seen) / s,
-           (double)(k->vm_commits - commits_seen) / s, (double)(k->vm_decommits - decommits_seen) / s, isr,
+           (double)(k->page_faults - g_stats.faults) / s, (double)(mmio - g_stats.mmio) / s,
+           (double)(k->apu_spins - g_stats.apu) / s,
+           (double)(k->vm_commits - g_stats.commits) / s, (double)(k->vm_decommits - g_stats.decommits) / s, isr,
            g_nc_sched.dpc_wait_max_ns / 1e6, g_nc_sched.dpc_run_max_ns / 1e6,
            (unsigned long long)g_nc_sched.dpc_slow, holds, held_max_ns / 1e6, held_out_ns / 1e6, top);
     {
-        static uint64_t di, mm;
         char ms[240];
         uint32_t fe[6], fn[6];
         const unsigned nf = nc_mmio_fault_top(fe, fn, 6);
@@ -848,16 +907,28 @@ static void stats_tick(NcKernel *k)
         const uint64_t ndi = __atomic_load_n(&g_nc_faults_dirty, __ATOMIC_RELAXED),
                        nmm = __atomic_load_n(&g_nc_faults_mmio, __ATOMIC_RELAXED);
         nc_log("xbased-native-stats", "host faults per s: dirty pages %.0f (pages%s) mmio %.0f (eips%s)",
-               (double)(ndi - di) / s, ds, (double)(nmm - mm) / s, ms);
-        di = ndi;
-        mm = nmm;
+               (double)(ndi - g_stats.dirty) / s, ds, (double)(nmm - g_stats.mmio_faults) / s, ms);
+        g_stats.dirty = ndi;
+        g_stats.mmio_faults = nmm;
+#if defined(__aarch64__)
+        if (g_nc_grp > 1) {
+            const uint64_t ngf = __atomic_load_n(&g_nc_grp_faults, __ATOMIC_RELAXED),
+                           ngm = __atomic_load_n(&g_nc_grp_misfit, __ATOMIC_RELAXED);
+            nc_log("xbased-native-stats", "host pages (%u guest pages each): accesses the host made %.0f per s, "
+                   "host pages made that aren't one block of RAM %.0f per s", g_nc_grp,
+                   (double)(ngf - g_stats.grp_faults) / s, (double)(ngm - g_stats.grp_misfit) / s);
+            g_stats.grp_faults = ngf;
+            g_stats.grp_misfit = ngm;
+        }
+#endif
     }
-    commits_seen = k->vm_commits;
-    decommits_seen = k->vm_decommits;
-    apu_seen = k->apu_spins;
-    faults_seen = k->page_faults;
-    mmio_seen = mmio;
-    ticks_seen = ticks;
+    g_stats.commits = k->vm_commits;
+    g_stats.decommits = k->vm_decommits;
+    g_stats.apu = k->apu_spins;
+    g_stats.spin = k->spin_waits;
+    g_stats.faults = k->page_faults;
+    g_stats.mmio = mmio;
+    g_stats.ticks = ticks;
     uint32_t contig, virt, pool_free = 0;
     unsigned blocks;
     nc_mm_usage(k, &contig, &virt, &blocks);
@@ -875,27 +946,24 @@ static void stats_tick(NcKernel *k)
     memset(&g_nc_sched, 0, sizeof(g_nc_sched));
     /* On demand (the app has no timeout report): a new value in the property
      * debug.xbased.ncdump logs the last kernel calls and the guest threads. */
-    static bool dump_seen;
-    static char dump_last[NC_PROP_VALUE_MAX];
     char v[NC_PROP_VALUE_MAX] = "";
     hle_prop_get("debug.xbased.ncdump", v);
-    if (dump_seen && strcmp(v, dump_last)) {
+    if (g_stats.dump_seen && strcmp(v, g_stats.dump_last)) {
         nc_log("xbased-native", "dump on demand (debug.xbased.ncdump=%s)", v);
         nc_kernel_dump_recent(-1);
         nc_mmio_dump_stats(-1);
         dump_int_samples(k);
         nc_kernel_dump_threads(k, -1);
     }
-    dump_seen = true;
-    memcpy(dump_last, v, sizeof(dump_last));
+    g_stats.dump_seen = true;
+    memcpy(g_stats.dump_last, v, sizeof(g_stats.dump_last));
     /* debug.xbased.ncresume=<id>[,salt], a new value: resume thread t<id> */
-    static char resume_last[NC_PROP_VALUE_MAX];
     v[0] = 0;
     hle_prop_get("debug.xbased.ncresume", v);
-    if (v[0] && strcmp(v, resume_last)) {
+    if (v[0] && strcmp(v, g_stats.resume_last)) {
         nc_ps_debug_resume(k, (unsigned)atoi(v));
     }
-    memcpy(resume_last, v, sizeof(resume_last));
+    memcpy(g_stats.resume_last, v, sizeof(g_stats.resume_last));
 }
 #endif
 
@@ -981,7 +1049,11 @@ void nc_kernel_callout(NcKernel *k, NcFrame *f, uint32_t routine, const uint32_t
 static pthread_mutex_t g_clock_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_clock_cv;
 static uint64_t g_clock_due; /* host monotonic ns; 0: nothing due */
-static NcCpu *g_clock_cpu;
+static NcCpu *g_clock_cpu;   /* the run's (nc_kernel_clock_arm starts the thread with it) */
+static int g_clock_enabled = -1;    /* NC_CLOCK, read once a run */
+static bool g_clock_started;
+static bool g_clock_quit;    /* the run's end (clock_stop): the thread goes, none starts till nc_kernel_end */
+static pthread_t g_clock_thread;
 
 /* The Xbox's clock interrupts every millisecond, KeTickCount and the system
  * time advancing with it. Here every kernel entry refreshes them, and this
@@ -998,11 +1070,11 @@ static NcCpu *g_clock_cpu;
 
 static void *clock_thread(void *arg)
 {
-    const char *e = getenv("NC_CLOCK_TICK");
+    const char *e = nc_devenv("NC_CLOCK_TICK");
     const bool tick = !e || atoi(e) != 0;
     pthread_mutex_lock(&g_clock_mu);
     uint32_t seen = nc_ke_time_refreshes();
-    for (;;) {
+    while (!g_clock_quit) {
         const uint64_t now = nc_ke_now_ns();
         if (tick) {
             nc_ke_publish_time(now);    /* the kernel entries' time (nc_ke_tick_time) */
@@ -1049,7 +1121,27 @@ static void *clock_thread(void *arg)
             nc_cpu_request_interrupt(g_clock_cpu);
         }
     }
+    pthread_mutex_unlock(&g_clock_mu);
     return NULL;
+}
+
+/* The run's end: the clock thread gone (its CPU's run is over). */
+static void clock_stop(void)
+{
+    pthread_mutex_lock(&g_clock_mu);
+    g_clock_quit = true;
+    const bool started = g_clock_started;
+    if (started) {
+        pthread_cond_signal(&g_clock_cv);
+    }
+    pthread_mutex_unlock(&g_clock_mu);
+    if (started) {
+        pthread_join(g_clock_thread, NULL);
+        pthread_cond_destroy(&g_clock_cv);
+    }
+    g_clock_started = false;
+    g_clock_cpu = NULL;
+    g_clock_due = 0;
 }
 
 void nc_kernel_clock_arm(NcKernel *k)
@@ -1062,29 +1154,27 @@ void nc_kernel_clock_arm(NcKernel *k)
     if (k->slice_due_ns && k->current == k->slice_thread && (!due || k->slice_due_ns < due)) {
         due = k->slice_due_ns;
     }
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char *e = getenv("NC_CLOCK");
-        enabled = !e || atoi(e) != 0;
+    if (g_clock_enabled < 0) {
+        const char *e = nc_devenv("NC_CLOCK");
+        g_clock_enabled = !e || atoi(e) != 0;
     }
-    static bool started;
-    if (!k->cpu || !enabled || (!due && started)) {
+    if (!k->cpu || !g_clock_enabled || (!due && g_clock_started)) {
         return;
     }
     pthread_mutex_lock(&g_clock_mu);
-    if (!started) {         /* the first call starts it, due or not (its tick) */
+    if (!g_clock_started && !g_clock_quit) {  /* the run's first call starts it, due or not (its tick) */
         pthread_condattr_t attr;
         pthread_condattr_init(&attr);
         pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
         pthread_cond_init(&g_clock_cv, &attr);
         pthread_condattr_destroy(&attr);
         g_clock_cpu = k->cpu;
-        pthread_t t;
-        pthread_create(&t, NULL, clock_thread, NULL);
-        pthread_detach(t);
-        started = true;
+        g_clock_started = pthread_create(&g_clock_thread, NULL, clock_thread, NULL) == 0;
+        if (!g_clock_started) {
+            pthread_cond_destroy(&g_clock_cv);
+        }
     }
-    if (due && (!g_clock_due || due < g_clock_due)) {
+    if (due && g_clock_started && (!g_clock_due || due < g_clock_due)) {
         g_clock_due = due;
         pthread_cond_signal(&g_clock_cv);
     }
@@ -1152,7 +1242,7 @@ static void clock_tick(NcKernel *k)
  * thread, which g_scope_thread names; not thread-locals, which are emulated
  * (a call per access) on API 28. */
 static nc_jmp_buf *t_call_env;
-static pthread_t g_scope_thread;
+static uintptr_t g_scope_thread;     /* nc_thread_token's */
 static uint32_t t_fault_va;
 static bool t_fault_write;
 
@@ -1164,7 +1254,7 @@ static uint32_t pf_handler(NcKernel *k)
 
 static void nc_kernel_fault_scope(nc_jmp_buf *env)
 {
-    g_scope_thread = pthread_self();
+    g_scope_thread = nc_thread_token();
     t_call_env = env;
 }
 
@@ -1176,7 +1266,7 @@ static void nc_kernel_fault_scope_end(void)
 void nc_kernel_call_fault(NcKernel *k, uint32_t va, bool write)
 {
     nc_jmp_buf *env = t_call_env;
-    if (!env || !pthread_equal(g_scope_thread, pthread_self())) {
+    if (!env || g_scope_thread != nc_thread_token()) {
         return;
     }
     t_call_env = NULL;
@@ -1202,14 +1292,12 @@ static void slow_note(const char *what, uint32_t at, const uint32_t *args, uint6
     if (ns < 8000000ull) {
         return;
     }
-    static uint64_t window;
-    static unsigned logged;
     const uint64_t now = nc_ke_now_ns();
-    if (now - window > 1000000000ull) {
-        window = now;
-        logged = 0;
+    if (now - g_klogs.slow_window > 1000000000ull) {
+        g_klogs.slow_window = now;
+        g_klogs.slow = 0;
     }
-    if (logged++ < 10) {
+    if (g_klogs.slow++ < 10) {
         nc_log("xbased-native-slow", "%s from %08x held the CPU %.1f ms [%08x %08x %08x %08x %08x %08x]", what, at,
                ns / 1e6, args[0], args[1], args[2], args[3], args[4], args[5]);
     }
@@ -1345,8 +1433,7 @@ static void kcall(NcKernel *k, NcFrame *f, unsigned ordinal)
          * trampoline: the call runs again once the handler has the page. */
         k->in_call = false;
         g_recent[slot].running = false;
-        static unsigned s_logged;
-        if (s_logged++ < 64) {
+        if (g_klogs.page_missing++ < 64) {
             nc_log("xbased-native", "kernel: %s from %08x touched %08x, a page not in: it runs again", e->name, ret,
                    t_fault_va);
         }
@@ -1368,8 +1455,8 @@ static void kcall(NcKernel *k, NcFrame *f, unsigned ordinal)
     /* NC_TRACE_KCALL=<n>: the first n kernel calls (or the n after the
      * NC_TRACE_KCALL_AT trigger, see nc_kernel_trace_trigger). */
     if (g_trace_left < 0) {
-        const char *t = getenv("NC_TRACE_KCALL");
-        g_trace_left = t && !getenv("NC_TRACE_KCALL_AT") ? atol(t) : 0;
+        const char *t = nc_devenv("NC_TRACE_KCALL");
+        g_trace_left = t && !nc_devenv("NC_TRACE_KCALL_AT") ? atol(t) : 0;
     }
     if (g_trace_left > 0) {
         g_trace_left--;
@@ -1383,8 +1470,8 @@ static void kcall(NcKernel *k, NcFrame *f, unsigned ordinal)
         /* Failed object and I/O calls are rare and usually tell the story,
          * with the title code that led there; a title failing one in a loop
          * has its first 400 told, then one in 100. */
-        static unsigned failed;
-        if (failed++ < 400 || failed % 100 == 0) {
+        const unsigned failed = ++g_klogs.failed;
+        if (failed <= 400 || failed % 100 == 0) {
             char calls[96];
             nc_kernel_frame_chain(k, f, calls, sizeof(calls));
             nc_log("xbased-ktrace", "t%u %s from %08x [%08x %08x %08x %08x %08x %08x] -> %08x | frames%s%s",
@@ -1653,8 +1740,7 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size);
 static void debug_service(NcKernel *k, NcFrame *f, uint32_t eip)
 {
     const uint32_t service = nc_frame_gpr(f, NC_EAX), str = nc_frame_gpr(f, NC_ECX);
-    static unsigned logged;
-    if (service == 1 && str && logged < 200 && nc_vm_phys(k->vm, str) != UINT32_MAX &&
+    if (service == 1 && str && g_klogs.prints < 200 && nc_vm_phys(k->vm, str) != UINT32_MAX &&
         nc_vm_phys(k->vm, str + 7) != UINT32_MAX) {
         const uint32_t len = nc_vm_rd32(k->vm, str) & 0xFFFF, buf = nc_vm_rd32(k->vm, str + 4);
         char text[256];
@@ -1664,7 +1750,7 @@ static void debug_service(NcKernel *k, NcFrame *f, uint32_t eip)
             text[n] = c == '\n' || c == '\r' ? ' ' : c;
         }
         text[n] = 0;
-        logged++;
+        g_klogs.prints++;
         nc_log("xbased-native-dbg", "%s", text);
     }
     nc_frame_set_gpr(f, NC_EAX, 0);
@@ -1695,14 +1781,12 @@ static void slow_sysop(NcKernel *k, enum NcSysOp op, uint32_t eip, uint16_t ordi
     if (ns < 4000000ull || idles || (e && e->name)) {
         return;     /* idle meanwhile: the scheduler took the interrupts */
     }
-    static uint64_t window;
-    static unsigned logged;
     const uint64_t now = slow_now_ns();
-    if (now - window > 1000000000ull) {
-        window = now;
-        logged = 0;
+    if (now - g_klogs.entry_window > 1000000000ull) {
+        g_klogs.entry_window = now;
+        g_klogs.entry = 0;
     }
-    if (logged++ >= 10) {
+    if (g_klogs.entry++ >= 10) {
         return;
     }
     nc_log("xbased-native-irq", "kernel entry took %.1f ms: op %d at %08x (ordinal %u, thread t%u, "
@@ -1736,8 +1820,8 @@ uint64_t nc_kernel_pause_cycles(void)
 
 void nc_kernel_pause_point(NcKernel *k, NcFrame *f, bool idle)
 {
-    if (!nc_paused()) {
-        return;
+    if (!nc_paused() || host_stop_asked()) {
+        return;                         /* (a run the host ends doesn't pause on the way out) */
     }
     nc_ke_pause_begin();
     hle_hitch_pause();
@@ -1758,6 +1842,9 @@ void nc_kernel_pause_point(NcKernel *k, NcFrame *f, bool idle)
         if (nc_pause_cpu_work()) {
             nc_state_cpu_work(k, f, idle);
         }
+        if (host_stop_asked()) {
+            break;                      /* the host ends the run: out of the pause, its time left out as a resume's */
+        }
     }
 #ifdef XBASED_DEVCTL
     g_nc_paused_frame = NULL;
@@ -1775,9 +1862,21 @@ bool nc_kernel_sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
 {
     g_nc_in_sysop = 1;
     nc_kernel_pause_point(opaque, f, false);
+    if (nc_kernel_host_stop_take(opaque)) {
+        /* the host ends the run: the entry's call not run, the guest's CPU
+         * out at the stop stub (nc_cpu_run returns). An interrupt's entry
+         * takes its request, or the stub's block start would ask again and
+         * the HLT never run. */
+        if (op == NC_SYSOP_INTERRUPT) {
+            nc_frame_clear_interrupt(f);
+        }
+        nc_frame_set_eip(f, ((NcKernel *)opaque)->stop_va);
+        g_nc_in_sysop = 0;
+        return true;
+    }
     nc_ke_time_enter();
     if (g_slow_sysops < 0) {
-        const char *e = getenv("NC_IRQ_SCHED");
+        const char *e = nc_devenv("NC_IRQ_SCHED");
         g_slow_sysops = e && atoi(e) != 0;
     }
     uint64_t t0 = 0, idles = 0, ints = 0;
@@ -1809,7 +1908,7 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
 {
     NcKernel *k = opaque;
 #if XBASED_DIAG
-    g_sysop_kind[(unsigned)op & 31]++;
+    g_sysop_kind[(unsigned)op & 63]++;
     if ((++g_sysops & 0xFFF) == 0) {
         stats_tick(k);
     }
@@ -1898,9 +1997,8 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
                  * (ring0_stack) */
                 nc_vm_wr32(k->vm, k->tss_va + TSS_RING3, cs | (nc_vm_rd32(k->vm, esp + 16) & 0xFFFFu) << 16);
                 nc_frame_set_gpr(f, NC_ESP, nc_vm_rd32(k->vm, esp + 12));
-                static bool s_logged;
-                if (!s_logged) {
-                    s_logged = true;
+                if (!g_klogs.ring3) {
+                    g_klogs.ring3 = true;
                     nc_log("xbased-native", "ring 3: an IRETD to %04x:%08x, its stack %08x (first logged)", cs, to,
                            nc_vm_rd32(k->vm, esp + 12));
                 }
@@ -1982,6 +2080,19 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
             nc_kernel_request_stop(k, f, "INTO with overflow at %08x", eip);
         }
         break;
+#if !defined(__x86_64__)
+    case NC_SYSOP_DIVIDE_ZERO:
+    case NC_SYSOP_DIVIDE_OVERFLOW:
+        /* a fault: the context at the instruction, as the SIGFPE path in
+         * core.c hands the x86-64 translator's to the title */
+        if (!nc_kernel_trap(k, f, 0, eip) &&
+            !nc_seh_fault(k, f, op == NC_SYSOP_DIVIDE_OVERFLOW ? NC_STATUS_INTEGER_OVERFLOW
+                                                              : NC_STATUS_INTEGER_DIVIDE_BY_ZERO,
+                          eip, 0, 0, 0)) {
+            nc_kernel_request_stop(k, f, "divide error at %08x", eip);
+        }
+        break;
+#endif
     case NC_SYSOP_INTERRUPT:
         /* The guest stopped at a block start for an asserted line or the
          * clock; EIP stays. Where it was, sampled, says where the time goes
@@ -1990,9 +2101,22 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
         int_sample(eip);
 #endif
         nc_frame_clear_interrupt(f);
+        /* the clear, then the host's stop looked at again: one asked as the
+         * interrupt was taken isn't missed with the request it came with */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (nc_kernel_host_stop_take(k)) {
+            break;
+        }
         nc_ke_update_time(k);
         clock_tick(k);
         nc_ke_frame_take(k);    /* a frame latency hold asked for (hle_host_frame_wait) */
+#if defined(__aarch64__)
+        nc_vm_grp_retry(k->vm);  /* (host pages larger than the guest's: vm.c) */
+#endif
+        break;
+    case NC_SYSOP_SPIN:
+        nc_ke_spin(k, f, eip);
+        nc_frame_bypass_hook(f);
         break;
     case NC_SYSOP_HOOK:
         if (nc_x86mmio_hook(k, f, eip)) {
@@ -2045,8 +2169,89 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
     if (k->resched && !k->stop && (k->force_switch || !(running && irql >= 2))) {
         nc_ps_schedule(k, f);
     }
+    nc_kernel_host_stop_take(k);        /* one asked while the call ran */
     if (k->stop) {
         nc_frame_set_eip(f, k->stop_va);
     }
     return true;
+}
+
+/* ------------------------------------------------------------ the run's end */
+
+void nc_kernel_stop(NcKernel *k)
+{
+    clock_stop();
+    nc_io_stop(k);
+}
+
+void nc_kernel_handoff_drop(void)
+{
+    nc_ex_handoff_drop();
+    nc_mm_handoff_drop();
+}
+
+void nc_kernel_end(NcKernel *k)
+{
+    for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
+        NcThread *t = &k->threads[i];
+        free(t->apcs);
+        t->apcs = NULL;
+        t->napcs = t->apc_cap = 0;
+    }
+    /* each part as a fresh process has it; the relaunch's handoff kept for
+     * the next boot only when this run ended in one */
+    nc_ex_end(k->relaunch);
+    nc_mm_end(k->relaunch);
+    nc_io_end();
+    nc_ke_end();
+    nc_ob_end();
+    nc_ps_end();
+    nc_timer_end();
+    nc_intr_end();
+    nc_x86mmio_end();
+    nc_paging_end();
+    nc_fixups_end();
+    nc_kstate_end();
+    nc_pool_end();
+    nc_seh_end();
+
+    g_pool_at = 0;
+    memset(g_recent, 0, sizeof(g_recent));
+    g_nrecent = 0;
+    g_trace_left = -1;
+    g_trace_at = NULL;
+    g_trace_armed = true;
+#if XBASED_DIAG
+    memset(g_kcount, 0, sizeof(g_kcount));
+    g_kcalls = g_sysops = 0;
+    memset(g_sysop_kind, 0, sizeof(g_sysop_kind));
+    memset(g_int_eips, 0, sizeof(g_int_eips));
+    memset(&g_stats, 0, sizeof(g_stats));
+#endif
+    g_clock_ticks = 0;
+    memset(&g_nc_sched, 0, sizeof(g_nc_sched));
+    memset(&g_klogs, 0, sizeof(g_klogs));
+    /* the clock thread is gone (nc_kernel_stop): the next run's first arm starts its own */
+    g_clock_quit = false;
+    g_clock_started = false;
+    g_clock_enabled = -1;
+    g_clock_cpu = NULL;
+    g_clock_due = 0;
+    /* g_scope_thread stays: it is only read while a scope is open, which sets it */
+    t_call_env = NULL;
+    t_fault_va = 0;
+    t_fault_write = false;
+    memset(g_msr, 0, sizeof(g_msr));
+    g_msrs = 0;
+    g_nc_in_sysop = 0;
+    g_slow_sysops = -1;
+    g_pause_c0 = 0;
+#ifdef XBASED_DEVCTL
+    g_nc_paused_frame = NULL;
+#endif
+    /* the CPU goes after this (nc_cpu_destroy): a stop asked from now on
+     * doesn't reach for it, and waits for the next run's first entry */
+    __atomic_store_n(&k->cpu, NULL, __ATOMIC_RELEASE);
+    g_host_stop_why[0] = 0;
+    __atomic_store_n(&g_host_stop, 0, __ATOMIC_RELEASE);
 }

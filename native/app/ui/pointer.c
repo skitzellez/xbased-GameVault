@@ -6,6 +6,7 @@
  * its upper part.
  */
 #include "native/app/ui/pointer.h"
+#include "native/app/ui/config.h"
 #ifdef XBASED_UWP
 #include "native/compat/uwp/uwp.h"
 #endif
@@ -81,13 +82,16 @@ static int margin(float s)
     return (int)ceilf((EDGE + GLOW) * s) + 1;
 }
 
-int ptr_art_size(float scale)
+/* The pointer's picture for a scale (1 at 96 dpi): *size by *size pixels,
+ * 0xAARRGGBB, straight alpha, in a buffer of the caller's (ptr_art_size's
+ * pixels at least); its tip, the hot spot, at (*hot, *hot). */
+static int ptr_art_size(float scale)
 {
     const float s = scale < 1 ? 1 : scale > 4 ? 4 : scale;
     return (int)ceilf(0.88f * BODY_H * s) + 2 * margin(s);
 }
 
-void ptr_art(float scale, uint32_t *argb, int *size, int *hot)
+static void ptr_art(float scale, uint32_t *argb, int *size, int *hot)
 {
     const float s = scale < 1 ? 1 : scale > 4 ? 4 : scale;
     const float h = BODY_H * s, edge = EDGE * s, glow = GLOW * s;
@@ -141,6 +145,18 @@ void ptr_art(float scale, uint32_t *argb, int *size, int *hot)
     *hot = m;
 }
 
+bool ptr_system(void)
+{
+    static int sys = -1;
+    if (sys < 0) {
+        static Config c;    /* (135 KB: off the stack) */
+        cfg_load(&c, cfg_global_path());
+        const char *v = cfg_get(&c, "pointer");
+        sys = v && !strcmp(v, "system");
+    }
+    return sys == 1;
+}
+
 void ptr_install(SDL_Window *win)
 {
 #ifdef XBASED_UWP
@@ -150,6 +166,10 @@ void ptr_install(SDL_Window *win)
     (void)win;
 #else
     static SDL_Cursor *cur;
+    if (ptr_system()) {
+        SDL_SetCursor(SDL_GetDefaultCursor());
+        return;
+    }
     if (!cur) {
         float scale = win ? SDL_GetWindowDisplayScale(win) : 1.0f;
         if (!(scale > 0)) {

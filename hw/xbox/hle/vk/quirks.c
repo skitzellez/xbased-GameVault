@@ -6,7 +6,9 @@
 
 #include "hw/xbox/hle/hle.h"
 
+#include "native/core/devenv.h"
 #include "native/core/props.h"
+#include "native/core/debugopts.h"
 #include "hw/xbox/hle/prop.h"
 
 uint32_t g_hle_quirks;
@@ -23,19 +25,121 @@ typedef struct HleQuirk {
     bool (*on)(const HleDriver *d);     /* the drivers it is on for; NULL: none */
 } HleQuirk;
 
-/* every driver */
-static bool any(const HleDriver *d)
+static bool qualcomm_proprietary(const HleDriver *d)
 {
-    (void)d;
-    return true;
+    return d->drv.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
 }
 
-/* AMD hardware (vendor 0x1002) but RADV with VK_EXT_legacy_vertex_attributes,
- * which fetches an attribute at any address itself */
+static bool mesa_turnip(const HleDriver *d)
+{
+    return d->drv.driverID == VK_DRIVER_ID_MESA_TURNIP;
+}
+
+static bool arm_proprietary(const HleDriver *d)
+{
+    return d->drv.driverID == VK_DRIVER_ID_ARM_PROPRIETARY;
+}
+
+/* Mali hardware, any driver (vendor 0x13B5: Arm's, PanVK) */
+static bool mali(const HleDriver *d)
+{
+    return d->props.vendorID == 0x13B5;
+}
+
+static bool not_adreno(const HleDriver *d)
+{
+    return !qualcomm_proprietary(d) && !mesa_turnip(d);
+}
+
+/* PowerVR (vendor 0x1010) before driver 0x00582558 (ARMSX2's and PPSSPP's bound) */
+static bool powervr_old(const HleDriver *d)
+{
+    return d->props.vendorID == 0x1010 && d->props.driverVersion < 0x00582558u;
+}
+
+static bool mali_g615(const HleDriver *d)
+{
+    return mali(d) && strstr(d->props.deviceName, "Mali-G615") != NULL;
+}
+
+static bool mali_g57(const HleDriver *d)
+{
+    return mali(d) && strstr(d->props.deviceName, "Mali-G57") != NULL;
+}
+
+/* AMD hardware (vendor 0x1002, and Samsung's Xclipse, 0x144D, its RDNA in
+ * the Exynos) but RADV with VK_EXT_legacy_vertex_attributes, which fetches an
+ * attribute at any address itself */
 static bool amd_vb(const HleDriver *d)
 {
-    return d->props.vendorID == 0x1002 &&
+    return (d->props.vendorID == 0x1002 || d->props.vendorID == 0x144D) &&
            !(d->drv.driverID == VK_DRIVER_ID_MESA_RADV && d->legacy_vattr);
+}
+
+static bool vb_align_on(const HleDriver *d)
+{
+    return mali(d) || amd_vb(d);
+}
+
+/* malisx2 reports Arm's vendor and driver IDs; "malisx2" in driverInfo tells
+ * it apart. Some Arm quirks are blob bugs and must not apply to it. */
+static bool malisx2(const HleDriver *d)
+{
+    return mali(d) && strstr(d->drv.driverInfo, "malisx2") != NULL;
+}
+
+/* Arm's own Mali driver. */
+static bool arm_blob(const HleDriver *d)
+{
+    return arm_proprietary(d) && !malisx2(d);
+}
+
+/* A G615 run by Arm's blob, not malisx2. */
+static bool mali_g615_blob(const HleDriver *d)
+{
+    return mali_g615(d) && !malisx2(d);
+}
+
+/* Arm's own driver's release, from its driverInfo ("v1.r34p0-01eac0.<build>":
+ * 34); 0 for another driver (malisx2 too) or info that names none */
+static unsigned arm_release(const HleDriver *d)
+{
+    const char *r = arm_blob(d) ? d->drv.driverInfo : NULL;
+    while (r && (r = strstr(r, ".r")) != NULL) {
+        unsigned n = 0;
+        for (r += 2; *r >= '0' && *r <= '9' && n < 1000; r++) {
+            n = n * 10 + (unsigned)(*r - '0');
+        }
+        if (n && *r == 'p') {
+            return n;
+        }
+    }
+    return 0;
+}
+
+/* Arm's own driver before r40: its host wait on a timeline semaphore loses
+ * the device (no_sem_wait) */
+static bool arm_before_r40(const HleDriver *d)
+{
+    const unsigned r = arm_release(d);
+    return r && r < 40;
+}
+
+/* A Mali-G52 under Arm's own driver (the r34p0 build of an Anbernic RG Vita,
+ * Unisoc T618, showed the quirks below; PanVK, malisx2 and other drivers for
+ * the same GPU are not it: their measurements were the blob's). */
+static bool mali_g52_arm(const HleDriver *d)
+{
+    return arm_blob(d) && strstr(d->props.deviceName, "Mali-G52") != NULL;
+}
+
+/* Timestamp queries that never resolve: ARMSX2's Mali-G615, and the G52's
+ * r34p0 measured the same way (a 60 s profile armed both query pools, the
+ * pass histogram logged every second, and not one pass or whole-buffer GPU
+ * time came back). Without the quirk the profiler silently produces nothing. */
+static bool no_timestamps_on(const HleDriver *d)
+{
+    return mali_g615_blob(d) || mali_g52_arm(d);
 }
 
 /* AMD's own drivers (Windows' and AMDVLK), not Mesa's RADV */
@@ -52,16 +156,68 @@ static bool dozen(const HleDriver *d)
 }
 #endif
 
+/* The present CPU wait works around Qualcomm's driver, whose present holds
+ * the queue's lock for 3-6 ms while it waits. Everywhere it was measured
+ * without it, it only cost. The Mali-G52 (Arm's r34p0, Vulkan 1.1,
+ * 2026-10-30): the presenter spent 620-730 ms/s waiting for its passes,
+ * without it 0.3 ms/s, the picture the same (Sega GT 2002, Beyond Good &
+ * Evil). A GeForce RTX 4080 and a Radeon 890M under Windows (2026-12-22,
+ * Dead or Alive 2 Ultimate and 007 Everything or Nothing, on time or at the
+ * GPU's limit): 75-470 ms/s, then 1; the queue held no longer. On the Radeon
+ * one run in four put its pictures on screen 5 ms off their beat on average
+ * with it, 0.6 without: a present made once the pass is done queues behind
+ * what the game submitted meanwhile, and waited for the next frame. Arm's
+ * other GPUs, the other Android drivers and MoltenVK are untested, so they
+ * keep it. */
+static bool present_waits_on(const HleDriver *d)
+{
+#ifdef __ANDROID__
+    return !mesa_turnip(d) && !mali_g52_arm(d);
+#else
+    return qualcomm_proprietary(d) || d->drv.driverID == VK_DRIVER_ID_MOLTENVK
+#ifdef XBASED_DOZEN
+           || dozen(d)
+#endif
+        ;
+#endif
+}
+
+static bool moltenvk(const HleDriver *d)
+{
+    return d->drv.driverID == VK_DRIVER_ID_MOLTENVK;
+}
+
+/* Dozen and MoltenVK, whose GPUs draw no fans */
+static bool no_fans(const HleDriver *d)
+{
+#ifdef XBASED_DOZEN
+    if (dozen(d)) {
+        return true;
+    }
+#endif
+    return moltenvk(d);
+}
+
 /* Seen on (driver, version, what showed it). */
 static const HleQuirk k_quirks[] = {
     { HLE_QUIRK_STATE_AFTER_PIPELINE, "state_after_pipeline", NULL },
-    { HLE_QUIRK_PRESENT_CPU_WAIT, "present_cpu_wait", any },
-    /* AMD's proprietary driver (Radeon 890M, 26.10.1, an ROG Xbox Ally X,
-     * 2026-11-04): Grand Theft Auto San Andreas' and Vice City's characters
-     * stretched into spikes; their vertices are 9 bytes, three 16-bit
-     * integers at offset 3, which AMD's vertex fetch reads only at an offset
-     * their size divides. */
-    { HLE_QUIRK_VB_ALIGN, "vb_align", amd_vb },
+    /* Qualcomm's driver: a present waiting on the pass's semaphore waited
+     * 3-6 ms a refresh in the driver, the queue's lock held (Halo 2).
+     * Turnip's makes a sync file and returns (Mesa vk_android.c). */
+    { HLE_QUIRK_PRESENT_CPU_WAIT, "present_cpu_wait", present_waits_on },
+    /* Mali-G57 MC2, Arm's r54p1 (an Infinix X6858 user's diag log,
+     * 2026-10-26): Mortal Kombat Shaolin Monks' meshes exploded; its vertices
+     * are 18 bytes, two floats at offset 10, and the diag build counted 7.8
+     * million misaligned attribute fetches in 230 s, nothing else wrong.
+     * The driver has no VK_EXT_legacy_vertex_attributes. A Mali-G77 MC9
+     * (r32p1, a Retroid Pocket 4 Pro, #824): Sonic Heroes' hint ring drawn as
+     * a band across the screen; its vertices are 14 and 18 bytes, three
+     * floats first. On for every Mali since. AMD's proprietary
+     * driver (Radeon 890M, 26.10.1, an ROG Xbox Ally X, 2026-11-04): Grand
+     * Theft Auto San Andreas' and Vice City's characters stretched into
+     * spikes; their vertices are 9 bytes, three 16-bit integers at offset 3,
+     * which AMD's vertex fetch reads only at an offset their size divides. */
+    { HLE_QUIRK_VB_ALIGN, "vb_align", vb_align_on },
     /* AMD's proprietary driver (RX 6600, Halo 2 after the Bungie logo, #325;
      * Radeon 890M, 24.8.1, Azurik's training room, #548): an access violation
      * inside vkCreateGraphicsPipelines linking a pipeline from its libraries */
@@ -71,10 +227,13 @@ static const HleQuirk k_quirks[] = {
      * console, 2026): E_INVALIDARG for an input element's AlignedByteOffset
      * 4 doesn't divide, and garbage models with the binding moved instead */
     { HLE_QUIRK_VB_ALIGN4, "vb_align4", dozen },
+#endif
     /* Dozen without options15 (the console's caps emulated on a GeForce,
      * 2026-12-03): Sniper Elite and Conflict Desert Storm II at a quarter
-     * of their speed */
-    { HLE_QUIRK_FAN_LISTS, "fan_lists", dozen },
+     * of their speed. MoltenVK 1.4.2 on an M2 Pro (#821): quads drawn as
+     * fans with one triangle each. */
+    { HLE_QUIRK_FAN_LISTS, "fan_lists", no_fans },
+#ifdef XBASED_DOZEN
     /* Dozen without options13 (the console's caps emulated on a GeForce,
      * 2026-12-03): SNK vs. Capcom at two thirds of its speed */
     { HLE_QUIRK_COPY_ALIGN, "copy_align", dozen },
@@ -88,6 +247,69 @@ static const HleQuirk k_quirks[] = {
      * dark, its player shadows speckled, until D24S8 was D32S8 with the cut */
     { HLE_QUIRK_FLOAT_DEPTH, "float_depth", dozen },
 #endif
+    /* Adreno 840 stock driver 0x8034a02c: Forza's menu text picks its glyph
+     * layer with a per-vertex mask (v4); after a pipeline change the draw
+     * read v4 from offset 144 of the vertex instead of 64 (wrong letters). */
+    { HLE_QUIRK_VI_AFTER_PIPELINE, "vi_after_pipeline", qualcomm_proprietary },
+    /* Turnip: Halo's floors flashed unlit in single frames, its lighting
+     * passes over the base pass split by a mid-frame kick; the stock Adreno
+     * driver drew them right (A/B, 2026-10-14). */
+    { HLE_QUIRK_EQ_DEPTH_STEP, "eq_depth_step", mesa_turnip },
+    /* Turnip 26.3 (Adreno 650): Blood Wake's boat select and Crazy Taxi 3's
+     * driver select showed the model in blocks only; both clear, draw a
+     * backdrop with the depth test off, then the model. TU_DEBUG=nolrzfc
+     * (LRZ cleared by a blit) drew them right (2026-10-22). */
+    { HLE_QUIRK_LRZ_CLEAR, "lrz_clear", mesa_turnip },
+    /* Turnip (tu_pipeline.cc: no colour attachments, a static dummy blend
+     * group): Fatal Frame's afterimage (CONSTANT_ALPHA over the last frame)
+     * dropped out on the frames whose post pass shared a command buffer with
+     * its depth-only shadow pass, and the scene flickered (2026-10-23). */
+    { HLE_QUIRK_BLEND_CONST_RESET, "blend_const_reset", mesa_turnip },
+    /* ARMSX2 (GSDeviceVK.cpp): "Arm's Mali blob crashes in
+     * vkCmdPushDescriptorSetKHR even where it advertises the extension".
+     * malisx2 is not the blob: it serves push descriptors, so it keeps them. */
+    { HLE_QUIRK_NO_PUSH_DESC, "no_push_desc", arm_blob },
+    /* ARMSX2 after PPSSPP: depth vs stencil load ops that differ corrupt on Mali */
+    { HLE_QUIRK_DS_SAME_LOAD, "ds_same_load", mali },
+    /* ARMSX2 (tfx.glsl GPU_PROFILE_MALI) after PPSSPP's EQUAL_WZ_CORRUPTS_DEPTH */
+    { HLE_QUIRK_Z_EQ_W, "z_eq_w", mali },
+    { HLE_QUIRK_FRESH_CLEAR, "fresh_clear", not_adreno },
+    /* ARMSX2 (VKSwapChain.cpp) after PPSSPP: older PowerVR swapchain widths */
+    { HLE_QUIRK_SWAP_W32, "swap_w32", powervr_old },
+    /* ARMSX2: "Mali-G615's timestamp queries never resolve" under Arm's
+     * blob (malisx2 reports the same device name but resolves them); the
+     * Mali-G52's r34p0 too (no_timestamps_on) */
+    { HLE_QUIRK_NO_TIMESTAMPS, "no_timestamps", no_timestamps_on },
+    /* Mali-G57 MC4, Arm's r40p0 (Anbernic RG556, Unisoc T820, GammaOS;
+     * 2026-10-31): Morrowind lost the device 0.2 s into its loading screen,
+     * every time, the kernel log "JS: Job Hard-Stopped (took more than 10
+     * ticks)" and "GPU fault 0x4002 from job slot 0" (fragment). Its fixed-
+     * function draws are W-buffered (ZENABLE 2); XBASED_HLE_DBGFLAGS=8 alone
+     * (W-buffering off) ran it at 60 fps, 4, 16 and 1|2|32 still hung, and
+     * caps -bindless,-bda,-ahb,-vk13 and -cbc changed nothing. */
+    { HLE_QUIRK_NO_WBUF, "no_wbuf", mali_g57 },
+    /* Mali-G52 MP2, Arm's r34p0 (an Anbernic RG Vita, Unisoc T618, Vulkan
+     * 1.1, 2026-10-30): the host wait on the timeline semaphore returned
+     * VK_ERROR_DEVICE_LOST mid-game ("vkWaitSemaphores", hle_tl_wait), across
+     * titles and at random moments, while the GPU had run everything up to
+     * the call. The counter query never failed, so the waits poll it
+     * (hle_tl_sem_wait): no loss in ~40 minutes of play after, where before
+     * a session lost the device several times. The watcher's wait, for a
+     * value already submitted (back.c counts it after vkQueueSubmit2), lost
+     * it too: not a wait before its signal. Mali-G57, the same r34p0 (a
+     * Galaxy A03 user's diag log, 2026-10-26): JSRF lost the device at its
+     * title screen in every run the same way, in the decoder's wait, every
+     * submitted command buffer done and the GPU idle for 251 ms. r40p0 (the
+     * RG556's, no_wbuf above) and r54p1 (the X6858's) ran without it and the
+     * releases between are untested, so on for Arm's driver before r40;
+     * XBASED_HLE_QUIRKS=+no_sem_wait tries it elsewhere. */
+    { HLE_QUIRK_NO_SEM_WAIT, "no_sem_wait", arm_before_r40 },
+    /* From Apple's tables, not seen on a Mac */
+    { HLE_QUIRK_FOG_NAN, "fog_nan", moltenvk },
+    /* Arm's driver (Mali-G77 MC9, r32p1, #824's log, 2026-12-20): with
+     * several builders each build took as long as those before it (30, 40,
+     * 53, 66, 81 ms, and up to 634). */
+    { HLE_QUIRK_NO_INTERP, "no_interp", arm_proprietary },
 };
 
 static uint32_t g_defaults;
@@ -160,14 +382,25 @@ void hle_quirks_init(VkPhysicalDevice phys, bool legacy_vattr)
     }
     hle_log("xbased-hle-back", "vk: driver \"%s\" (id %u) %s", d.drv.driverName, d.drv.driverID,
             d.drv.driverInfo);
-    const char *e = getenv("XBASED_HLE_QUIRKS");
-    set(apply(g_defaults, e), e ? "XBASED_HLE_QUIRKS" : NULL);
+    hle_quirks_title();
+}
+
+/* A run's start: the overrides read again over the driver's defaults (kept
+ * for the process: the driver's) */
+void hle_quirks_title(void)
+{
+    const char *e = nc_devenv("XBASED_HLE_QUIRKS");
+    const char *why = "XBASED_HLE_QUIRKS";
+    if (!e && (e = nc_debug_get("quirks"))) {
+        why = "the ini's debug.quirks";     /* (#794) */
+    }
+    set(apply(g_defaults, e), e ? why : NULL);
 }
 
 void hle_quirks_poll(void)
 {
-    static char last[NC_PROP_VALUE_MAX];
-    static uint32_t polls;
+    HLE_RUN_ARRAY(char, last, [NC_PROP_VALUE_MAX])
+    HLE_RUN_STATIC(uint32_t, polls, 0)
     if (polls++ % 30) {
         return;
     }

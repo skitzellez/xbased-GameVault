@@ -25,6 +25,8 @@ void nc_auto_init(const char *exe_dir, void (*save)(int slot), void (*load)(int 
 /* One action now (dev control): the scripted inputs on from then. */
 void nc_auto_act(const char *a);
 #endif
+/* what "dash" calls: the game's session over, back to the dashboard */
+void nc_auto_set_dash(void (*dash)(void));
 /* The virtual wheel's action ("axis 0 -20000", "button 3 1", "hat 1",
  * "off"), the game's and the menu's (VWHEEL) */
 void nc_auto_vwheel(const char *a);

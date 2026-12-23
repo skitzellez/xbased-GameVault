@@ -5,7 +5,7 @@
  * (pixels: crisp at any window size) into one atlas texture, shelf-packed,
  * looked up in an open-addressed table. A codepoint the bundled font lacks
  * (CJK) comes from the first system font that has it (read the first time
- * one is needed).
+ * one is needed); on Android the system draws it.
  *
  * Two ways out, the same drawing: an SDL_Renderer on the dashboard's window,
  * or in a game's process the overlay of the game's presenter (swapchain.h):
@@ -15,6 +15,9 @@
  */
 #include "native/app/ui/ui.h"
 #include "hw/xbox/hle/vk/swapchain.h"
+#ifdef __ANDROID__
+#include "native/compat/android/android_app.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -65,6 +68,8 @@ static struct {
     int ox;
     int ww;                 /* the window's width (the 4:3 area's sides included) */
     bool shifted;           /* the overlay's vertices moved by ox (ui_overlay_submit) */
+    bool whole;             /* a fill over the whole window (whole_begin): not kept to the 4:3 area */
+    bool whole_all;         /* ui_whole_begin: the window's coordinates, the 4:3 area's sides too */
     uint64_t t0;
     float alpha;            /* ui_set_alpha */
     SDL_Texture *targets[8];   /* the layers' render targets under the one drawn into */
@@ -77,6 +82,16 @@ static struct {
     HleOvVert *v;
     HleOvCmd *c;
     int nv, cv, nc, cc;
+    /* its layers: the texture drawn into (0: the window), the ones under it
+     * with their clips, and the order they were finished in (the presenter
+     * draws each before what samples it) */
+    uint32_t target;
+    uint32_t tstack[8];
+    int32_t tclip[8][4];
+    int ntstack;
+    uint32_t ended[16];
+    int nended;
+    bool ordered;           /* the commands put in that order (ui_overlay_submit) */
 } U;
 
 static bool g_frame43;     /* ui_set_frame43 (kept past ui_init) */
@@ -131,9 +146,30 @@ static HleOvVert *ov_room(uint32_t tex, int blend, int n)
         U.cv = (U.nv + n) * 2;
         U.v = SDL_realloc(U.v, (size_t)U.cv * sizeof(*U.v));
     }
+    int32_t clip[4];
+    memcpy(clip, U.clip, sizeof(clip));
+    if (U.ox && !U.target) {
+        if (U.whole_all) {
+            clip[0] -= clip[2] ? U.ox : 0;  /* (the window's pixels: moved by ox in ui_overlay_submit) */
+        } else if (!U.whole) {
+            /* the 4:3 area's alone: what reaches past it (the backdrop's
+             * glows, a screen turning in 3D) isn't left on its sides */
+            int x0 = 0, y0 = 0, x1 = U.pw, y1 = U.ph;
+            if (clip[2]) {
+                x0 = clip[0] > 0 ? clip[0] : 0;
+                y0 = clip[1] > 0 ? clip[1] : 0;
+                x1 = clip[0] + clip[2] < U.pw ? clip[0] + clip[2] : U.pw;
+                y1 = clip[1] + clip[3] < U.ph ? clip[1] + clip[3] : U.ph;
+            }
+            clip[0] = x0;
+            clip[1] = y0;
+            clip[2] = x1 > x0 ? x1 - x0 : 1;
+            clip[3] = y1 > y0 ? y1 - y0 : 1;
+        }
+    }
     HleOvCmd *last = U.nc ? &U.c[U.nc - 1] : NULL;
-    if (last && last->tex == tex && last->blend == (uint32_t)blend && !memcmp(last->clip, U.clip, sizeof(U.clip)) &&
-        last->first + last->count == (uint32_t)U.nv) {
+    if (last && last->tex == tex && last->blend == (uint32_t)blend && last->target == U.target &&
+        !memcmp(last->clip, clip, sizeof(clip)) && last->first + last->count == (uint32_t)U.nv) {
         last->count += (uint32_t)n;
     } else {
         if (U.nc == U.cc) {
@@ -143,14 +179,18 @@ static HleOvVert *ov_room(uint32_t tex, int blend, int n)
         HleOvCmd *c = &U.c[U.nc++];
         c->tex = tex;
         c->blend = (uint32_t)blend;
-        memcpy(c->clip, U.clip, sizeof(U.clip));
+        memcpy(c->clip, clip, sizeof(clip));
         c->first = (uint32_t)U.nv;
         c->count = (uint32_t)n;
+        c->target = U.target;
     }
     HleOvVert *v = U.v + U.nv;
     U.nv += n;
     return v;
 }
+
+#define ARC_MAX 32                      /* segments a rounded corner at most */
+#define SHAPE_PTS (4 * (ARC_MAX + 1))   /* points a shape's outline at most */
 
 /* Triangles in window pixels, textured by t (NULL: plain colour). */
 static void geom(UiTex *t, const SDL_Vertex *v, int nv, const int *idx, int ni)
@@ -161,17 +201,19 @@ static void geom(UiTex *t, const SDL_Vertex *v, int nv, const int *idx, int ni)
             return;
         }
         HleOvVert *o = ov_room(t ? t->ov : 0, blend, ni);
+        const float dx = U.whole_all && !U.target ? (float)-U.ox : 0.0f;    /* (moved back by ox later) */
         for (int i = 0; i < ni; i++) {
             const SDL_Vertex *s = &v[idx[i]];
-            o[i] = (HleOvVert){s->position.x, s->position.y, s->tex_coord.x, s->tex_coord.y, pack(vcol(s->color, blend))};
+            o[i] = (HleOvVert){s->position.x + dx, s->position.y, s->tex_coord.x, s->tex_coord.y,
+                               pack(vcol(s->color, blend))};
         }
         return;
     }
-    if ((U.alpha >= 1.0f && blend != UB_PREMUL) || nv > 512) {
+    if ((U.alpha >= 1.0f && blend != UB_PREMUL) || nv > 4 * SHAPE_PTS) {
         SDL_RenderGeometry(U.r, t ? t->t : NULL, v, nv, idx, ni);
         return;
     }
-    SDL_Vertex f[512];
+    SDL_Vertex f[4 * SHAPE_PTS];
     for (int i = 0; i < nv; i++) {
         f[i] = v[i];
         f[i].color = vcol(v[i].color, blend);
@@ -197,7 +239,8 @@ static void blit(UiTex *t, const SDL_FRect *src, const SDL_FRect *dst, UiColor c
             v1 = (src->y + src->h) / t->h;
         }
         const uint32_t col = pack(vcol(fc(c), t->blend));
-        const float x0 = dst->x, y0 = dst->y, x1 = dst->x + dst->w, y1 = dst->y + dst->h;
+        const float dx = U.whole_all && !U.target ? (float)-U.ox : 0.0f;
+        const float x0 = dst->x + dx, y0 = dst->y, x1 = dst->x + dst->w + dx, y1 = dst->y + dst->h;
         HleOvVert *o = ov_room(t->ov, t->blend, 6);
         o[0] = (HleOvVert){x0, y0, u0, v0, col};
         o[1] = (HleOvVert){x1, y0, u1, v0, col};
@@ -286,6 +329,28 @@ UiTex *ui_texture_surface(SDL_Surface *s)
     return t;
 }
 
+UiTex *ui_texture_screen(void)
+{
+    if (!U.ov) {
+        return NULL;
+    }
+    uint32_t w = 0, h = 0;
+    const uint32_t id = hle_ov_tex_from_screen(&w, &h);
+    if (!id) {
+        return NULL;
+    }
+    UiTex *t = SDL_calloc(1, sizeof(*t));
+    if (!t) {
+        hle_ov_tex_free(id);
+        return NULL;
+    }
+    t->ov = id;
+    t->w = (int)w;
+    t->h = (int)h;
+    tex_blend(t, UB_BLEND);
+    return t;
+}
+
 void ui_texture_free(UiTex *t)
 {
     if (!t || t == &g_scene || t == &g_scene_blur) {
@@ -323,6 +388,10 @@ UiTex *ui_scene(bool blurred)
  * pixels (the overlay's vertices move by ox later, ui_overlay_submit). */
 static float whole_begin(void)
 {
+    U.whole = true;
+    if (U.whole_all) {
+        return 0.0f;        /* (the window's coordinates already) */
+    }
     if (!U.ov && U.ox) {
         SDL_SetRenderViewport(U.r, NULL);
     }
@@ -331,6 +400,30 @@ static float whole_begin(void)
 
 static void whole_end(void)
 {
+    U.whole = false;
+    if (!U.ov && U.ox && !U.whole_all) {
+        const SDL_Rect vp = {U.ox, 0, U.pw, U.ph};
+        SDL_SetRenderViewport(U.r, &vp);
+    }
+}
+
+void ui_whole_begin(void)
+{
+    if (U.whole_all) {
+        return;
+    }
+    U.whole_all = true;
+    if (!U.ov && U.ox) {
+        SDL_SetRenderViewport(U.r, NULL);
+    }
+}
+
+void ui_whole_end(void)
+{
+    if (!U.whole_all) {
+        return;
+    }
+    U.whole_all = false;
     if (!U.ov && U.ox) {
         const SDL_Rect vp = {U.ox, 0, U.pw, U.ph};
         SDL_SetRenderViewport(U.r, &vp);
@@ -388,6 +481,10 @@ static void fallback_fonts(void)
 #ifdef _WIN32
         "C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\malgun.ttf",
         "C:\\Windows\\Fonts\\msgothic.ttc", "C:\\Windows\\Fonts\\segoeui.ttf",
+#elif defined(__APPLE__)
+        "/System/Library/Fonts/Hiragino Sans GB.ttc", "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
 #else
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
@@ -400,6 +497,9 @@ static void fallback_fonts(void)
 #endif
     };
     U.fallbacks = true;
+#ifdef __ANDROID__
+    return;     /* the system draws what the faces lack (glyph) */
+#endif
     for (size_t i = 0; i < sizeof(k_paths) / sizeof(k_paths[0]) && U.nfaces < MAX_FACES; i++) {
         if (face_load(&U.face[U.nfaces], k_paths[i], 0)) {
             U.nfaces++;
@@ -511,6 +611,9 @@ void ui_begin(void)
         U.nv = U.nc = 0;
         memset(U.clip, 0, sizeof(U.clip));
         U.cover = false;
+        U.target = 0;
+        U.ntstack = U.nended = 0;
+        U.ordered = false;
     } else {
         SDL_GetCurrentRenderOutputSize(U.r, &U.pw, &U.ph);
     }
@@ -519,6 +622,7 @@ void ui_begin(void)
     U.ox = 0;
     U.ww = U.pw;
     U.shifted = false;
+    U.whole = U.whole_all = false;
     if (g_frame43 && U.pw * 3 > U.ph * 4) {
         const int w43 = U.ph * 4 / 3;
         U.ox = (U.pw - w43) / 2;
@@ -555,18 +659,53 @@ void ui_overlay_submit(bool cover)
     if (!U.ov) {
         return;
     }
+    while (U.ntstack) {
+        ui_layer_end();     /* (a layer left open: finished here) */
+    }
     if (cover && !U.nc) {
         /* nothing drawn, still covering: black, not the picture */
         HleOvVert *o = ov_room(0, UB_BLEND, 3);
         memset(o, 0, 3 * sizeof(*o));
     }
-    if (U.ox && !U.shifted) {
-        /* the 4:3 area's place in the window (ui_begin) */
-        U.shifted = true;
-        for (int i = 0; i < U.nv; i++) {
-            U.v[i].x += (float)U.ox;
+    if (!U.ordered && U.nended) {
+        /* the layers' commands first, each layer's together, in the order
+         * they were finished (one drawn into another is finished before
+         * it), then the window's */
+        U.ordered = true;
+        HleOvCmd *o = SDL_malloc((size_t)U.nc * sizeof(*o));
+        if (o) {
+            int n = 0;
+            for (int e = 0; e < U.nended; e++) {
+                for (int i = 0; i < U.nc; i++) {
+                    if (U.c[i].target == U.ended[e]) {
+                        o[n++] = U.c[i];
+                    }
+                }
+            }
+            for (int i = 0; i < U.nc; i++) {
+                bool ended = false;
+                for (int e = 0; e < U.nended && !ended; e++) {
+                    ended = U.c[i].target == U.ended[e];
+                }
+                if (!ended) {
+                    o[n++] = U.c[i];
+                }
+            }
+            memcpy(U.c, o, (size_t)n * sizeof(*o));
+            SDL_free(o);
         }
+    }
+    if (U.ox && !U.shifted) {
+        /* the 4:3 area's place in the window (ui_begin); a layer's own
+         * pixels stay where they are */
+        U.shifted = true;
         for (int i = 0; i < U.nc; i++) {
+            if (U.c[i].target) {
+                continue;
+            }
+            for (uint32_t k = U.c[i].first; k < U.c[i].first + U.c[i].count; k++) {
+                U.v[k].x += (float)U.ox;
+            }
             if (U.c[i].clip[2]) {
                 U.c[i].clip[0] += U.ox;
             }
@@ -609,7 +748,7 @@ void ui_shot(const char *path)
 
 float ui_w(void)
 {
-    return U.pw / U.scale;
+    return (U.whole_all ? U.ww : U.pw) / U.scale;
 }
 
 float ui_h(void)
@@ -679,17 +818,50 @@ static const Glyph *glyph(uint32_t cp, int style, int px)
                 f = &U.face[i];
             }
         }
+        /* the glyph's box (its top from the line's), its advance, and below
+         * its coverage */
+        int w = 0, hh = 0, x0 = 0, ytop = 0;
+        float adv = 0;
+        unsigned char *a = NULL;
+        bool sys = false;
+#ifdef __ANDROID__
+        if (!gi && cp > ' ') {
+            /* in none of the faces: as the system's fonts draw it, on the
+             * regular face's baseline (#830: with the phone in Chinese the
+             * menus had no text; Android 15's CJK font is a variable CFF2
+             * one, which stb_truetype can't read) */
+            int left, top;
+            a = nc_android_glyph(cp, px, style == UI_FONT_BOLD, &w, &hh, &left, &top, &adv);
+            if (adv >= 0) {
+                const float s0 = stbtt_ScaleForPixelHeight(&U.face[0].info, (float)px);
+                int asc, desc, gap;
+                stbtt_GetFontVMetrics(&U.face[0].info, &asc, &desc, &gap);
+                x0 = left;
+                ytop = top + (int)lrintf(asc * s0);
+                sys = true;
+            }
+        }
+#endif
         const float sc = stbtt_ScaleForPixelHeight(&f->info, (float)px);
-        int adv, lsb, x0, y0, x1, y1;
-        stbtt_GetGlyphHMetrics(&f->info, gi, &adv, &lsb);
-        stbtt_GetGlyphBitmapBox(&f->info, gi, sc, sc, &x0, &y0, &x1, &y1);
-        const int w = x1 - x0, hh = y1 - y0;
+        if (!sys) {
+            int iadv, lsb, x1, y0, y1;
+            stbtt_GetGlyphHMetrics(&f->info, gi, &iadv, &lsb);
+            stbtt_GetGlyphBitmapBox(&f->info, gi, sc, sc, &x0, &y0, &x1, &y1);
+            w = x1 - x0;
+            hh = y1 - y0;
+            adv = iadv * sc;
+            /* the face's ascent: baselines line up across faces */
+            int asc, desc, gap;
+            stbtt_GetFontVMetrics(&f->info, &asc, &desc, &gap);
+            ytop = y0 + (int)lrintf(asc * sc);
+        }
         if (U.shelf_x + w + 1 > U.atlas_n) {
             U.shelf_x = 0;
             U.shelf_y += U.shelf_h + 1;
             U.shelf_h = 0;
         }
         if (U.shelf_y + hh + 1 > U.atlas_n) {
+            SDL_free(a);
             atlas_reset();      /* full: start over (glyphs redraw as needed) */
             return glyph(cp, style, px);
         }
@@ -699,25 +871,27 @@ static const Glyph *glyph(uint32_t cp, int style, int px)
         g->w = (uint16_t)w;
         g->h = (uint16_t)hh;
         g->xoff = (int16_t)x0;
-        g->yoff = (int16_t)y0;
-        g->adv = adv * sc;
-        /* the face's ascent: baselines line up across faces */
-        int asc, desc, gap;
-        stbtt_GetFontVMetrics(&f->info, &asc, &desc, &gap);
-        g->yoff = (int16_t)(y0 + (int)lrintf(asc * sc));
-        if (w > 0 && hh > 0) {
-            unsigned char *a = SDL_malloc((size_t)w * hh);
-            stbtt_MakeGlyphBitmap(&f->info, a, w, hh, w, sc, sc, gi);
-            uint8_t *rgba = SDL_malloc((size_t)w * hh * 4);
-            for (int i = 0; i < w * hh; i++) {
-                rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = 255;
-                rgba[i * 4 + 3] = a[i];
+        g->yoff = (int16_t)ytop;
+        g->adv = adv;
+        if (w > 0 && hh > 0 && !sys) {
+            a = SDL_malloc((size_t)w * hh);
+            if (a) {
+                stbtt_MakeGlyphBitmap(&f->info, a, w, hh, w, sc, sc, gi);
             }
-            const SDL_Rect rc = {U.shelf_x, U.shelf_y, w, hh};
-            tex_put(U.atlas, &rc, rgba, w * 4);
-            SDL_free(a);
-            SDL_free(rgba);
         }
+        if (w > 0 && hh > 0 && a) {
+            uint8_t *rgba = SDL_malloc((size_t)w * hh * 4);
+            if (rgba) {
+                for (int i = 0; i < w * hh; i++) {
+                    rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = 255;
+                    rgba[i * 4 + 3] = a[i];
+                }
+                const SDL_Rect rc = {U.shelf_x, U.shelf_y, w, hh};
+                tex_put(U.atlas, &rc, rgba, w * 4);
+                SDL_free(rgba);
+            }
+        }
+        SDL_free(a);
         U.shelf_x += w + 1;
         if (hh > U.shelf_h) {
             U.shelf_h = hh;
@@ -821,65 +995,172 @@ void ui_fill_grad(UiColor top, UiColor bottom)
     whole_end();
 }
 
+void ui_fill_at(UiTex *t, const float r[4], float cx, float cy, UiColor c)
+{
+    const float W = (float)U.ww, H = (float)U.ph, x0 = whole_begin(), s = U.scale;
+    const SDL_FRect f = {(r[0] + 1) * 0.5f * W, (r[1] + 1) * 0.5f * H, (r[2] - r[0]) * 0.5f * W,
+                         (r[3] - r[1]) * 0.5f * H};
+    const float l = fmaxf(fmaxf(f.x, (1 - cx) * 0.5f * W), 0), rt = fminf(fminf(f.x + f.w, (1 + cx) * 0.5f * W), W);
+    const float tp = fmaxf(fmaxf(f.y, (1 - cy) * 0.5f * H), 0), b = fminf(fminf(f.y + f.h, (1 + cy) * 0.5f * H), H);
+    if (t && f.w > 0 && f.h > 0 && rt > l && b > tp) {
+        const float kx = (float)t->w / f.w, ky = (float)t->h / f.h;
+        const SDL_FRect src = {(l - f.x) * kx, (tp - f.y) * ky, (rt - l) * kx, (b - tp) * ky};
+        const SDL_FRect d = {x0 + l, tp, rt - l, b - tp};
+        const UiColor k = {0, 0, 0, c.a};
+        quad(x0 / s, 0, l / s, H / s, k, k, k, k);
+        quad((x0 + rt) / s, 0, (W - rt) / s, H / s, k, k, k, k);
+        quad((x0 + l) / s, 0, (rt - l) / s, tp / s, k, k, k, k);
+        quad((x0 + l) / s, b / s, (rt - l) / s, (H - b) / s, k, k, k, k);
+        blit(t, &src, &d, c);
+    }
+    whole_end();
+}
+
 void ui_rect_hgrad(float x, float y, float w, float h, UiColor left, UiColor right)
 {
     quad(x, y, w, h, left, right, right, left);
 }
 
-#define ARC 8   /* segments a corner */
+/* Shapes get a soft edge one window pixel wide, their alpha falling to
+ * nothing across it, and their curves are cut finer the bigger they are on
+ * screen: smooth at any size and resolution, with no multisampling. */
+/* a corner's segments for a radius of r window pixels: each short enough
+ * that the curve strays from it by under a quarter pixel */
+static int arc_segs(float r)
+{
+    const int n = (int)ceilf(1.12f * sqrtf(fmaxf(r, 0)));
+    return n < 2 ? 2 : n > ARC_MAX ? ARC_MAX : n;
+}
 
+static bool same_pt(SDL_FPoint a, SDL_FPoint b)
+{
+    return fabsf(a.x - b.x) + fabsf(a.y - b.y) < 0.01f;
+}
+
+/* a rounded box's outline in window pixels, no point repeated */
 static int round_path(float x, float y, float w, float h, float r, SDL_FPoint *pt)
 {
+    const float s = U.scale;
     r = fminf(r, fminf(w, h) / 2);
+    const int seg = arc_segs(r * s);
     const float cx[4] = {x + w - r, x + w - r, x + r, x + r}, cy[4] = {y + r, y + h - r, y + h - r, y + r};
     int n = 0;
     for (int k = 0; k < 4; k++) {
-        for (int i = 0; i <= ARC; i++) {
-            const float a = (float)(-M_PI / 2 + (k + (float)i / ARC) * M_PI / 2);
-            pt[n++] = (SDL_FPoint){cx[k] + cosf(a) * r, cy[k] + sinf(a) * r};
+        for (int i = 0; i <= seg; i++) {
+            const float a = (float)(-M_PI / 2 + (k + (float)i / seg) * M_PI / 2);
+            const SDL_FPoint q = {(cx[k] + cosf(a) * r) * s, (cy[k] + sinf(a) * r) * s};
+            if (n == 0 || !same_pt(q, pt[n - 1])) {
+                pt[n++] = q;
+            }
         }
+    }
+    if (n > 1 && same_pt(pt[n - 1], pt[0])) {
+        n--;
     }
     return n;
 }
 
-void ui_round(float x, float y, float w, float h, float r, UiColor c)
+/* the normals at a path's points, each as long as an edge one unit off
+ * the path needs it to be there (the mitre) */
+static void path_normals(const SDL_FPoint *p, int n, bool closed, SDL_FPoint *nm)
 {
-    SDL_FPoint pt[4 * (ARC + 1)];
-    const int n = round_path(x, y, w, h, r, pt);
-    SDL_Vertex v[4 * (ARC + 1) + 1];
-    int idx[3 * 4 * (ARC + 1)];
-    const SDL_FColor col = fc(c);
-    v[0] = (SDL_Vertex){{(x + w / 2) * U.scale, (y + h / 2) * U.scale}, col, {0, 0}};
     for (int i = 0; i < n; i++) {
-        v[i + 1] = (SDL_Vertex){{pt[i].x * U.scale, pt[i].y * U.scale}, col, {0, 0}};
-        idx[i * 3] = 0;
-        idx[i * 3 + 1] = i + 1;
-        idx[i * 3 + 2] = (i + 1) % n + 1;
+        SDL_FPoint e[2];
+        int ne = 0;
+        for (int k = 0; k < 2; k++) {
+            const int a = k ? i : i - 1, b = k ? i + 1 : i;
+            if (!closed && (a < 0 || b >= n)) {
+                continue;
+            }
+            const SDL_FPoint pa = p[(a + n) % n], pb = p[b % n];
+            const float dx = pb.x - pa.x, dy = pb.y - pa.y, l = sqrtf(dx * dx + dy * dy);
+            if (l > 0) {
+                e[ne++] = (SDL_FPoint){-dy / l, dx / l};
+            }
+        }
+        if (ne == 0) {
+            nm[i] = (SDL_FPoint){0, 0};
+        } else if (ne == 1) {
+            nm[i] = e[0];
+        } else {
+            const float mx = (e[0].x + e[1].x) / 2, my = (e[0].y + e[1].y) / 2, m2 = mx * mx + my * my;
+            const float k = m2 > 0.0625f ? 1 / m2 : 16;   /* the mitre, kept to 4 at sharp turns */
+            nm[i] = (SDL_FPoint){mx * k, my * k};
+        }
     }
-    geom(NULL, v, n + 1, idx, n * 3);
 }
 
-static void strip(const SDL_FPoint *pt, int n, float t, UiColor c, bool closed)
+/* a stroke t window pixels wide along n points in window pixels, its
+ * colour from c0 at the first point to c1 at the last; under a pixel wide,
+ * a pixel wide and fainter */
+static void stroke_px(const SDL_FPoint *p, int n, float t, UiColor c0, UiColor c1, bool closed)
 {
-    SDL_Vertex v[2 * 4 * (ARC + 1) + 4];
-    int idx[6 * 4 * (ARC + 1) + 6];
-    if (n > 4 * (ARC + 1)) {
-        n = 4 * (ARC + 1);
+    if (n > SHAPE_PTS) {
+        n = SHAPE_PTS;
     }
-    const SDL_FColor col = fc(c);
+    if (n < 2 || t <= 0) {
+        return;
+    }
+    SDL_FPoint nm[SHAPE_PTS];
+    SDL_Vertex v[4 * SHAPE_PTS];
+    int idx[18 * SHAPE_PTS];
+    path_normals(p, n, closed, nm);
+    const float fade = fminf(t, 1), hi = t > 1 ? (t - 1) / 2 : 0, ho = hi + 1;
     for (int i = 0; i < n; i++) {
-        const SDL_FPoint a = pt[(i + n - 1) % n], b = pt[(i + 1) % n];
-        float dx = b.x - a.x, dy = b.y - a.y;
-        const float l = sqrtf(dx * dx + dy * dy);
-        dx = l > 0 ? dx / l : 1;
-        dy = l > 0 ? dy / l : 0;
-        const float nx = -dy * t / 2, ny = dx * t / 2;
-        v[i * 2] = (SDL_Vertex){{(pt[i].x + nx) * U.scale, (pt[i].y + ny) * U.scale}, col, {0, 0}};
-        v[i * 2 + 1] = (SDL_Vertex){{(pt[i].x - nx) * U.scale, (pt[i].y - ny) * U.scale}, col, {0, 0}};
+        SDL_FColor c = fc(ui_mix(c0, c1, closed ? 0 : (float)i / (float)(n - 1)));
+        c.a *= fade;
+        SDL_FColor clear = c;
+        clear.a = 0;
+        const float x = p[i].x, y = p[i].y, nx = nm[i].x, ny = nm[i].y;
+        v[i * 4] = (SDL_Vertex){{x + nx * ho, y + ny * ho}, clear, {0, 0}};
+        v[i * 4 + 1] = (SDL_Vertex){{x + nx * hi, y + ny * hi}, c, {0, 0}};
+        v[i * 4 + 2] = (SDL_Vertex){{x - nx * hi, y - ny * hi}, c, {0, 0}};
+        v[i * 4 + 3] = (SDL_Vertex){{x - nx * ho, y - ny * ho}, clear, {0, 0}};
     }
     int k = 0;
     for (int i = 0; i < (closed ? n : n - 1); i++) {
-        const int a = i * 2, b = ((i + 1) % n) * 2;
+        const int a = i * 4, b = ((i + 1) % n) * 4;
+        for (int j = 0; j < 3; j++) {
+            idx[k++] = a + j;
+            idx[k++] = a + j + 1;
+            idx[k++] = b + j;
+            idx[k++] = b + j;
+            idx[k++] = a + j + 1;
+            idx[k++] = b + j + 1;
+        }
+    }
+    geom(NULL, v, n * 4, idx, k);
+}
+
+/* a convex shape filled: n points around it in window pixels and their
+ * colours, its middle m and the middle's colour */
+static void fill_px(const SDL_FPoint *p, const SDL_FColor *col, int n, SDL_FPoint m, SDL_FColor mc)
+{
+    if (n > SHAPE_PTS) {
+        n = SHAPE_PTS;
+    }
+    if (n < 3) {
+        return;
+    }
+    SDL_FPoint nm[SHAPE_PTS];
+    SDL_Vertex v[2 * SHAPE_PTS + 1];
+    int idx[9 * SHAPE_PTS];
+    path_normals(p, n, true, nm);
+    /* outward: every normal of a convex shape turns the same way */
+    const float out = nm[0].x * (p[0].x - m.x) + nm[0].y * (p[0].y - m.y) < 0 ? -0.5f : 0.5f;
+    v[0] = (SDL_Vertex){m, mc, {0, 0}};
+    for (int i = 0; i < n; i++) {
+        SDL_FColor clear = col[i];
+        clear.a = 0;
+        v[1 + i * 2] = (SDL_Vertex){{p[i].x - nm[i].x * out, p[i].y - nm[i].y * out}, col[i], {0, 0}};
+        v[2 + i * 2] = (SDL_Vertex){{p[i].x + nm[i].x * out, p[i].y + nm[i].y * out}, clear, {0, 0}};
+    }
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        const int a = 1 + i * 2, b = 1 + ((i + 1) % n) * 2;
+        idx[k++] = 0;
+        idx[k++] = a;
+        idx[k++] = b;
         idx[k++] = a;
         idx[k++] = a + 1;
         idx[k++] = b;
@@ -887,31 +1168,72 @@ static void strip(const SDL_FPoint *pt, int n, float t, UiColor c, bool closed)
         idx[k++] = a + 1;
         idx[k++] = b + 1;
     }
-    geom(NULL, v, n * 2, idx, k);
+    geom(NULL, v, 2 * n + 1, idx, k);
+}
+
+void ui_round(float x, float y, float w, float h, float r, UiColor c)
+{
+    SDL_FPoint pt[SHAPE_PTS];
+    SDL_FColor col[SHAPE_PTS];
+    const int n = round_path(x, y, w, h, r, pt);
+    const SDL_FColor f = fc(c);
+    for (int i = 0; i < n; i++) {
+        col[i] = f;
+    }
+    fill_px(pt, col, n, (SDL_FPoint){(x + w / 2) * U.scale, (y + h / 2) * U.scale}, f);
+}
+
+void ui_round_grad(float x, float y, float w, float h, float r, UiColor top, UiColor bottom)
+{
+    SDL_FPoint pt[SHAPE_PTS];
+    SDL_FColor col[SHAPE_PTS];
+    const int n = round_path(x, y, w, h, r, pt);
+    for (int i = 0; i < n; i++) {
+        col[i] = fc(ui_mix(top, bottom, h > 0 ? (pt[i].y / U.scale - y) / h : 0));
+    }
+    fill_px(pt, col, n, (SDL_FPoint){(x + w / 2) * U.scale, (y + h / 2) * U.scale}, fc(ui_mix(top, bottom, 0.5f)));
+}
+
+void ui_capsule(float x, float y, float w, float h, bool lit, float a)
+{
+    const float k = h / 56.0f, r = h / 2;    /* (the main menu's are 56 tall) */
+    ui_round(x + 2 * k, y + 5 * k, w, h, r, ui_alpha(UI_BLACK, 0.45f * a));
+    ui_round_grad(x, y, w, h, r,
+                  ui_alpha(lit ? (UiColor){0x5E, 0xC2, 0x22, 0xFF} : (UiColor){0x1E, 0x4A, 0x0D, 0xFF}, 0.95f * a),
+                  ui_alpha(lit ? (UiColor){0x22, 0x6A, 0x0A, 0xFF} : (UiColor){0x09, 0x1E, 0x04, 0xFF}, 0.95f * a));
+    ui_round_grad(x + h * 0.22f, y + 3 * k, w - h * 0.44f, h * 0.46f, h * 0.23f,
+                  ui_alpha(UI_WHITE, (lit ? 0.30f : 0.12f) * a), ui_alpha(UI_WHITE, 0));
+    ui_round_outline(x, y, w, h, r, lit ? 2.5f : 1.5f, ui_alpha(lit ? UI_GREEN_HI : UI_GREEN_DIM, a));
+}
+
+void ui_capsule_text(float x, float y, const char *s, float size, int font, UiColor c, int align, float max_w)
+{
+    ui_text_fit(x + 1, y + 2, s, size, font, ui_alpha((UiColor){0, 0x0C, 0, 0xFF}, 0.55f * c.a / 255.0f), align,
+                max_w);
+    ui_text_fit(x, y, s, size, font, c, align, max_w);
+}
+
+void ui_polyline(const float *xy, int n, float t, UiColor c0, UiColor c1)
+{
+    SDL_FPoint pt[SHAPE_PTS];
+    n = n > SHAPE_PTS ? SHAPE_PTS : n;
+    for (int i = 0; i < n; i++) {
+        pt[i] = (SDL_FPoint){xy[i * 2] * U.scale, xy[i * 2 + 1] * U.scale};
+    }
+    stroke_px(pt, n, t * U.scale, c0, c1, false);
 }
 
 void ui_round_outline(float x, float y, float w, float h, float r, float t, UiColor c)
 {
-    SDL_FPoint pt[4 * (ARC + 1)];
-    strip(pt, round_path(x, y, w, h, r, pt), t, c, true);
+    SDL_FPoint pt[SHAPE_PTS];
+    stroke_px(pt, round_path(x, y, w, h, r, pt), t * U.scale, c, c, true);
 }
 
 /* a line in window pixels, t wide */
 static void line_px(float x0, float y0, float x1, float y1, float t, UiColor c)
 {
-    float dx = x1 - x0, dy = y1 - y0;
-    const float l = sqrtf(dx * dx + dy * dy);
-    if (l <= 0) {
-        return;
-    }
-    const float nx = -dy / l * t / 2, ny = dx / l * t / 2;
-    const SDL_FColor col = fc(c);
-    SDL_Vertex v[4] = {{{x0 + nx, y0 + ny}, col, {0, 0}},
-                       {{x1 + nx, y1 + ny}, col, {0, 0}},
-                       {{x1 - nx, y1 - ny}, col, {0, 0}},
-                       {{x0 - nx, y0 - ny}, col, {0, 0}}};
-    static const int idx[6] = {0, 1, 2, 0, 2, 3};
-    geom(NULL, v, 4, idx, 6);
+    const SDL_FPoint pt[2] = {{x0, y0}, {x1, y1}};
+    stroke_px(pt, 2, t, c, c, false);
 }
 
 void ui_line(float x0, float y0, float x1, float y1, float t, UiColor c)
@@ -933,14 +1255,15 @@ void ui_circle(float cx, float cy, float r, UiColor c)
 
 void ui_ring(float cx, float cy, float rx, float ry, float rot, float t, UiColor c)
 {
-    SDL_FPoint pt[4 * (ARC + 1)];
-    const int n = 4 * (ARC + 1);
+    SDL_FPoint pt[SHAPE_PTS];
+    const float s = U.scale;
+    const int n = 4 * arc_segs(fmaxf(rx, ry) * s);
     const float cr = cosf(rot), sr = sinf(rot);
     for (int i = 0; i < n; i++) {
         const float a = (float)(2 * M_PI * i / n), ex = cosf(a) * rx, ey = sinf(a) * ry;
-        pt[i] = (SDL_FPoint){cx + ex * cr - ey * sr, cy + ex * sr + ey * cr};
+        pt[i] = (SDL_FPoint){(cx + ex * cr - ey * sr) * s, (cy + ex * sr + ey * cr) * s};
     }
-    strip(pt, n, t, c, true);
+    stroke_px(pt, n, t * s, c, c, true);
 }
 
 void ui_image(UiTex *t, float x, float y, float w, float h, float alpha)
@@ -978,10 +1301,45 @@ void ui_unclip(void)
 
 /* ------------------------------------------------------------ layers */
 
+/* A layer of the overlay's: a texture of the presenter's that the commands
+ * after this go into (HleOvCmd's target), cleared at its first. */
+static UiTex *ov_layer_begin(UiTex *layer)
+{
+    if (!layer || layer->w != U.pw || layer->h != U.ph || !layer->ov) {
+        ui_texture_free(layer);
+        layer = SDL_calloc(1, sizeof(*layer));
+        if (!layer) {
+            return NULL;
+        }
+        layer->w = U.pw;
+        layer->h = U.ph;
+        layer->ov = hle_ov_tex_new((uint32_t)U.pw, (uint32_t)U.ph);
+        tex_blend(layer, UB_PREMUL);    /* (as the renderer's below) */
+    }
+    if (U.ntstack < 8) {
+        U.tstack[U.ntstack] = U.target;
+        memcpy(U.tclip[U.ntstack], U.clip, sizeof(U.clip));
+        U.ntstack++;
+        if (layer->ov) {
+            U.target = layer->ov;   /* (none left: drawn straight into the one under it) */
+        }
+        memset(U.clip, 0, sizeof(U.clip));
+    }
+    if (U.target == layer->ov && layer->ov) {
+        /* cleared even with nothing drawn into it: a command of none */
+        if (U.nc == U.cc) {
+            U.cc = U.cc ? U.cc * 2 : 64;
+            U.c = SDL_realloc(U.c, (size_t)U.cc * sizeof(*U.c));
+        }
+        U.c[U.nc++] = (HleOvCmd){.tex = 0, .blend = UB_BLEND, .first = (uint32_t)U.nv, .count = 0, .target = U.target};
+    }
+    return layer;
+}
+
 UiTex *ui_layer_begin(UiTex *layer)
 {
     if (U.ov) {
-        return layer;           /* the overlay draws straight */
+        return ov_layer_begin(layer);
     }
     if (!layer || layer->w != U.pw || layer->h != U.ph || !layer->t) {
         ui_texture_free(layer);
@@ -1013,6 +1371,14 @@ UiTex *ui_layer_begin(UiTex *layer)
 void ui_layer_end(void)
 {
     if (U.ov) {
+        if (U.ntstack) {
+            if (U.target && U.target != U.tstack[U.ntstack - 1] && U.nended < (int)SDL_arraysize(U.ended)) {
+                U.ended[U.nended++] = U.target;
+            }
+            U.ntstack--;
+            U.target = U.tstack[U.ntstack];
+            memcpy(U.clip, U.tclip[U.ntstack], sizeof(U.clip));
+        }
         return;
     }
     SDL_SetRenderTarget(U.r, U.ntargets ? U.targets[--U.ntargets] : NULL);
@@ -1020,7 +1386,7 @@ void ui_layer_end(void)
 
 void ui_layer_draw3d(UiTex *layer, float angle, float depth, float alpha)
 {
-    if (!layer || alpha <= 0.003f || U.ov) {
+    if (!layer || alpha <= 0.003f || (U.ov && (!layer->ov || layer->ov == U.target))) {
         return;
     }
     enum { COLS = 24 };
@@ -1192,69 +1558,172 @@ void ui_fx_flash_in(UiTex *t, float k, UiColor from)
 
 /* ------------------------------------------------------------ the console's look */
 
-void ui_backdrop(float k)
+/* the band between two circles (centres and radii in window pixels), its
+ * colour from co at the outer to ci at the inner, n segments */
+static void annulus_px(float ox, float oy, float ro, SDL_FColor co, float ix, float iy, float ri, SDL_FColor ci, int n)
 {
-    const float W = ui_w(), H = ui_h();
-    const double t = ui_time();
-    ui_rect_grad(0, 0, W, H, (UiColor){0x02, 0x0A, 0x02, 0xFF}, (UiColor){0x04, 0x16, 0x03, 0xFF});
-    /* the fog: slow green lights drifting */
-    for (int i = 0; i < 6; i++) {
-        const float ph = (float)(t * (0.05 + i * 0.013) + i * 1.7);
-        const float x = W * (0.5f + 0.42f * sinf(ph * 1.3f + i)), y = H * (0.5f + 0.38f * cosf(ph + i * 2.1f));
-        ui_glow(x, y, H * (0.55f + 0.15f * sinf(ph * 2)), ui_alpha((UiColor){0x3C, 0xA0, 0x10, 0xFF}, 0.22f * k));
+    SDL_Vertex v[2 * SHAPE_PTS];
+    int idx[6 * SHAPE_PTS];
+    n = n > SHAPE_PTS ? SHAPE_PTS : n;
+    for (int i = 0; i < n; i++) {
+        const float a = (float)(2 * M_PI * i / n), c = cosf(a), sn = sinf(a);
+        v[i * 2] = (SDL_Vertex){{ox + c * ro, oy + sn * ro}, co, {0, 0}};
+        v[i * 2 + 1] = (SDL_Vertex){{ix + c * ri, iy + sn * ri}, ci, {0, 0}};
     }
-    /* the linked hexagons, drifting and pulsing (the original dashboard's backdrop) */
-    {
-        const float hs = 46, hx = hs * 1.5f, hy = hs * 0.866f * 2;
-        const float ox = fmodf((float)(t * 6), hx * 2), oy = fmodf((float)(t * 3), hy);
-        for (int gx = -1; gx * hx < W + hx; gx++) {
-            for (int gy = -1; gy * hy < H * 0.7f + hy; gy++) {
-                const float x = gx * hx - ox, y = gy * hy + ((gx & 1) ? hy / 2 : 0) - oy;
-                const float wave = 0.5f + 0.5f * sinf((float)t * 1.3f + gx * 0.7f + gy * 1.1f);
-                const float a = 0.13f * k * wave * (1 - y / (H * 0.75f));
-                if (a <= 0.004f) {
-                    continue;
-                }
-                for (int s = 0; s < 6; s++) {
-                    const float a0 = (float)(s * M_PI / 3), a1 = (float)((s + 1) * M_PI / 3);
-                    ui_line(x + cosf(a0) * hs * 0.5f, y + sinf(a0) * hs * 0.5f, x + cosf(a1) * hs * 0.5f,
-                            y + sinf(a1) * hs * 0.5f, 1.2f, ui_alpha(UI_GREEN, a));
-                }
-            }
+    for (int i = 0; i < n; i++) {
+        const int a = i * 2, b = ((i + 1) % n) * 2;
+        idx[i * 6] = a;
+        idx[i * 6 + 1] = a + 1;
+        idx[i * 6 + 2] = b;
+        idx[i * 6 + 3] = b;
+        idx[i * 6 + 4] = a + 1;
+        idx[i * 6 + 5] = b + 1;
+    }
+    geom(NULL, v, n * 2, idx, n * 6);
+}
+
+/* A layer of about 270 lines from here to backdrop_soft_end, drawn over the
+ * whole window: for light without an edge in it. The backdrop's haze, smoke
+ * and wisps cover the window some twenty times over; in the window's own
+ * pixels, at each of its refreshes, that was all a small GPU could fill. */
+typedef struct Soft {
+    int div, pw, ph;
+    float scale;
+} Soft;
+
+static Soft backdrop_soft_begin(UiTex **layer)
+{
+    const Soft o = {U.ph / 270, U.pw, U.ph, U.scale};
+    if (o.div >= 2) {
+        U.pw = (o.pw + o.div - 1) / o.div;
+        U.ph = (o.ph + o.div - 1) / o.div;
+        U.scale = o.scale / (float)o.div;
+        *layer = ui_layer_begin(*layer);
+    }
+    return o;
+}
+
+static void backdrop_soft_end(UiTex *layer, Soft o)
+{
+    if (o.div >= 2) {
+        const SDL_FRect d = {0, 0, (float)(U.pw * o.div), (float)(U.ph * o.div)};
+        ui_layer_end();
+        U.pw = o.pw;
+        U.ph = o.ph;
+        U.scale = o.scale;
+        blit(layer, NULL, &d, (UiColor){0xFF, 0xFF, 0xFF, 0xFF});
+    }
+}
+
+void ui_backdrop(int kind)
+{
+    static UiTex *soft;
+    const float W = ui_w(), H = ui_h();
+    if (kind == UI_BG_DARK) {
+        ui_rect_grad(0, 0, W, H, (UiColor){0x02, 0x0A, 0x02, 0xFF}, (UiColor){0x04, 0x16, 0x03, 0xFF});
+        ui_rect_grad(0, 0, W, H * 0.25f, (UiColor){0, 0, 0, 160}, (UiColor){0, 0, 0, 0});
+        ui_rect_grad(0, H * 0.75f, W, H * 0.25f, (UiColor){0, 0, 0, 0}, (UiColor){0, 0, 0, 200});
+        return;
+    }
+    const double t = kind == UI_BG_MOVING ? ui_time() : 40.0;
+    const float k = 1;
+    const Soft small = backdrop_soft_begin(&soft);
+    ui_rect(0, 0, W, H, (UiColor){0, 0, 0, 0xFF});
+    static const UiColor deep = {0x2A, 0x86, 0x0C, 0xFF}, teal = {0x16, 0x78, 0x3A, 0xFF},
+                         lit = {0x5A, 0xC8, 0x18, 0xFF};
+    /* a faint haze over most of it: the black shows through only here
+     * and there */
+    for (int i = 0; i < 5; i++) {
+        const float ph = (float)(t * (0.02 + i * 0.006) + i * 2.7);
+        const float x = W * (0.5f + 0.42f * sinf(ph + i * 1.3f)), y = H * (0.5f + 0.36f * cosf(ph * 0.8f + i * 2.1f));
+        ui_glow(x, y, H * 1.3f, ui_alpha(i & 1 ? teal : deep, 0.07f * k));
+    }
+    /* the smoke: slow clouds swelling and thinning, the smaller ones denser */
+    for (int i = 0; i < 10; i++) {
+        const float d = hrand((uint32_t)i * 5u + 77u);
+        const float ph = (float)(t * (0.03 + i * 0.008) + i * 1.9);
+        const float x = W * (0.5f + 0.5f * sinf(ph * 1.2f + i * 0.8f)), y = H * (0.5f + 0.44f * cosf(ph * 0.9f + i * 2.3f));
+        ui_glow(x, y, H * (0.85f - 0.4f * d) * (1 + 0.2f * sinf(ph * 1.7f + i)),
+                ui_alpha(i & 1 ? teal : deep, (0.12f + 0.21f * d) * (0.8f + 0.2f * sinf(ph * 2.3f)) * k));
+    }
+    /* and wisps over them, rising and curling, each gathering and fading
+     * along its way: three puffs, the later ones trailing */
+    for (int i = 0; i < 20; i++) {
+        const uint32_t h = (uint32_t)i * 13u;
+        const float life = 9.0f + 5.0f * hrand(h + 1);
+        const float age = fmodf((float)t + hrand(h + 2) * life, life) / life;
+        const float swell = sinf(age * (float)M_PI);
+        const float curl = age * 5.0f + (float)i;
+        const float cx = W * hrand(h + 3) + (hrand(h + 4) - 0.5f) * W * 0.35f * age + sinf(curl) * W * 0.03f;
+        const float cy = H * (1.05f - 0.85f * age);
+        const float r = H * (0.16f + 0.14f * hrand(h + 5)) * (0.7f + 0.6f * age);
+        const UiColor c = i % 3 == 0 ? lit : i % 3 == 1 ? deep : teal;
+        for (int p = 0; p < 3; p++) {
+            const float b = (float)p * 0.35f;
+            ui_glow(cx - sinf(curl - b) * W * 0.02f * (float)p, cy + r * b, r * (1 - (float)p * 0.22f),
+                    ui_alpha(c, 0.15f * swell * (1 - (float)p * 0.25f) * k));
         }
     }
-    /* the floor's grid, receding */
-    const UiColor gl = ui_alpha(UI_GREEN, 0.10f * k);
-    const float horizon = H * 0.62f;
-    for (int i = 0; i <= 12; i++) {
-        const float z = fmodf((float)(i + fmod(t * 0.35, 1.0)), 12.f) / 12.f;
-        const float y = horizon + (H - horizon) * z * z;
-        ui_line(0, y, W, y, 1.2f, ui_alpha(gl, z));
-    }
-    for (int i = -12; i <= 12; i++) {
-        ui_line(W / 2 + i * W * 0.02f, horizon, W / 2 + i * W * 0.16f, H, 1.0f, gl);
-    }
-    /* specks rising */
-    for (int i = 0; i < 40; i++) {
-        const float sx = fmodf(i * 97.31f, 1.0f) * W;
-        const float sp = 0.02f + fmodf(i * 0.618f, 1.0f) * 0.05f;
-        const float sy = H - fmodf((float)(t * sp * H + i * 53.7), H + 20);
-        ui_glow(sx + 6 * sinf((float)t + i), sy, 3 + (i % 3), ui_alpha(UI_GREEN_HI, 0.5f * k));
+    backdrop_soft_end(soft, small);
+    /* specks of light rising, far and near: the far ones small and slow,
+     * the near ones larger, softer and faster; each twinkles, and fades at
+     * the top and bottom */
+    for (int i = 0; i < 90; i++) {
+        const uint32_t h = (uint32_t)i * 7u + 1000u;
+        const int layer = i < 45 ? 0 : i < 75 ? 1 : 2;
+        const float sp = (layer == 0 ? 0.012f : layer == 1 ? 0.026f : 0.05f) * (0.7f + 0.6f * hrand(h + 1));
+        const float span = H + 40;
+        const float sy = H + 20 - fmodf((float)(t * sp * H) + hrand(h + 2) * span, span);
+        const float sx = hrand(h + 3) * W + sinf((float)t * (0.3f + 0.4f * hrand(h + 4)) + (float)i) * (6.0f + (float)layer * 6);
+        const float edge = fminf(1, fminf(sy / (H * 0.15f), (H - sy) / (H * 0.1f)));
+        if (edge <= 0) {
+            continue;
+        }
+        const float a = (0.65f + 0.35f * sinf((float)t * (1.5f + 2.0f * hrand(h + 5)) + (float)i * 1.3f)) * edge * k;
+        const float r = layer == 0 ? 1.6f + hrand(h + 6) : layer == 1 ? 2.8f + 1.4f * hrand(h + 6) : 5.0f + 3.0f * hrand(h + 6);
+        ui_glow(sx, sy, r * 4.0f, ui_alpha(UI_GREEN, (layer == 2 ? 0.12f : 0.20f) * a));
+        ui_glow(sx, sy, r, ui_alpha(UI_GREEN_HI, (layer == 0 ? 0.65f : layer == 1 ? 0.9f : 0.5f) * a));
     }
     /* a vignette */
-    ui_rect_grad(0, 0, W, H * 0.25f, (UiColor){0, 0, 0, 160}, (UiColor){0, 0, 0, 0});
-    ui_rect_grad(0, H * 0.75f, W, H * 0.25f, (UiColor){0, 0, 0, 0}, (UiColor){0, 0, 0, 200});
+    ui_rect_grad(0, 0, W, H * 0.2f, (UiColor){0, 0, 0, 110}, (UiColor){0, 0, 0, 0});
+    ui_rect_grad(0, H * 0.8f, W, H * 0.2f, (UiColor){0, 0, 0, 0}, (UiColor){0, 0, 0, 140});
 }
 
 void ui_orb(float cx, float cy, float r, float pulse)
 {
     const double t = ui_time();
     const float p = 0.85f + 0.15f * sinf((float)t * 2.2f) + pulse * 0.3f;
-    ui_glow(cx, cy, r * 3.2f, ui_alpha((UiColor){0x50, 0xD0, 0x10, 0xFF}, 0.35f * p));
-    ui_glow(cx, cy, r * 1.9f, ui_alpha((UiColor){0x80, 0xFF, 0x30, 0xFF}, 0.45f * p));
-    ui_circle(cx, cy, r, (UiColor){0x1A, 0x50, 0x06, 0xFF});
-    ui_glow(cx - r * 0.25f, cy - r * 0.3f, r * 0.9f, ui_alpha(UI_GREEN_HI, 0.55f));
-    ui_glow(cx, cy, r * 1.05f, ui_alpha(UI_GREEN, 0.5f * p));
+    ui_glow(cx, cy, r * 3.4f, ui_alpha((UiColor){0x50, 0xD0, 0x10, 0xFF}, 0.30f * p));
+    ui_glow(cx, cy, r * 2.0f, ui_alpha((UiColor){0x80, 0xFF, 0x30, 0xFF}, 0.38f * p));
+    /* a sphere lit from the top left: circles shrinking toward the light,
+     * each a little nearer it, shaded from the dark rim to the lit top and
+     * blended from one to the next; at its edge the light from behind */
+    const float sc = U.scale, R = r * sc, X = cx * sc, Y = cy * sc;
+    const int seg = 4 * arc_segs(R);
+    const float ll = sqrtf(0.38f * 0.38f + 0.42f * 0.42f), lx = -0.38f / ll, ly = -0.42f / ll;
+    static const UiColor back = {0x5A, 0xC8, 0x1C, 0xFF}, rim = {0x07, 0x22, 0x03, 0xFF},
+                         mid = {0x22, 0x6C, 0x0B, 0xFF}, top = {0x58, 0xBA, 0x1E, 0xFF};
+    SDL_FColor pc = fc(back), clear = pc;
+    clear.a = 0;
+    annulus_px(X, Y, R + 0.5f, clear, X, Y, R - 0.5f, pc, seg);
+    float px = X, py = Y, pr = R - 0.5f;
+    enum { RINGS = 16 };
+    for (int i = 0; i <= RINGS; i++) {
+        const float f = (float)i / RINGS, e = f * f * (3 - 2 * f);
+        const float rr = R * 0.96f * (1 - f), off = R * 0.03f + (R * 0.96f - rr) * 0.62f;
+        const SDL_FColor c = fc(e < 0.55f ? ui_mix(rim, mid, e / 0.55f) : ui_mix(mid, top, (e - 0.55f) / 0.45f));
+        const float nx = X + lx * off, ny = Y + ly * off;
+        annulus_px(px, py, pr, pc, nx, ny, rr, c, seg);
+        px = nx;
+        py = ny;
+        pr = rr;
+        pc = c;
+    }
+    /* its light inside, pulsing */
+    ui_glow(cx, cy, r * 1.05f, ui_alpha(UI_GREEN, 0.22f * p));
+    /* the light's spot: soft, then its small sharp heart */
+    ui_glow(cx + lx * r * 0.54f, cy + ly * r * 0.54f, r * 0.42f, ui_alpha(UI_GREEN_HI, 0.30f));
+    ui_glow(cx + lx * r * 0.58f, cy + ly * r * 0.58f, r * 0.12f, ui_alpha(UI_WHITE, 0.6f));
     for (int i = 0; i < 3; i++) {
         const float rot = (float)(t * (0.4 + i * 0.25) + i * 1.1);
         ui_ring(cx, cy, r * (1.35f + i * 0.22f), r * (0.42f + i * 0.08f), rot, 2.0f,

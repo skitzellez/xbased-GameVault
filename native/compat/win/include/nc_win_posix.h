@@ -19,6 +19,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <sys/types.h>
 
 /* the CRT's own declarations first: the macros below rename some */
@@ -110,6 +111,8 @@ void nc_win_thread_name(const char *name);  /* the calling thread's */
  * gave none): the thread's handle, duplicated (still good once it ends; 0
  * none), and its time so far (ns; 0 none). */
 uintptr_t nc_thread_cpu_clock(pthread_t t);
+/* the clock done with (its thread's handle closed; 0 nothing) */
+void nc_thread_cpu_clock_close(uintptr_t clk);
 uint64_t nc_thread_cpu_ns(uintptr_t clk);
 
 /* POSIX's open: a file open here can be renamed or deleted meanwhile, as on
@@ -146,12 +149,35 @@ int nc_stat_ns(const char *path, uint64_t *mtime_ns, uint64_t *ctime_ns);
  * and for dates whose summer time differs from today's rules it is an hour
  * off. */
 int nc_file_times(const char *path, uint64_t ft[3]);
+/* What the file system tells of an entry with its name in one query: a
+ * folder or not, its size, its three times (FILETIMEs, UTC). From a network
+ * folder each query is a trip to the server, and stat with the times after
+ * it took two (#770). */
+typedef struct NcEntryInfo {
+    bool dir;
+    uint64_t size;
+    uint64_t ft[3];
+} NcEntryInfo;
+/* path's: 0, -1 not there */
+int nc_file_info(const char *path, NcEntryInfo *info);
+/* The entry of folder dir named name (no wildcards), as the file system
+ * matches names (its case ignored where it ignores case): its real name in
+ * real, its info; 1 found, 0 not in the folder, -1 the folder isn't there
+ * or no answer. */
+int nc_find_entry(const char *dir, const char *name, char *real, size_t cap, NcEntryInfo *info);
+/* Each entry of folder dir but . and .., its info with it, in one listing:
+ * -1 no such folder */
+int nc_dir_each(const char *dir, void (*fn)(void *ud, const char *name, const NcEntryInfo *info), void *ud);
 
 /* CLOCK_MONOTONIC from the invariant TSC, scaled (a read of a register, as
  * Linux's vDSO gives it); QueryPerformanceCounter otherwise. The kernel
  * reads the time at every call: winpthreads' clock_gettime through QPC was
  * a tenth of the guest CPU's thread. */
 int nc_clock_gettime(clockid_t clk, struct timespec *ts);
+/* CLOCK_MONOTONIC and CLOCK_MONOTONIC_COARSE as nanoseconds, for the
+ * readers at every kernel entry (kernel/ke.c) */
+uint64_t nc_monotonic_ns(void);
+uint64_t nc_coarse_ns(void);
 #undef clock_gettime
 #define clock_gettime nc_clock_gettime
 
@@ -196,13 +222,9 @@ typedef struct nc_siginfo {
 typedef unsigned long nc_sigset_t;
 #define sigset_t nc_sigset_t
 static inline int nc_sigemptyset(sigset_t *s) { *s = 0; return 0; }
-static inline int nc_sigfillset(sigset_t *s) { *s = ~0ul; return 0; }
 static inline int nc_sigaddset(sigset_t *s, int n) { *s |= 1ul << (n & 31); return 0; }
-static inline int nc_sigdelset(sigset_t *s, int n) { *s &= ~(1ul << (n & 31)); return 0; }
 #define sigemptyset nc_sigemptyset
-#define sigfillset nc_sigfillset
 #define sigaddset nc_sigaddset
-#define sigdelset nc_sigdelset
 #ifndef SIG_BLOCK
 #define SIG_BLOCK 0
 #define SIG_UNBLOCK 1

@@ -19,6 +19,7 @@ typedef struct In {
     bool view;              /* the gamepad's View button (V) */
     bool find;              /* F3, Ctrl+F */
     float mx, my, wheel;    /* the mouse, in 720p units */
+    bool wheel_ctrl;        /* the wheel turned with Ctrl held (the covers' size, #772) */
     bool click, moved, rclick;
     int clicks;             /* the left click's count (2: a double click) */
     bool held;              /* the left button held down (a drag) */
@@ -28,6 +29,9 @@ typedef struct In {
     SDL_Keycode key;        /* the key pressed (remapping), 0 none */
     SDL_Keymod mod;         /* the modifiers held with it */
     int pad_button;         /* the gamepad button pressed, -1 none */
+    int pad_with;           /* 1 + Guide or Back, held as it was pressed; 0 neither */
+    int pad_up;             /* 1 + the gamepad button let go, 0 none */
+    int pad_raw;            /* 1 + a controller's button SDL's mapping hasn't (im_pad_extra_button), 0 none */
     int mouse_button;       /* the mouse button pressed (SDL_BUTTON_*), 0 none (remapping) */
     int pad_axis;           /* an axis pushed past half: 1 + axis, negated for negative; 0 none */
     const char *text;       /* text typed (text fields) */
@@ -38,7 +42,7 @@ typedef struct In {
 enum Screen {
     SCR_MAIN, SCR_GAMES, SCR_GAME, SCR_GAME_SETTINGS, SCR_MODS, SCR_STATES, SCR_SETTINGS,
     SCR_REMAP, SCR_MEMORY, SCR_MEMORY_TITLE, SCR_ONLINE, SCR_ABOUT, SCR_INGAME, SCR_INGAME_SLOTS, SCR_STICKS,
-    SCR_TRIGGERS, SCR_BROWSE, SCR_FIND, SCR_COVER, SCR_PADMAP, SCR_GAME_SAVES, SCR_CALIB, SCR_COUNT
+    SCR_TRIGGERS, SCR_BROWSE, SCR_FIND, SCR_COVER, SCR_PADMAP, SCR_GAME_SAVES, SCR_CALIB, SCR_CROP, SCR_SHADER_OPTS, SCR_COUNT
 };
 
 typedef struct Dash {
@@ -74,6 +78,7 @@ typedef struct Dash {
     int remap_queue[64], remap_qn, remap_qi;
     SDL_Keycode remap_last_key;
     int remap_last_pad;
+    bool remap_second;          /* the controller's second element for it (#760) */
     /* ... the inputs' set: 0 the Duke's, 1 a steering wheel's (IW_*, #556),
      * 2 Steel Battalion's controller's (ISB_*, #373), and the wheel whose
      * own elements they take (-1: a gamepad and keys) */
@@ -125,7 +130,8 @@ typedef struct List {
     int *sel, *scroll;
     int visible;
     bool focused;
-    int head[8], nhead;     /* the rows that are headings (list_heading): not selectable */
+    int head[40], nhead;    /* the rows that are headings (list_heading): not selectable */
+    float fs;               /* its rows' text size (0: 26) */
 } List;
 void list_begin(List *l, float x, float y, float w, float h, float row_h);
 /* A row: its label and value; true when chosen (A, Enter, a click). delta:
@@ -164,11 +170,25 @@ void opt_choice_avail(List *l, enum UiStr label, const char *key, const char *co
                       int n, const char *def, const bool *avail, enum UiStr why);
 /* the next opt_choice, a game's: unset, it shows the game's own default v */
 void opt_next_game_default(const char *v);
+/* The next opt_choice's A (or a click on it) opens instead of stepping to
+ * the next value: opt_opened() true after it, once. */
+void opt_next_opens(void);
+bool opt_opened(void);
 void opt_bool(List *l, enum UiStr label, const char *key, bool def, bool flag_style);
 void opt_int(List *l, enum UiStr label, const char *key, int lo, int hi, int step, int def, const char *unit);
 /* The picture's calibration (#692, dash_calib.c): its row in the settings
  * (the global ones, or a game's), and its screen of test patterns. */
 void opt_calib(List *l);
+void opt_crop(List *l);
+void scr_crop(void);
+/* A CRT filter's or video signal's options (dash_shader.c, #805): v the
+ * setting's value, title its name. */
+void shader_opts_open(const char *v, bool sig, const char *title);
+void scr_shader_opts(void);
+/* The menu is over a game (its picture under it). */
+bool dash_over_game(void);
+/* The next dash_help_draw in a panel's width from x, not the screen's. */
+void dash_help_area(float x, float w);
 void scr_calib(void);
 void opt_videoflag(List *l, enum UiStr label, unsigned bit);
 
@@ -182,6 +202,11 @@ float draw_hints(const char *a, const char *b, const char *x, const char *y);
 /* one more hint at px (which: as draw_button_glyph's); its end's x */
 float draw_hint_at(float px, int which, const char *text);
 float draw_hint_named(float px, const char *glyph, const char *text, float fill);
+/* a hint's width as drawn (glyph: a named one's, else which's), and the
+ * hints drawn smaller while their row's w would pass the right margin
+ * (draw_hints_fit(0): as they are again) */
+float hint_width(int which, const char *glyph, const char *text);
+void draw_hints_fit(float w);
 /* The controls' test (#475) on: the screen's presses aren't the menu's */
 bool pad_testing(void);
 /* 0 A, 1 B, 2 X, 3 Y, 4 the triggers (LT RT), 5 View */
@@ -216,6 +241,11 @@ bool dash_find_has_arcade(void);
 const char *dash_find_desc(void);
 int dash_find_view(void);   /* 0 large covers, 1 small covers, 2 icons and names */
 void dash_find_next_view(void);
+/* the small covers' rows (3 to 6, ui.rows); a step bigger (dir < 0) or
+ * smaller of the covers, from the big cards to six rows (Ctrl and the
+ * wheel, #772) */
+int dash_find_rows(void);
+void dash_find_zoom(int dir);
 /* The search screen pushed; typing: the keyboard up at once */
 void dash_find_open(bool typing);
 void dash_find_clear(void);    /* no search, no filters */
@@ -230,6 +260,9 @@ void scr_find(void);
 /* The on-screen keyboard (dash_find.c) at (x, y), keys of ks, typing into
  * buf (cap) by the input given; true when Done is pressed. dash_text_type
  * and dash_text_rub_out: a text field's typing and backspace. */
+/* the width of a list beside dash_osk's keyboard and its keys' size, the
+ * list at most want, sp between them (narrower screens: both less) */
+void dash_osk_fit(float x, float want, float sp, float *lw, float *ks);
 bool dash_osk(float x, float y, float ks, const In *in, char *buf, size_t cap);
 void dash_text_type(char *buf, size_t cap, const char *s);
 void dash_text_rub_out(char *buf);
@@ -239,12 +272,17 @@ void dash_text_rub_out(char *buf);
  * dash_edit_type and dash_edit_rub_out type and delete at the caret (over
  * the selection, D.edit_anc to the caret, when there is one),
  * dash_edit_keys takes a keyboard's typing and keys (the arrows, Home, End,
- * Backspace, Delete; Ctrl a word, Shift selecting; Ctrl+A, C, X);
+ * Backspace, Delete; Ctrl a word, Shift selecting; Ctrl+A, C, X, Z, Y);
  * dash_edit_row is the field's row (list_row's), the text and its caret as
  * its value, a click placing the caret and a drag, a Shift+click or a
  * double click selecting: true when chosen (Enter). */
 void dash_edit_begin(const char *key, const char *text);
 void dash_edit_end(void);
+#ifdef __ANDROID__
+/* the phone's own keyboard for the next text input: a finger's (finger and
+ * the last input one), else the dashboard's */
+void dash_phone_keyboard(bool finger);
+#endif
 void dash_edit_type(const char *s);
 void dash_edit_rub_out(void);
 void dash_edit_left(void);

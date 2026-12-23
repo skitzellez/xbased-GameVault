@@ -58,7 +58,7 @@ static struct {
     bool connected;
     uint64_t asked;                     /* the last connect sent (ms, 0: none) */
     uint64_t heard;                     /* the engine's last datagram (ms) */
-    uint64_t frames_out, frames_in;
+    unsigned send_logged, name_logged, gone_logged;     /* the logs' counts (a few each) */
 } g_kai = { .fd = -1 };
 
 static uint64_t now_ms(void)
@@ -75,8 +75,7 @@ static void send_raw(const void *p, size_t len)
     }
     if (sendto(g_kai.fd, p, len, 0, (const struct sockaddr *)&g_kai.engine, sizeof(g_kai.engine)) < 0 &&
         nc_net_errno() != EAGAIN) {
-        static unsigned s_logged;
-        if (s_logged++ < 8) {
+        if (g_kai.send_logged++ < 8) {
             nc_log("xbased-native-net", "kai: send: %s", strerror(nc_net_errno()));
         }
     }
@@ -100,8 +99,7 @@ static bool find_engine(void)
         struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_DGRAM }, *res = NULL;
         const int e = getaddrinfo(c->kai_host, NULL, &hints, &res);
         if (e || !res) {
-            static unsigned s_logged;
-            if (s_logged++ < 4) {
+            if (g_kai.name_logged++ < 4) {
                 nc_log("xbased-native-net", "kai: no address for %s: %s", c->kai_host, gai_strerror(e));
             }
             return false;
@@ -160,8 +158,22 @@ static bool kai_init(void)
     }
     nc_net_nonblock(g_kai.fd);
     g_kai.run = arc4random();
-    atexit(nc_net_stop);                /* (an exit that runs them) */
+    /* (an exit that runs them; once for the process, whatever its runs) */
+    static bool s_atexit;
+    if (!s_atexit) {
+        s_atexit = true;
+        atexit(nc_net_stop);
+    }
     return true;                        /* the first connect from the network thread */
+}
+
+static void kai_end(void)
+{
+    if (g_kai.fd >= 0) {
+        nc_net_close(g_kai.fd);
+    }
+    memset(&g_kai, 0, sizeof(g_kai));
+    g_kai.fd = -1;
 }
 
 static void kai_input(const uint8_t *frame, size_t len)
@@ -173,7 +185,6 @@ static void kai_input(const uint8_t *frame, size_t len)
     memcpy(buf, "e;e;", 4);
     memcpy(buf + 4, frame, len);
     send_raw(buf, len + 4);
-    g_kai.frames_out++;
 }
 
 static int kai_fill(struct pollfd *fds, int max, int *timeout_ms)
@@ -235,7 +246,6 @@ static void kai_poll(struct pollfd *fds, int n)
         if (len > 4 && buf[2] == 'e' && buf[3] == ';') {
             if (len - 4 <= NC_NET_FRAME_MAX) {
                 nc_net_deliver(buf + 4, len - 4);
-                g_kai.frames_in++;
             }
         } else if (starts(buf, len, "keepalive")) {
             send_raw(buf, len);
@@ -260,8 +270,7 @@ static void kai_poll(struct pollfd *fds, int n)
                 /* the engine let us go (restarted, or told to): connected
                  * again after CONNECT_EVERY_MS */
                 buf[len] = 0;
-                static unsigned s_logged;
-                if (s_logged++ < 8) {
+                if (g_kai.gone_logged++ < 8) {
                     nc_log("xbased-native-net", "kai: the engine let us go (%s)", (const char *)buf);
                 }
                 g_kai.connected = false;
@@ -272,7 +281,6 @@ static void kai_poll(struct pollfd *fds, int n)
             nc_log("xbased-native-net", "kai: %s", (const char *)buf);
         } else if (len >= 14 && len <= NC_NET_FRAME_MAX) {
             nc_net_deliver(buf, len);       /* a bare frame */
-            g_kai.frames_in++;
         }
     }
 }
@@ -284,4 +292,5 @@ const NcNetBackend nc_net_kai = {
     .fill = kai_fill,
     .poll = kai_poll,
     .stop = kai_stop,
+    .end = kai_end,
 };

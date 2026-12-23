@@ -42,7 +42,17 @@ typedef struct NcDiscFile {
 } NcDiscFile;
 
 bool nc_disc_open(NcDisc *d, int fd);
+/* The image let go: its layers (memory, CHD, CCI, NBD, drive, folder), its
+ * descriptor, and the overlay with the mods' files. */
 void nc_disc_close(NcDisc *d);
+/* The run's stop, before the threads that read the disc are joined: a read
+ * waiting on an NBD server or for a drive's disc to come back lets go,
+ * failed (nc_nbd_abort, nc_gdox_abort_wait). */
+void nc_disc_abort(void);
+/* The run's end, after its disc closed: the image in memory let go, nothing
+ * wanted (nc_ram_image_end), the disc's logs as before the first run. A
+ * drive's disc is given back by nc_gdox_shutdown. */
+void nc_disc_end(void);
 /* The image into memory before the title runs (#696, ram_image.h): the
  * parts the disc's files and folders take, when the app wants it. */
 void nc_disc_load_ram(NcDisc *d);

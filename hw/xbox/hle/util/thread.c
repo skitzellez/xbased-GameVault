@@ -34,6 +34,41 @@ bool hle_cond_timedwait(HleCond *c, HleMutex *m, int ms)
     return pthread_cond_timedwait(&c->c, &m->m, &ts) == 0;
 }
 
+#ifdef __APPLE__
+/* macOS: Grand Central Dispatch's semaphores */
+void hle_sem_init(HleSem *s, int init)
+{
+    s->s = dispatch_semaphore_create(init > 0 ? init : 0);
+}
+
+void hle_sem_destroy(HleSem *s)
+{
+    if (s->s) {
+        dispatch_release(s->s);
+        s->s = NULL;
+    }
+}
+
+void hle_sem_post(HleSem *s)
+{
+    dispatch_semaphore_signal(s->s);
+}
+
+void hle_sem_wait(HleSem *s)
+{
+    dispatch_semaphore_wait(s->s, DISPATCH_TIME_FOREVER);
+}
+
+bool hle_sem_trywait(HleSem *s)
+{
+    return dispatch_semaphore_wait(s->s, DISPATCH_TIME_NOW) == 0;
+}
+
+bool hle_sem_timedwait(HleSem *s, int ms)
+{
+    return dispatch_semaphore_wait(s->s, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * 1000000)) == 0;
+}
+#else
 void hle_sem_init(HleSem *s, int init)
 {
     sem_init(&s->s, 0, (unsigned)init);
@@ -75,6 +110,7 @@ bool hle_sem_timedwait(HleSem *s, int ms)
     }
     return r == 0;
 }
+#endif
 
 void hle_event_init(HleEvent *e, bool set)
 {
@@ -154,9 +190,14 @@ struct HleTimer {
     HleTimer *next;
 };
 
+/* The timer thread and its lock are the process's (kept on purpose: it
+ * waits on its condition with no timer armed between runs, touching nothing
+ * of one); the timers are their owners', freed by them (hle_timer_free). */
 static pthread_mutex_t g_tm = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_tc;
 static HleTimer *g_timers;
+static HleTimer *g_firing;      /* the one whose callback runs now (g_tm) */
+static pthread_cond_t g_fired;  /* ... and it returned */
 static pthread_once_t g_tonce = PTHREAD_ONCE_INIT;
 
 static void *timer_thread(void *arg)
@@ -176,9 +217,12 @@ static void *timer_thread(void *arg)
         }
         if (due) {
             due->deadline_ms = -1;
+            g_firing = due;
             pthread_mutex_unlock(&g_tm);
             due->cb(due->opaque);
             pthread_mutex_lock(&g_tm);
+            g_firing = NULL;
+            pthread_cond_broadcast(&g_fired);
             continue;
         }
         if (next == INT64_MAX) {
@@ -194,6 +238,7 @@ static void *timer_thread(void *arg)
 static void timers_start(void)
 {
     monotonic_cond_init(&g_tc);
+    pthread_cond_init(&g_fired, NULL);
     pthread_t t;
     pthread_create(&t, NULL, timer_thread, NULL);
     pthread_setname_np(t, "hle-timers");
@@ -220,4 +265,23 @@ void hle_timer_mod(HleTimer *t, int64_t deadline_ms)
     t->deadline_ms = deadline_ms;
     pthread_cond_broadcast(&g_tc);
     pthread_mutex_unlock(&g_tm);
+}
+
+void hle_timer_free(HleTimer *t)
+{
+    if (!t) {
+        return;
+    }
+    pthread_mutex_lock(&g_tm);
+    while (g_firing == t) {
+        pthread_cond_wait(&g_fired, &g_tm);    /* (it may arm itself again: unlinked below) */
+    }
+    for (HleTimer **pp = &g_timers; *pp; pp = &(*pp)->next) {
+        if (*pp == t) {
+            *pp = t->next;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_tm);
+    free(t);
 }

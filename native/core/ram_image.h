@@ -48,6 +48,9 @@ typedef struct NcRamSource {
 void nc_ram_image_load(int fd, const NcRamPart *parts, size_t n, const NcRamSource *src);
 bool nc_ram_image_read(int fd, void *buf, size_t len, uint64_t off);
 void nc_ram_image_detach(int fd);
+/* The run's end (nc_disc_end): the image let go if its disc wasn't closed,
+ * nothing wanted or loaded, as before the first run. */
+void nc_ram_image_end(void);
 
 #ifdef __cplusplus
 }

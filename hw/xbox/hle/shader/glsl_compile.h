@@ -23,6 +23,8 @@ typedef enum HleShaderStage {
 } HleShaderStage;
 
 void hle_glsl_init(void);
+/* Its tables built, ahead of the first shader (any thread) */
+void hle_glsl_warm(void);
 /* Returns g_malloc'd SPIR-V words (free with g_free) or NULL; logs errors
  * with tag xbased-hle-glsl. */
 uint32_t *hle_glsl_compile(HleShaderStage stage, const char *src,

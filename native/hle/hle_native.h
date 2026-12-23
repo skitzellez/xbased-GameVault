@@ -17,6 +17,31 @@ extern "C" {
 /* Before the guest runs: the HLE layer's init and its title start
  * (push-buffer mode). */
 void nc_hle_boot(NcKernel *k, NcVm *vm, NcCpu *cpu, const NcCpuContext *boot);
+/* The run's end (core.c nc_core_end). Phase 1, after the vCPU thread
+ * returned and before any device or the VM goes: the decoder stopped, the
+ * run's GPU work done (its landings and reports in guest memory), the
+ * memory protections given back; nothing of the run runs or writes guest
+ * RAM after it. Phase 2 (nc_hle_end, before nc_dev_end and nc_vm_end): the
+ * run's GPU objects let go of, the title's shader caches written, every
+ * table as a new process has it; the device, the presenter (still showing
+ * the run's last picture), the overlay and the back end's threads stay.
+ * Both do nothing without a run (nc_hle_end calls nc_hle_stop if needed). */
+void nc_hle_stop(void);
+void nc_hle_end(void);
+/* At the app's start, once, before the first nc_hle_boot (any thread, the
+ * presenter's after it): the Vulkan device, its queues and the presenter's
+ * readiness for the process, so nc_present_frame and the overlay work with
+ * no run. False when there is none (no Vulkan, the device lacks what the
+ * HLE GPU needs, or it was lost): why (n bytes) says so, for the app's
+ * fallback to its own renderer. */
+bool nc_hle_gpu_init(char *why, size_t n);
+/* The app's first screen up, no run: the shaders every title draws by while
+ * its own are built, made in the background (their first build takes a driver
+ * seconds; later starts have them from their cache). Any thread, more than
+ * once is fine. */
+void nc_hle_warm(void);
+/* The device lost in this process (it stays lost): why, else NULL. */
+const char *nc_hle_gpu_lost_why(void);
 
 /* Why the title can't run on this device (the HLE GPU did not start), or
  * NULL. */
@@ -35,6 +60,11 @@ int nc_hle_fatal_kind(void);
 void nc_hle_set_render_scale(int scale);
 /* Anisotropic filtering forced on the game's textures: 0 (the game's own), 2-16. */
 void nc_hle_set_anisotropy(int level);
+/* Before boot: where Vulkan's entry point comes from instead of the system's
+ * loader (a GPU driver of the user's own: app/gpu_driver.c on Android); its
+ * vkGetInstanceProcAddr, or NULL to take the system's after all. Called once,
+ * when the device is made; name says which driver in the log. */
+void nc_hle_set_vk_loader(void *(*loader)(void), const char *name);
 /* Before boot: the app's "Asynchronous shader compilation" and "Build cached
  * shaders before starting" settings (hw/xbox/hle/vk/pipeasync.h). */
 void nc_hle_set_pipeline_options(bool async, bool prebuild, bool hybrid);
@@ -47,6 +77,7 @@ void nc_hle_save_caches(void);
  * dropped when nothing is translated yet. */
 extern HleCpu nc_hle_regs;
 void nc_hle_host_init(NcKernel *k, NcVm *vm, NcCpu *cpu);
+void nc_hle_host_end(void);
 void nc_hle_host_flush(void);
 void nc_hle_host_flush_discard(void);
 
@@ -62,6 +93,11 @@ void nc_hle_after_sysop(NcKernel *k);
 /* Guest-write tracking (dirty.c), from any thread's SIGSEGV/SIGBUS: a write
  * to a page protected for tracking. Returns false if it isn't one. */
 bool nc_hle_dirty_fault(const siginfo_t *info, void *ucontext);
+#if defined(__aarch64__)
+/* A guest store the host made into [pa, pa + len) on a tracked page (vm.c's
+ * large host pages): counted as the guest's own would be. */
+void nc_hle_guest_stored(uint32_t pa, uint32_t len);
+#endif
 /* A watched code page's first store (core.c): its translations go. */
 void nc_core_code_written(uint32_t pa);
 

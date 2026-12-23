@@ -118,7 +118,8 @@ static inline uint32_t f(uint32_t r, const uint8_t *k)
            g_sp[6][(rotr(r, 3) ^ k[6]) & 0x3F] | g_sp[7][(rotr(r, 31) ^ k[7]) & 0x3F];
 }
 
-static uint64_t run(const NcArcDes *d, uint64_t x, bool dec)
+/* a block decrypted */
+static uint64_t run(const NcArcDes *d, uint64_t x)
 {
     uint64_t ip = 0;
     for (int b = 0; b < 8; b++) {
@@ -127,7 +128,7 @@ static uint64_t run(const NcArcDes *d, uint64_t x, bool dec)
     uint32_t l = (uint32_t)(ip >> 32), r = (uint32_t)ip;
     for (int i = 0; i < 16; i++) {
         const uint32_t t = r;
-        r = l ^ f(r, d->k[dec ? 15 - i : i]);
+        r = l ^ f(r, d->k[15 - i]);
         l = t;
     }
     const uint64_t pre = (uint64_t)r << 32 | l, *fp = &g_fp[0][0];
@@ -136,16 +137,6 @@ static uint64_t run(const NcArcDes *d, uint64_t x, bool dec)
         out |= fp[b * 256 + (pre >> (56 - 8 * b) & 0xFF)];
     }
     return out;
-}
-
-uint64_t nc_arc_des_encrypt(const NcArcDes *d, uint64_t block)
-{
-    return run(d, block, false);
-}
-
-uint64_t nc_arc_des_decrypt(const NcArcDes *d, uint64_t block)
-{
-    return run(d, block, true);
 }
 
 /* ------------------------------------------------------------ the board's */
@@ -171,20 +162,10 @@ void nc_arc_des_board_key(NcArcDes *d, const uint8_t key[8])
     nc_arc_des_key(d, le64(key));     /* the board takes its key's bytes the other way round */
 }
 
-static void board(const NcArcDes *d, void *buf, size_t n, bool dec)
+void nc_arc_des_board_decrypt(const NcArcDes *d, void *buf, size_t n)
 {
     uint8_t *p = buf;
     for (size_t i = 0; i + 8 <= n; i += 8) {
-        put_le64(p + i, run(d, le64(p + i), dec));
+        put_le64(p + i, run(d, le64(p + i)));
     }
-}
-
-void nc_arc_des_board_decrypt(const NcArcDes *d, void *buf, size_t n)
-{
-    board(d, buf, n, true);
-}
-
-void nc_arc_des_board_encrypt(const NcArcDes *d, void *buf, size_t n)
-{
-    board(d, buf, n, false);
 }

@@ -36,6 +36,12 @@
 
 static uint8_t *g_snap;
 static uint64_t g_snap_vblank;
+/* nc_memscan_poll's: vblanks polled, the command last seen, "mats1"'s
+ * second half next and its word */
+static unsigned g_polls;
+static char g_last[NC_PROP_VALUE_MAX];
+static bool g_mats_next;
+static uint32_t g_mats_word;
 
 static uint32_t va_of(const NcVm *vm, uint32_t pa)
 {
@@ -305,25 +311,21 @@ static void log_word(const NcVm *vm, uint32_t va)
 
 void nc_memscan_poll(const NcVm *vm)
 {
-    static unsigned polls;
-    static char last[NC_PROP_VALUE_MAX];
-    static bool mats_next;
-    static uint32_t mats_word;          /* "mats1:<va>": that guest word at both ends */
-    if (mats_next) {
-        mats_next = false;              /* "mats1": over one vblank */
-        log_word(vm, mats_word);
+    if (g_mats_next) {
+        g_mats_next = false;            /* "mats1": over one vblank */
+        log_word(vm, g_mats_word);
         mats(vm);
         return;
     }
-    if (polls++ % 30) {
+    if (g_polls++ % 30) {
         return;
     }
     char v[NC_PROP_VALUE_MAX] = "";
-    if (hle_prop_get("debug.xbased.memscan", v) <= 0 || !strcmp(v, last)) {
+    if (hle_prop_get("debug.xbased.memscan", v) <= 0 || !strcmp(v, g_last)) {
         return;
     }
-    const bool first = !last[0] && polls == 1;
-    snprintf(last, sizeof(last), "%s", v);
+    const bool first = !g_last[0] && g_polls == 1;
+    snprintf(g_last, sizeof(g_last), "%s", v);
     if (first) {
         return;                         /* the value at start */
     }
@@ -344,9 +346,21 @@ void nc_memscan_poll(const NcVm *vm)
     } else if (!strcmp(v, "mats")) {
         mats(vm);
     } else if (!strncmp(v, "mats1", 5)) {
-        mats_word = v[5] == ':' ? (uint32_t)strtoul(v + 6, NULL, 16) : 0;
-        log_word(vm, mats_word);
+        /* "mats1:<va>": that guest word at both ends */
+        g_mats_word = v[5] == ':' ? (uint32_t)strtoul(v + 6, NULL, 16) : 0;
+        log_word(vm, g_mats_word);
         snap(vm);
-        mats_next = true;
+        g_mats_next = true;
     }
+}
+
+void nc_memscan_end(void)
+{
+    free(g_snap);
+    g_snap = NULL;
+    g_snap_vblank = 0;
+    g_polls = 0;
+    g_last[0] = 0;
+    g_mats_next = false;
+    g_mats_word = 0;
 }

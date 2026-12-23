@@ -17,10 +17,13 @@ typedef struct LibGame {
     UiTex *icon_tex, *cover_tex;
     bool cover_tried;       /* its file looked for */
     uint8_t own_cover;      /* library.c's: 0 not looked at, 1 the key's cover, 2 a cover of its own (#671) */
-#ifdef XBASED_UWP
     bool icon_tried;        /* the same, its icon */
     unsigned pic_asked[2];  /* library.c's: the last read asked for (icon, cover) */
-#endif
+    double pic_used[2];     /* library.c's: when last drawn (icon, cover), ui_time */
+    int pic_w[2], pic_h[2]; /* library.c's: the texture's size (0 none) */
+    int pic_src[2];         /* library.c's: the file's height (0 not read yet) */
+    int pic_ask_h[2];       /* library.c's: the height the last read was asked at (0 the file's) */
+    bool pic_none[2];       /* library.c's: the last read gave no picture */
     int64_t mtime;
     char orig[128];         /* renamed: the disc's own name; "" otherwise */
     bool hidden;            /* hidden from the Games screen (lib_show_hidden) */
@@ -34,9 +37,7 @@ typedef struct LibGame {
     bool gone, dup;
     bool replaced;          /* its file changed: another entry has it now */
     bool fetch_tried;       /* box art looked for online this run */
-#ifdef XBASED_UWP
     bool fetch_if_none;     /* queued by lib_fetch_all_covers: fetched only if there's no cover yet */
-#endif
     unsigned seen;          /* the scan pass that found it last */
     bool loose;             /* not the library's: the disc in a drive (dash_disc.c), lib_adopt's */
     uint8_t arc_key;        /* a Chihiro game's key: 0 not looked for yet, else 1 + nc_arc_key's (native/arcade/pic.h) */
@@ -62,6 +63,16 @@ const char *lib_publisher(const LibGame *g);
 /* Textures for the ones on screen (the UI's thread). */
 UiTex *lib_icon(LibGame *g);
 UiTex *lib_cover(LibGame *g);
+/* its cover made for a picture h high (the UI's units: made at the screen's
+ * pixels, not the file's), larger later if a larger one is asked */
+UiTex *lib_cover_fit(LibGame *g, float h);
+/* its cover being read (no picture yet, none found either) */
+bool lib_cover_wait(const LibGame *g);
+/* a game about to run: the covers and icons kept cut down to a few (those
+ * drawn last), the rest read again when the dashboard is back */
+void lib_pictures_trim(void);
+/* g's cover and icon let go (an entry that isn't the library's: the drive's) */
+void lib_pictures_drop(LibGame *g);
 /* Box art: g's (or every game's without one) fetched on a thread. */
 void lib_fetch_cover(LibGame *g);
 /* how the cover lib_fetch_cover asked for ended, once (0: not yet) */
@@ -93,6 +104,8 @@ bool lib_locked(const LibGame *g);
 /* A game with this key ("%08X.%u", any case) is in the library (its file
  * found by the scan): its icon and cover are the library's. */
 bool lib_has_key(const char *key);
+/* Any version of this title ID in the library (none gone) */
+bool lib_has_title(uint32_t title_id);
 void lib_shutdown(void);
 /* A PNG (or JPEG) file as a texture, NULL if it can't be read. */
 UiTex *lib_load_png(const char *path);

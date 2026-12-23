@@ -44,6 +44,14 @@ static void lib_ranges(HleTitle *t)
     }
 }
 
+/* The run's end (nc_hle_end, after hle_title_stop): the headers read and
+ * the probes forgotten */
+void hle_title_end(void)
+{
+    memset(g_hdr, 0, sizeof(g_hdr));
+    hle_probe_end();
+}
+
 void hle_title_start(void)
 {
     uint64_t fp = hle_xbe_guest_fingerprint();

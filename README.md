@@ -71,8 +71,9 @@ GPL-3.0, the same as xbased (see `COPYING` and `LICENSE`). The full source of ev
 </p>
 
 <p align="center">
-  <b>The original Xbox, on your PC.</b><br>
-  xbased is an original Xbox emulator for Windows, Linux and Xbox Series X|S.<br>
+  <b>The original Xbox, on your device.</b><br>
+  xbased is an original Xbox emulator for Windows, Linux and Xbox Series X|S,<br>
+  with new experimental versions for Mac and Android.<br>
   It's free and open source, and it comes with a dashboard that looks like a console.
 </p>
 
@@ -82,9 +83,9 @@ GPL-3.0, the same as xbased (see `COPYING` and `LICENSE`). The full source of ev
 </p>
 
 <p align="center">
-  <b>New in 1.3.0</b> · xbased now plays Sega Chihiro arcade games, and it supports steering wheels,
-  light guns and the Steel Battalion controller
-  (<a href="https://github.com/crazyriddler/xbased/issues/638">announcement</a>).
+  <b>New in 1.4.0</b> · xbased runs on ARM64 too, with experimental versions for Linux on ARM64,
+  Mac with Apple Silicon and Android phones and tablets
+  (<a href="docs/MAC.md">Mac guide</a>, <a href="docs/ANDROID.md">Android guide</a>).
 </p>
 
 <p align="center">
@@ -96,7 +97,9 @@ GPL-3.0, the same as xbased (see `COPYING` and `LICENSE`). The full source of ev
   <a href="https://xbased-emu.com"><img src="https://img.shields.io/badge/website-xbased--emu.com-6fd12a?style=for-the-badge&labelColor=0b1a06" alt="Website"></a>
   <a href="https://github.com/crazyriddler/xbased/releases/latest"><img src="https://img.shields.io/github/v/release/crazyriddler/xbased?style=for-the-badge&color=6fd12a&labelColor=0b1a06&label=download" alt="Download"></a>
   <img src="https://img.shields.io/badge/Windows-x64-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=windows&logoColor=white" alt="Windows x64">
-  <img src="https://img.shields.io/badge/Linux-AppImage-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=linux&logoColor=white" alt="Linux AppImage">
+  <img src="https://img.shields.io/badge/Linux-x64_%7C_ARM64-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=linux&logoColor=white" alt="Linux AppImage, x64 and ARM64">
+  <a href="docs/MAC.md"><img src="https://img.shields.io/badge/macOS-Apple_Silicon-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=apple&logoColor=white" alt="macOS on Apple Silicon"></a>
+  <a href="docs/ANDROID.md"><img src="https://img.shields.io/badge/Android-APK-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=android&logoColor=white" alt="Android APK"></a>
   <a href="docs/XBOX.md"><img src="https://img.shields.io/badge/Xbox_Series_X%7CS-Developer_Mode-6fd12a?style=for-the-badge&labelColor=0b1a06" alt="Xbox Series X|S in Developer Mode"></a>
   <img src="https://img.shields.io/badge/Vulkan-renderer-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=vulkan&logoColor=white" alt="Vulkan">
   <a href="COPYING"><img src="https://img.shields.io/badge/license-GPL--3.0-6fd12a?style=for-the-badge&labelColor=0b1a06" alt="GPL-3.0"></a>
@@ -122,15 +125,15 @@ GPL-3.0, the same as xbased (see `COPYING` and `LICENSE`). The full source of ev
 </table>
 
 <!-- trailer -->
-https://github.com/user-attachments/assets/bf62adff-002a-4dc6-9b28-eee775181646
+https://github.com/user-attachments/assets/f0299286-8b55-41b2-979c-55adafe948a0
 
-<p align="center"><sub><a href="https://youtu.be/0Kq3bW7XKxI">Watch on YouTube</a> · <a href="https://github.com/crazyriddler/xbased/releases/download/v1.0/xbased-trailer-1080p60.mp4">Download in 1080p60</a></sub></p>
+<p align="center"><sub><a href="https://youtu.be/xuML950aKMM">Watch on YouTube</a> · <a href="https://github.com/crazyriddler/xbased/releases/download/v1.0/xbased-trailer-1080p60.mp4">Download in 1080p60</a></sub></p>
 <!-- /trailer -->
 
 ---
 
-**xbased** plays original Xbox games on a PC, and on an Xbox Series X|S in
-Developer Mode. It also plays Sega Chihiro arcade games, from the arcade
+**xbased** plays original Xbox games on a PC, on an Xbox Series X|S in
+Developer Mode, and now on a Mac or an Android phone. It also plays Sega Chihiro arcade games, from the arcade
 board Sega built on the Xbox. It reimplements the Xbox kernel
 and renders the NV2A graphics at a high level on Vulkan, the MCPX audio is
 emulated accurately, and everything runs from a dashboard of its own made to
@@ -140,14 +143,18 @@ feel like a console. You don't need a BIOS, an MCPX ROM or a hard disk image.
 
 | Platform | File | |
 |---|---|---|
-| **Windows** 10/11 (x64) | `xbased-1.3.7-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
-| **Linux** (x86-64) | `xbased-1.3.7-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
-| **Xbox** Series X\|S (Developer Mode) | `xbased-1.3.7-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
+| **Windows** 10/11 (x64) | `xbased-1.4.6-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
+| **Linux** (x86-64) | `xbased-1.4.6-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
+| **Linux** (ARM64), experimental | `xbased-1.4.6-aarch64.AppImage` | The same as on x86-64, for ARM computers. |
+| **Mac** (Apple Silicon), experimental | `xbased-1.4.6-macos-arm64.zip` | Unzip it and move `xbased.app` to Applications. It needs macOS 13 or newer, and the [Mac guide](docs/MAC.md) shows how to open it the first time. |
+| **Android** (ARM64), experimental | `xbased-1.4.6-android-arm64.apk` | Open it on the phone or tablet to install it. It needs Android 10 or newer, and the [Android guide](docs/ANDROID.md) has the steps. On Snapdragon phones the Turnip driver is highly recommended, since with Qualcomm's own many games draw wrong. |
+| **Xbox** Series X\|S (Developer Mode) | `xbased-1.4.6-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
 
-You can get all three from **[Releases](https://github.com/crazyriddler/xbased/releases/latest)**.
+You can get them all from **[Releases](https://github.com/crazyriddler/xbased/releases/latest)**.
 
 You'll need a graphics card with Vulkan 1.1 or newer (1.3 works best), a CPU
-with SSE4.1 and your own game images (ISO or XISO) dumped from discs you own.
+with SSE4.1 and POPCNT (an Intel Core i, an AMD FX or newer) or any 64-bit ARM
+processor, and your own game images (ISO or XISO) dumped from discs you own.
 A Chihiro game needs its GD-ROM dump (cue, gdi or CHD) with the game's MAME
 zip beside it, or the game's extracted folder.
 xbased doesn't include any copyrighted Xbox or Sega software. On the Xbox you need the
@@ -169,9 +176,9 @@ console in Developer Mode and a USB drive for your games.
   G-Sync or FreeSync, full screen can switch to the monitor's highest mode
   that's a multiple of 60 Hz (Settings › Video › Full screen refresh), so
   every frame stays on screen for the same time.
-- Overscan and crop hide a game's borders all round, or its sides and its top
-  and bottom separately, for all games or for one. What's cut stays cut,
-  also beside a 4:3 picture.
+- Overscan and crop hide a game's borders all round, or each edge on its
+  own, for all games or for one. What's cut stays cut, also beside a 4:3
+  picture.
 - You can quit from the gamepad, and it asks you to confirm first.
 - When a new release comes out, xbased offers it as it starts and installs it
   by itself. You can turn the check off in Settings › Interface.
@@ -235,7 +242,7 @@ console in Developer Mode and a USB drive for your games.
   original look.
 - The CRT filters include soft scanlines, a classic TV, an arcade monitor and
   RetroArch's CRT Guest Advanced, Lottes and Geom shaders. There's also
-  Blur Busters' CRT beam simulator for 120, 180 and 240 Hz displays, and your
+  Blur Busters' CRT beam simulator for 120 to 480 Hz displays, and your
   own `.slangp` presets work too ([shaders/README.md](shaders/README.md)).
 - The video signal can look like NTSC composite, S-Video, PAL composite or RF,
   on its own or under any CRT filter.
@@ -296,13 +303,12 @@ console in Developer Mode and a USB drive for your games.
 - The Xbox Communicator puts a voice headset in player 1's controller, using
   your PC's microphone and speakers, for games with voice chat or voice
   commands.
-- The sticks reach the same range as the Xbox controller's. A modern stick
-  moves in a circle, and xbased stretches it to the Duke's full square so
-  diagonals register. A screen shows both sticks live, the range games expect
-  and the range yours reaches. Each stick gets its own range, shape and dead
-  zones there, so slowing the aim on the right stick leaves the left one as
-  it was. The triggers have their own calibration screen for the dead zone
-  and the full press.
+- The sticks keep their round range with a 5% dead zone, and either one can
+  be made square. A screen shows both sticks live, the full range and the
+  range yours reaches. Each stick gets its own range, shape and dead zones
+  there, so slowing the aim on the right stick leaves the left one as it
+  was. The triggers have their own calibration screen for the dead zone and
+  the full press.
 - PAL games run at 60 Hz, like a console with its PAL-60 setting on. You can
   pick 50 Hz instead, for all games or for one.
 - Sound can be stereo or 5.1 surround. In 5.1 you get the games' Dolby
@@ -333,7 +339,8 @@ console in Developer Mode and a USB drive for your games.
 
 ### Wheels, light guns and more
 - **Steering wheels.** Any wheel your PC sees works, with its own page
-  for the buttons, the pedals and how far it turns. The Chihiro racers
+  for the buttons, the pedals and how far it turns. Pedals on a cable of
+  their own can go on it too. The Chihiro racers
   drive a force feedback wheel.
 - **Light guns.** They work with the mouse or with a controller. The
   House of the Dead III and the Chihiro gun games pick the light gun on
@@ -385,7 +392,8 @@ console in Developer Mode and a USB drive for your games.
 ## Getting started
 
 1. Download xbased from [Releases](https://github.com/crazyriddler/xbased/releases/latest).
-   On Windows you unzip it anywhere, and on Linux you run the AppImage.
+   On Windows you unzip it anywhere, on Linux you run the AppImage, on a Mac
+   you open the app and on Android you install the APK.
 2. Start it and the dashboard opens. In **Games**, choose **Add games** (the
    last card, or A on an empty library) to open the file browser. Go to the
    folder with your disc images and press X to add all of it, or press A on
@@ -400,8 +408,9 @@ You can also start a game from the command line with
 same lines the settings files use (`scale=2`, `uncap`, `crt=2`,
 `fullscreen=0`, `mod=<patch>`...). On Windows the settings are kept beside the
 executable, in `xbased.ini` for all games and `settings/<TITLE ID>.<version>.ini`
-for each one. On Linux they're in `~/.local/share/xbased/`, and on the Xbox
-in the app's own storage on the console.
+for each one. On Linux they're in `~/.local/share/xbased/`, on a Mac in
+`~/Library/Application Support/xbased/`, on Android in the `xbased` folder of
+the phone's storage, and on the Xbox in the app's own storage on the console.
 
 ### On Xbox Series X|S
 
@@ -409,6 +418,15 @@ The Xbox version is the same emulator with the same dashboard, built for the
 console. Put the console in Developer Mode, install the `.appx` from your PC
 through the Device Portal, set it to run as a game, and add your games from a
 USB drive. The [Xbox guide](docs/XBOX.md) walks you through each step.
+
+### On Mac and Android
+
+Both are new in 1.4.0 and still experimental. They're the same emulator with
+the same dashboard, and the Xbox's code goes through a translator to ARM. On a
+Mac the first start needs one extra step in Privacy & Security, which the
+[Mac guide](docs/MAC.md) shows. On Android the controller is drawn on the
+screen when no real one is connected, and the [Android guide](docs/ANDROID.md)
+covers installing it, the touch controls and its own settings.
 
 ### Default keyboard controls
 
@@ -455,7 +473,8 @@ as a game. Only the Xbox dashboard's files go there.
 
 ## Building from source
 
-xbased builds with clang and CMake on Windows (MSYS2 CLANG64) and on Linux.
+xbased builds with clang and CMake on Windows (MSYS2 CLANG64), on Linux (x86-64
+and ARM64) and on macOS, and for Android with the NDK.
 `tools/fetch_deps.sh` fetches its third-party sources at pinned versions.
 [BUILDING.md](BUILDING.md) has the steps, the packages and the options.
 
@@ -479,6 +498,8 @@ xbased builds with clang and CMake on Windows (MSYS2 CLANG64) and on Linux.
   code (CC0).
 - SDL3, Zydis, libslirp, libchdr, xxHash, volk, Vulkan Memory Allocator, glslang,
   SPIRV-Reflect and the other components are listed in [LICENSE](LICENSE).
+- On Android, [libadrenotools](https://github.com/bylaws/libadrenotools) by
+  Billy Laws (BSD 2-Clause) loads the GPU drivers you install.
 - On the Xbox, [SDL3-uwp](https://github.com/XboxEmulationHub/SDL3-uwp) by SternXD (XboxEmulationHub) runs
   SDL3 as a console app, and [Mesa](https://mesa3d.org)'s Dozen
   runs the Vulkan renderer over Direct3D 12.
@@ -508,6 +529,14 @@ here thanks to them.
   [#3105](https://github.com/xemu-project/xemu/pull/3105)). The sound
   emulation follows those measurements for the HRTF taps and routing, the
   filters, the resampler, the volume curve, envelopes, LFOs and ramps.
+- **[dmanlfc](https://github.com/dmanlfc)**, who wrote the translator from the
+  Xbox's x86 code to ARM64 and the portable interpreter that the Linux ARM64,
+  Mac and Android versions run on (pull request
+  [#735](https://github.com/crazyriddler/xbased/pull/735)), along with the
+  Pentium III reciprocal tables that the PC versions use too.
+- **[sharkusk](https://github.com/sharkusk)** (Marcus Kellerman), who wrote the
+  recompiler for ARM64 that runs the audio chip's DSP programs on the Android,
+  Mac and Linux ARM64 versions.
 - **[P1Login](https://github.com/P1Login)**, for testing on AMD hardware, for
   the logs and workarounds shared with other users, and for the help across
   many issues.

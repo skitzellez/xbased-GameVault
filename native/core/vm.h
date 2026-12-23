@@ -91,13 +91,37 @@ static inline uint32_t nc_vm_backing(const NcVm *vm)
  * own page tables) stays where it is until freed; locks count below it. */
 #define NC_PIN_KNOWN 0x80u
 
+#if defined(__aarch64__)
+/* Host pages over 4 KiB: per guest page, the address of its view in the
+ * contiguous window (where its RAM page is in a whole host page) while its
+ * own host page isn't one block of RAM and it is open to loads and stores; 0
+ * for the rest. NULL with 4 KiB host pages. Read by translated code
+ * (cpu/a64 checked blocks). */
+const uint32_t *nc_vm_grp_win(void);
+/* that entry for guest address va (above 4 GiB: 0) */
+uint32_t nc_vm_grp_win_at(uint64_t va);
+#endif
+
 #define NC_PTE_VALID 1u
 
 bool nc_vm_init(NcVm *vm, uint32_t ram_size);
 /* Windows: the guest's low 4 GiB held as early as the process can (a
  * game's, before SDL and its window: DLLs that hook every window load at
- * fixed low addresses, #321); nc_vm_init takes them over. Elsewhere: none. */
+ * fixed low addresses, #321); nc_vm_init takes them over. Elsewhere: none.
+ * Once for the process: what it holds stays held across runs. */
 void nc_vm_reserve_early(void);
+/* The run's end, the last of the core's parts (core.c nc_core_end): every
+ * guest mapping and the host's views of RAM undone, the tables freed, the
+ * hooks (nc_vm_write_hook, nc_vm_read_hook, nc_vm_free_hook,
+ * nc_vm_short_hook, nc_vm_dma, nc_vm_grow_hooks) and nc_vm_why cleared.
+ * The guest's address space stays reserved for the process (Windows: the
+ * placeholders, as nc_vm_reserve_early or the first nc_vm_init made them;
+ * elsewhere the low 4 GiB, or the 8 GiB placed elsewhere), so the next
+ * nc_vm_init, of either size of RAM, maps into it again; its RAM reads as
+ * zeros, as a fresh process's. Nothing may touch guest memory meanwhile:
+ * the CPU destroyed, devices, kernel and HLE stopped. Safe on a vm whose
+ * nc_vm_init failed part way. */
+void nc_vm_end(NcVm *vm);
 
 /* Why nc_vm_init failed, in words for the player (NULL: nothing to tell). */
 extern const char *nc_vm_why;
@@ -267,6 +291,22 @@ bool nc_vm_claim_phys(NcVm *vm, uint32_t pa, uint32_t len);
 bool nc_vm_alloc_at(NcVm *vm, uint32_t va, uint32_t len, uint32_t *pa_out);
 /* Physical RAM not in use (bytes). */
 uint32_t nc_vm_free_bytes(const NcVm *vm);
+
+#if defined(__aarch64__)
+/* Hosts whose pages are larger than the guest's (vm.c): guest pages per host
+ * page (1 on 4 KiB hosts), and the layer's own calls. */
+extern unsigned g_nc_grp;
+extern uint64_t g_nc_grp_misfit;
+uint32_t nc_vm_alloc_phys_va(NcVm *vm, uint32_t va, uint32_t len, uint32_t *piece);
+bool nc_vm_grp_allows(const NcVm *vm, uint32_t va, bool write);
+bool nc_vm_grp_neighbour(const NcVm *vm, uint32_t va, bool write, uint32_t *at);
+void nc_vm_grp_open(NcVm *vm, uint32_t va);
+void nc_vm_grp_stored(NcVm *vm, uint32_t va, void (*stored)(uint32_t pa, uint32_t n));
+void nc_vm_grp_why(NcVm *vm, uint32_t va, char *out);
+void nc_vm_grp_loaded(NcVm *vm);
+void nc_vm_grp_retry(NcVm *vm);
+void nc_vm_grp_save_used(const NcVm *vm, uint8_t *out, uint32_t pages);
+#endif
 /* The free physical runs of 64 KiB or more (pa+size), their count and the
  * largest, as text (out-of-memory reports). */
 void nc_vm_free_runs(const NcVm *vm, char *buf, size_t len);

@@ -3,6 +3,7 @@
  * device opens, so the headset stays silent (the test drives its USB side).
  */
 #include <SDL3/SDL.h>
+#include <stdlib.h>
 
 bool SDL_InitSubSystem(SDL_InitFlags flags)
 {
@@ -81,4 +82,19 @@ bool SDL_SetAudioStreamPutCallback(SDL_AudioStream *stream, SDL_AudioStreamCallb
 {
     (void)stream, (void)callback, (void)userdata;
     return false;
+}
+
+void SDL_DestroyAudioStream(SDL_AudioStream *stream)
+{
+    (void)stream;
+}
+
+void SDL_QuitSubSystem(SDL_InitFlags flags)
+{
+    (void)flags;
+}
+
+void SDL_free(void *mem)
+{
+    free(mem);
 }

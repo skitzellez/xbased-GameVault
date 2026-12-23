@@ -406,13 +406,15 @@ bool nc_ob_more_reset(uint32_t slots)
  * the next thread got the number, and the game resumed that one forever
  * waiting for the loader (a hang at its race's loading screen). With every
  * slot taken the table grows a block, and the round goes on into it. */
+static unsigned g_handle_next = 1;     /* the slot the round goes on from (nc_ob_handle) */
+static unsigned g_open_missing_told;    /* ObOpenObjectByName's misses, the first 50 logged */
+
 uint32_t nc_ob_handle(NcKernel *k, uint32_t object, enum NcObType type)
 {
-    static unsigned s_next = 1;
     const uint32_t slots = table_slots();
     for (uint32_t n = 1; n < slots; n++) {
-        const uint32_t i = s_next >= slots ? 1 : s_next;
-        s_next = i + 1;
+        const uint32_t i = g_handle_next >= slots ? 1 : g_handle_next;
+        g_handle_next = i + 1;
         NcHandle *h = slot(k, i);
         if (!h->object) {
             *h = (NcHandle){object, type};
@@ -423,7 +425,7 @@ uint32_t nc_ob_handle(NcKernel *k, uint32_t object, enum NcObType type)
     }
     if (more_grow()) {
         nc_log("xbased-native", "ob: the handle table grows to %u slots", table_slots());
-        s_next = slots;                 /* the new block's first slot */
+        g_handle_next = slots;          /* the new block's first slot */
         return nc_ob_handle(k, object, type);
     }
     nc_log("xbased-native", "ob: out of handles");
@@ -646,8 +648,7 @@ static uint64_t ObOpenObjectByName(NcKernel *k, NcFrame *f, const uint32_t *a)
     enum NcObType type;
     const uint32_t obj = name[0] ? named(k, name, &type) : 0;
     if (!obj) {
-        static unsigned told;
-        if (told++ < 50) {
+        if (g_open_missing_told++ < 50) {
             nc_log("xbased-native", "ob: open %s: no such object", name[0] ? name : "(no name)");
         }
         return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -661,6 +662,18 @@ static uint64_t ObOpenObjectByName(NcKernel *k, NcFrame *f, const uint32_t *a)
     }
     nc_vm_wr32(k->vm, a[3], h);
     return NC_STATUS_SUCCESS;
+}
+
+void nc_ob_end(void)
+{
+    nc_ob_forget();
+    free(g_waited);
+    g_waited = NULL;
+    g_nwaited = g_waited_cap = 0;
+    memset(g_ob_size, 0, sizeof(g_ob_size));
+    nc_ob_more_reset(0);
+    g_handle_next = 1;
+    g_open_missing_told = 0;
 }
 
 void nc_ob_register(NcKernel *k)

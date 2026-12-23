@@ -32,5 +32,8 @@ bool hle_slang_frame(HleSlang *s, VkCommandBuffer cb, uint64_t frame, const HleS
                      const float vp[4], uint32_t sub, uint32_t nsub, float fps);
 /* A chain freed (the GPU done with what it recorded). */
 void hle_slang_free(HleSlang *s);
+/* Its parameters: every one at the preset's own value, then those of
+ * params ("name=value;...") at theirs. */
+void hle_slang_set_params(HleSlang *s, const char *params);
 
 #endif

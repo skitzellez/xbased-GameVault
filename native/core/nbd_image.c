@@ -23,6 +23,7 @@ typedef SOCKET NbdSock;
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 typedef int NbdSock;
 #define NBD_NO_SOCK (-1)
@@ -58,6 +59,9 @@ static struct {
 } g_fds[MAX_FDS];
 static Conn *g_conn;           /* the one image served (a disc at a time) */
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+/* nc_nbd_abort's: a read waiting on the server lets go, and the reads fail
+ * (no new connection) until the connection is let go (nc_nbd_detach) */
+static volatile int g_abort;
 
 bool nc_nbd_is_uri(const char *path)
 {
@@ -118,10 +122,40 @@ static bool send_all(NbdSock s, const void *buf, size_t len)
     return true;
 }
 
+/* s readable, or the wait let go (nc_nbd_abort): checked every 250 ms,
+ * as a server that stops answering would hold a read for good */
+static bool readable(NbdSock s)
+{
+    for (;;) {
+        if (g_abort) {
+            return false;
+        }
+#ifdef _WIN32
+        fd_set rd;
+        FD_ZERO(&rd);
+        FD_SET(s, &rd);
+        struct timeval tv = {0, 250000};
+        const int r = select(0, &rd, NULL, NULL, &tv);
+#else
+        struct pollfd pf = {s, POLLIN, 0};
+        const int r = poll(&pf, 1, 250);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+#endif
+        if (r != 0) {
+            return r > 0;           /* (an error: recv says which) */
+        }
+    }
+}
+
 static bool recv_all(NbdSock s, void *buf, size_t len)
 {
     char *p = buf;
     while (len) {
+        if (!readable(s)) {
+            return false;
+        }
         const int n = (int)recv(s, p, (int)(len > (1u << 30) ? (1u << 30) : len), 0);
         if (n <= 0) {
             return false;
@@ -346,6 +380,7 @@ void nc_nbd_detach(int fd)
                 pthread_mutex_destroy(&c->mu);
                 if (g_conn == c) {
                     g_conn = NULL;
+                    g_abort = 0;
                 }
                 free(c);
             }
@@ -422,7 +457,7 @@ bool nc_nbd_read(int fd, void *buf, size_t len, uint64_t off)
                 nbd_sock_close(c->s);
                 c->s = NBD_NO_SOCK;
             }
-            ok = connect_conn(c) && read_once(c, p, (uint32_t)n, off);
+            ok = !g_abort && connect_conn(c) && read_once(c, p, (uint32_t)n, off);
         }
         p += n;
         len -= (size_t)n;
@@ -430,4 +465,9 @@ bool nc_nbd_read(int fd, void *buf, size_t len, uint64_t off)
     }
     pthread_mutex_unlock(&c->mu);
     return ok;
+}
+
+void nc_nbd_abort(void)
+{
+    g_abort = 1;
 }

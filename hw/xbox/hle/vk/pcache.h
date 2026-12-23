@@ -11,9 +11,23 @@
 #include <volk.h>
 #include "hw/xbox/hle/shader/glsl_compile.h"
 
-/* The pipeline cache, loaded from disk (empty if none or rejected). */
+/* Once a process: the locks (hle_draw_init). */
 void hle_pcache_init(void);
+/* A run's title: its pipeline cache, loaded from disk (empty if none or
+ * rejected), and its SPIR-V pack. */
+void hle_pcache_title(void);
+/* The run's end (nothing builds any more): the title's cache written, it
+ * and the title's pack let go of (VK_NULL_HANDLE till the next title). */
+void hle_pcache_title_end(void);
 VkPipelineCache hle_pcache_get(void);
+/* The interpreters' own caches (vk/draw.c g_ub), the process's, the same for
+ * every title: their pipelines and SPIR-V in files of their own, named by
+ * their texts (key); another version's files are removed. */
+void hle_pcache_own_open(uint64_t key);
+/* This thread's builds go by those (on) or by the title's */
+void hle_pcache_own(bool on);
+/* Their pipelines written if any was compiled since the last write */
+void hle_pcache_own_save(void);
 /* A pipeline the driver compiled (not one its cache held): the cache has
  * something new to write. Any thread. */
 void hle_pcache_compiled(void);

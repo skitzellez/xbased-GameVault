@@ -218,7 +218,7 @@ void hle_tl_land_freed(uint32_t pa, uint32_t len)
         }
     }
     hle_mutex_unlock(&g_land.lock);
-    static unsigned s_logged;
+    HLE_RUN_STATIC(unsigned, s_logged, 0);
     if (n && s_logged < 8) {
         s_logged++;
         hle_log("xbased-hle-back", "memory %08x+%x freed: %u landing(s) into it dropped (first 8 logged)",
@@ -258,7 +258,7 @@ static void land_one(const LandEnt *e)
         for (unsigned k = 0; k < 2; k++) {
             if (elen[k]) {
                 memcpy(keep[k], dst + (epa[k] - e->pa), elen[k]);
-                static unsigned s_logged;
+                HLE_RUN_STATIC(unsigned, s_logged, 0);
                 if (s_logged < 8) {
                     s_logged++;
                     hle_log("xbased-hle-back", "landing %08x+%x: its %u bytes at %08x on a hot page stay "
@@ -383,12 +383,34 @@ static void *watch_thread(void *opaque)
     return NULL;
 }
 
-/* Waiting for a timeline value: the driver's host wait. */
+/* Waiting for a timeline value: the driver's host wait, or with no_sem_wait
+ * a poll of the counter (the wait's path returned VK_ERROR_DEVICE_LOST on
+ * Arm's r34p0 Bifrost driver while the counter query kept working; quirks.c).
+ * The poll's half-millisecond steps cost the waiter at most that in latency;
+ * the GPU work it waits for is milliseconds. */
 VkResult hle_tl_sem_wait(VkSemaphore sem, uint64_t value, uint64_t timeout_ns)
 {
-    VkSemaphoreWaitInfo wi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-                               .semaphoreCount = 1, .pSemaphores = &sem, .pValues = &value };
-    return T.vkWaitSemaphores(g_hvk.dev, &wi, timeout_ns);
+    if (likely(!hle_quirk(HLE_QUIRK_NO_SEM_WAIT))) {
+        VkSemaphoreWaitInfo wi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                                   .semaphoreCount = 1, .pSemaphores = &sem, .pValues = &value };
+        return T.vkWaitSemaphores(g_hvk.dev, &wi, timeout_ns);
+    }
+    const int64_t end = hle_now_ns() + (int64_t)timeout_ns;
+    struct timespec nap = { 0, 500 * 1000 };
+    for (;;) {
+        uint64_t v = 0;
+        VkResult r = T.vkGetSemaphoreCounterValue(g_hvk.dev, sem, &v);
+        if (r != VK_SUCCESS) {
+            return r;
+        }
+        if (v >= value) {
+            return VK_SUCCESS;
+        }
+        if (hle_now_ns() >= end) {
+            return VK_TIMEOUT;
+        }
+        nanosleep(&nap, NULL);
+    }
 }
 
 int hle_tl_init(void (*on_complete)(uint64_t))

@@ -19,6 +19,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "native/core/devenv.h"
 #include "native/dev/apu/apu_int.h"
 #include "dsp_rec.h"
 
@@ -39,9 +40,11 @@ void mcpx_apu_dsp_reset_output(void)
     g_gp_unfinished = 0;
 }
 
+static int last_known_preference = -1;     /* the run's last (mcpx_apu_update_dsp_preference) */
+static int g_dsp_stats = -1;               /* XBASED_APU_STATS, read at a run's first frame (-1) */
+
 void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
 {
-    static int last_known_preference = -1;
 
     /* xbased: the GP's output, as the console's, when it runs a program and
      * the recompiler (dsp_rec.cpp) runs it: its speaker outputs carry the
@@ -98,7 +101,6 @@ static void scatter_gather_rw(MCPXAPUState *d, uint64_t sge_base,
         assert(page_entry <= max_sge);
 
         uint32_t prd_address = apu_ram_ld32(sge_base + page_entry * 8 + 0);
-        // uint32_t prd_control = apu_ram_ld32(//                                     sge_base + page_entry * 8 + 4);
 
         uint64_t paddr = prd_address + offset_in_page;
 
@@ -130,7 +132,6 @@ static void gp_scratch_rw(void *opaque, uint8_t *ptr, uint32_t addr, size_t len,
                           bool dir)
 {
     MCPXAPUState *d = opaque;
-    // fprintf(stderr, "GP %s scratch 0x%x bytes (0x%x words) at %x (0x%x words)\n", dir ? "writing to" : "reading from", len, len/4, addr, addr/4);
     scatter_gather_rw(d, d->regs[NV_PAPU_GPSADDR], d->regs[NV_PAPU_GPSMAXSGE],
                       ptr, addr, len, dir);
 }
@@ -139,7 +140,6 @@ static void ep_scratch_rw(void *opaque, uint8_t *ptr, uint32_t addr, size_t len,
                           bool dir)
 {
     MCPXAPUState *d = opaque;
-    // fprintf(stderr, "EP %s scratch 0x%x bytes (0x%x words) at %x (0x%x words)\n", dir ? "writing to" : "reading from", len, len/4, addr, addr/4);
     scatter_gather_rw(d, d->regs[NV_PAPU_EPSADDR], d->regs[NV_PAPU_EPSMAXSGE],
                       ptr, addr, len, dir);
 }
@@ -207,10 +207,6 @@ static void gp_fifo_rw(void *opaque, uint8_t *ptr, unsigned int index,
 
     uint32_t cur = GET_MASK(d->regs[cur_reg], NV_PAPU_GPOFCUR0_VALUE);
 
-    // fprintf(stderr, "GP %s fifo #%d, base = %x, end = %x, cur = %x, len = %x\n",
-    //     dir ? "writing to" : "reading from", index,
-    //     base, end, cur, len);
-
     /* DSP hangs if current >= end; but forces current >= base */
     assert(cur < end);
     if (cur < base) {
@@ -264,10 +260,6 @@ static void ep_fifo_rw(void *opaque, uint8_t *ptr, unsigned int index,
 
     uint32_t cur = GET_MASK(d->regs[cur_reg], NV_PAPU_GPOFCUR0_VALUE);
 
-    // fprintf(stderr, "EP %s fifo #%d, base = %x, end = %x, cur = %x, len = %x\n",
-    //     dir ? "writing to" : "reading from", index,
-    //     base, end, cur, len);
-
     if (dir && index == 0) {
         bool did_sink = ep_sink_samples(d, ptr, len);
         if (did_sink) {
@@ -318,25 +310,21 @@ uint64_t mcpx_apu_gp_read(void *opaque, uint32_t addr, unsigned int size)
     case NV_PAPU_GPXMEM ... NV_PAPU_GPXMEM + 0x1000 * 4 - 1: {
         uint32_t xaddr = (addr - NV_PAPU_GPXMEM) / 4;
         r = dsp_read_memory(d->gp.dsp, 'X', xaddr);
-        // fprintf(stderr, "read GP NV_PAPU_GPXMEM [%x] -> %x\n", xaddr, r);
         break;
     }
     case NV_PAPU_GPMIXBUF ... NV_PAPU_GPMIXBUF + 0x400 * 4 - 1: {
         uint32_t xaddr = (addr - NV_PAPU_GPMIXBUF) / 4;
         r = dsp_read_memory(d->gp.dsp, 'X', GP_DSP_MIXBUF_BASE + xaddr);
-        // fprintf(stderr, "read GP NV_PAPU_GPMIXBUF [%x] -> %x\n", xaddr, r);
         break;
     }
     case NV_PAPU_GPYMEM ... NV_PAPU_GPYMEM + 0x800 * 4 - 1: {
         uint32_t yaddr = (addr - NV_PAPU_GPYMEM) / 4;
         r = dsp_read_memory(d->gp.dsp, 'Y', yaddr);
-        // fprintf(stderr, "read GP NV_PAPU_GPYMEM [%x] -> %x\n", yaddr, r);
         break;
     }
     case NV_PAPU_GPPMEM ... NV_PAPU_GPPMEM + 0x1000 * 4 - 1: {
         uint32_t paddr = (addr - NV_PAPU_GPPMEM) / 4;
         r = dsp_read_memory(d->gp.dsp, 'P', paddr);
-        // fprintf(stderr, "read GP NV_PAPU_GPPMEM [%x] -> %x\n", paddr, r);
         break;
     }
     default:
@@ -370,25 +358,21 @@ void mcpx_apu_gp_write(void *opaque, uint32_t addr, uint64_t val, unsigned int s
     switch (addr) {
     case NV_PAPU_GPXMEM ... NV_PAPU_GPXMEM + 0x1000 * 4 - 1: {
         uint32_t xaddr = (addr - NV_PAPU_GPXMEM) / 4;
-        // fprintf(stderr, "gp write xmem %x = %x\n", xaddr, val);
         dsp_write_memory(d->gp.dsp, 'X', xaddr, DSP_WORD(val));
         break;
     }
     case NV_PAPU_GPMIXBUF ... NV_PAPU_GPMIXBUF + 0x400 * 4 - 1: {
         uint32_t xaddr = (addr - NV_PAPU_GPMIXBUF) / 4;
-        // fprintf(stderr, "gp write xmixbuf %x = %x\n", xaddr, val);
         dsp_write_memory(d->gp.dsp, 'X', GP_DSP_MIXBUF_BASE + xaddr, DSP_WORD(val));
         break;
     }
     case NV_PAPU_GPYMEM ... NV_PAPU_GPYMEM + 0x800 * 4 - 1: {
         uint32_t yaddr = (addr - NV_PAPU_GPYMEM) / 4;
-        // fprintf(stderr, "gp write ymem %x = %x\n", yaddr, val);
         dsp_write_memory(d->gp.dsp, 'Y', yaddr, DSP_WORD(val));
         break;
     }
     case NV_PAPU_GPPMEM ... NV_PAPU_GPPMEM + 0x1000 * 4 - 1: {
         uint32_t paddr = (addr - NV_PAPU_GPPMEM) / 4;
-        // fprintf(stderr, "gp write pmem %x = %x\n", paddr, val);
         dsp_write_memory(d->gp.dsp, 'P', paddr, DSP_WORD(val));
         break;
     }
@@ -419,19 +403,16 @@ uint64_t mcpx_apu_ep_read(void *opaque, uint32_t addr, unsigned int size)
     case NV_PAPU_EPXMEM ... NV_PAPU_EPXMEM + 0xC00 * 4 - 1: {
         uint32_t xaddr = (addr - NV_PAPU_EPXMEM) / 4;
         r = dsp_read_memory(d->ep.dsp, 'X', xaddr);
-        // fprintf(stderr, "read EP  NV_PAPU_EPXMEM [%x] -> %x\n", xaddr, r);
         break;
     }
     case NV_PAPU_EPYMEM ... NV_PAPU_EPYMEM + 0x100 * 4 - 1: {
         uint32_t yaddr = (addr - NV_PAPU_EPYMEM) / 4;
         r = dsp_read_memory(d->ep.dsp, 'Y', yaddr);
-        // fprintf(stderr, "read EP  NV_PAPU_EPYMEM [%x] -> %x\n", yaddr, r);
         break;
     }
     case NV_PAPU_EPPMEM ... NV_PAPU_EPPMEM + 0x1000 * 4 - 1: {
         uint32_t paddr = (addr - NV_PAPU_EPPMEM) / 4;
         r = dsp_read_memory(d->ep.dsp, 'P', paddr);
-        // fprintf(stderr, "read EP  NV_PAPU_EPPMEM [%x] -> %x\n", paddr, r);
         break;
     }
     default:
@@ -460,18 +441,15 @@ void mcpx_apu_ep_write(void *opaque, uint32_t addr, uint64_t val, unsigned int s
     case NV_PAPU_EPXMEM ... NV_PAPU_EPXMEM + 0xC00 * 4 - 1: {
         uint32_t xaddr = (addr - NV_PAPU_EPXMEM) / 4;
         dsp_write_memory(d->ep.dsp, 'X', xaddr, DSP_WORD(val));
-        // fprintf(stderr, "ep write xmem %x = %x\n", xaddr, val);
         break;
     }
     case NV_PAPU_EPYMEM ... NV_PAPU_EPYMEM + 0x100 * 4 - 1: {
         uint32_t yaddr = (addr - NV_PAPU_EPYMEM) / 4;
         dsp_write_memory(d->ep.dsp, 'Y', yaddr, DSP_WORD(val));
-        // fprintf(stderr, "ep write ymem %x = %x\n", yaddr, val);
         break;
     }
     case NV_PAPU_EPPMEM ... NV_PAPU_EPPMEM + 0x1000 * 4 - 1: {
         uint32_t paddr = (addr - NV_PAPU_EPPMEM) / 4;
-        // fprintf(stderr, "ep write pmem %x = %x\n", paddr, val);
         dsp_write_memory(d->ep.dsp, 'P', paddr, DSP_WORD(val));
         break;
     }
@@ -756,7 +734,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
                      apu_ld(&d->gp_boost_until_us) >
                          apu_host_us();
         if (g_shadow.on < 0) {
-            const char *e = getenv("XBASED_DSP_SHADOW");
+            const char *e = nc_devenv("XBASED_DSP_SHADOW");
             g_shadow.on = e && e[0] == '1';
         }
         const bool shadow = g_shadow.on && d->gp.realtime;
@@ -787,12 +765,11 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
         if (shadow) {
             shadow_end(d);
         }
-        static int stats = -1;
-        if (stats < 0) {
-            const char *e = getenv("XBASED_APU_STATS");
-            stats = e && e[0] == '1';
+        if (g_dsp_stats < 0) {
+            const char *e = nc_devenv("XBASED_APU_STATS");
+            g_dsp_stats = e && e[0] == '1';
         }
-        if (stats) {
+        if (g_dsp_stats) {
             dsp_rec_frame_stats(d->gp.dsp);
         }
 
@@ -856,6 +833,33 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
     }
 }
 
+/* The run's end (apu.c nc_dev_apu_end, the frame thread joined): both DSPs
+ * freed (the recompiler's code with them), the shadow's copies, and the
+ * statics here as a new process has them. */
+void mcpx_apu_dsp_end(MCPXAPUState *d)
+{
+    if (d->gp.dsp) {
+        dsp_destroy(d->gp.dsp);
+        d->gp.dsp = NULL;
+    }
+    if (d->ep.dsp) {
+        dsp_destroy(d->ep.dsp);
+        d->ep.dsp = NULL;
+    }
+    free(g_shadow.ref);
+    free(g_shadow.log[0]);
+    free(g_shadow.log[1]);
+    free(g_shadow.ov);
+    free(g_shadow.ovd);
+    free(g_shadow.rdd);
+    memset(&g_shadow, 0, sizeof(g_shadow));
+    g_shadow.on = -1;
+    mcpx_apu_dsp_reset_output();
+    last_known_preference = -1;
+    g_dsp_stats = -1;
+    dsp_end_run();
+}
+
 void mcpx_apu_dsp_init(MCPXAPUState *d)
 {
     d->gp.dsp = dsp_init(d, gp_scratch_rw, gp_fifo_rw);
@@ -892,9 +896,9 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
     mcpx_apu_update_dsp_preference(d);
 
     /* dev: the recompiler against the interpreter on random programs */
-    const char *st = getenv("XBASED_DSP_SELFTEST");
+    const char *st = nc_devenv("XBASED_DSP_SELFTEST");
     if (st && atoi(st) > 0) {
-        const char *seed = getenv("XBASED_DSP_SELFTEST_SEED");
+        const char *seed = nc_devenv("XBASED_DSP_SELFTEST_SEED");
         dsp_rec_selftest(atoi(st), seed ? (uint32_t)strtoul(seed, NULL, 0) : 1);
     }
 }

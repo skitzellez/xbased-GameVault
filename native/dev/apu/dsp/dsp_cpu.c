@@ -29,9 +29,6 @@
 
 #define BITMASK(x)  ((1<<(x))-1)
 
-// #define DSP_COUNT_IPS     /* Count instruction per seconds */
-
-
 /**********************************
  *  Defines
  **********************************/
@@ -47,10 +44,6 @@ static void dsp_postexecute_update_pc(dsp_core_t* dsp);
 static void dsp_postexecute_interrupts(dsp_core_t* dsp);
 
 static uint32_t read_memory_p(dsp_core_t* dsp, uint32_t address);
-static uint32_t read_memory_disasm(dsp_core_t* dsp, int space, uint32_t address);
-
-static void write_memory_raw(dsp_core_t* dsp, int space, uint32_t address, uint32_t value);
-static void write_memory_disasm(dsp_core_t* dsp, int space, uint32_t address, uint32_t value);
 
 static void dsp_write_reg(dsp_core_t* dsp, uint32_t numreg, uint32_t value);
 
@@ -128,14 +121,12 @@ static const int registers_mask[64] = {
 };
 
 #include "dsp_emu.c.inc"
-#include "dsp_dis.c.inc"
 
 typedef bool (*match_func_t)(uint32_t op);
 
 typedef struct OpcodeEntry {
     const char* template;
     const char* name;
-    dis_func_t dis_func;
     emu_func_t emu_func;
     match_func_t match_func;
 } OpcodeEntry;
@@ -167,193 +158,193 @@ static bool match_A19(uint32_t op)
 }
 
 static const OpcodeEntry nonparallel_opcodes[] = {
-    { "0000000101iiiiii1000d000", "add #xx, D", dis_add_imm, emu_add_imm },
-    { "00000001010000001100d000", "add #xxxx, D", dis_add_long, emu_add_long },
-    { "0000000101iiiiii1000d110", "and #xx, D", dis_and_imm, emu_and_imm },
-    { "00000001010000001100d110", "and #xxxx, D", dis_and_long, emu_and_long },
-    { "00000000iiiiiiii101110EE", "andi #xx, D", dis_andi, emu_andi },
-    { "0000110000011101SiiiiiiD", "asl #ii, S2, D", dis_asl_imm, emu_asl_imm },
-    { "0000110000011110010SsssD", "asl S1, S2, D", NULL, emu_asl_reg },
-    { "0000110000011100SiiiiiiD", "asr #ii, S2, D", dis_asr_imm, emu_asr_imm },
-    { "0000110000011110011SsssD", "asr S1, S2, D", NULL, emu_asr_reg },
-    { "00001101000100000100CCCC", "bcc xxxx", dis_bcc_long, emu_bcc_long }, //??
-    { "00000101CCCC01aaaa0aaaaa", "bcc xxx", dis_bcc_imm, emu_bcc_imm },
-    { "0000110100011RRR0100CCCC", "bcc Rn", NULL, emu_bcc_rn },
-    { "0000101101MMMRRR0S0bbbbb", "bchg #n, [X or Y]:ea", dis_bchg_ea, emu_bchg_ea, match_MMMRRR },
-    { "0000101100aaaaaa0S0bbbbb", "bchg #n, [X or Y]:aa", dis_bchg_aa, emu_bchg_aa },
-    { "0000101110pppppp0S0bbbbb", "bchg #n, [X or Y]:pp", dis_bchg_pp, emu_bchg_pp },
-    { "0000000101qqqqqq0S0bbbbb", "bchg #n, [X or Y]:qq", NULL, emu_bchg_qq },
-    { "0000101111DDDDDD010bbbbb", "bchg, #n, D", dis_bchg_reg, emu_bchg_reg },
-    { "0000101001MMMRRR0S0bbbbb", "bclr #n, [X or Y]:ea", dis_bclr_ea, emu_bclr_ea, match_MMMRRR },
-    { "0000101000aaaaaa0S0bbbbb", "bclr #n, [X or Y]:aa", dis_bclr_aa, emu_bclr_aa },
-    { "0000101010pppppp0S0bbbbb", "bclr #n, [X or Y]:pp", dis_bclr_pp, emu_bclr_pp },
-    { "0000000100qqqqqq0S0bbbbb", "bclr #n, [X or Y]:qq", NULL, emu_bclr_qq },
-    { "0000101011DDDDDD010bbbbb", "bclr #n, D", dis_bclr_reg, emu_bclr_reg },
-    { "000011010001000011000000", "bra xxxx", dis_bra_long, emu_bra_long },
-    { "00000101000011aaaa0aaaaa", "bra xxx", dis_bra_imm, emu_bra_imm },
-    { "0000110100011RRR11000000", "bra Rn", NULL, emu_bra_rn },
-    { "0000110010MMMRRR0S0bbbbb", "brclr #n, [X or Y]:ea, xxxx", NULL, emu_brclr_ea, match_A19 },
-    { "0000110010aaaaaa1S0bbbbb", "brclr #n, [X or Y]:aa, xxxx", NULL, emu_brclr_aa },
-    { "0000110011pppppp0S0bbbbb", "brclr #n, [X or Y]:pp, xxxx", dis_brclr_pp, emu_brclr_pp },
-    { "0000010010qqqqqq0S0bbbbb", "brclr #n, [X or Y]:qq, xxxx", NULL, emu_brclr_qq },
-    { "0000110011DDDDDD100bbbbb", "brclr #n, S, xxxx", dis_brclr_reg, emu_brclr_reg },
-    { "00000000000000100001CCCC", "brkcc", NULL, emu_brkcc },
-    { "0000110010MMMRRR0S1bbbbb", "brset #n, [X or Y]:ea, xxxx", NULL, emu_brset_ea, match_A19 },
-    { "0000110010aaaaaa1S1bbbbb", "brset #n, [X or Y]:aa, xxxx", NULL, emu_brset_aa },
-    { "0000110011pppppp0S1bbbbb", "brset #n, [X or Y]:pp, xxxx", dis_brset_pp, emu_brset_pp },
-    { "0000010010qqqqqq0S1bbbbb", "brset #n, [X or Y]:qq, xxxx", NULL, emu_brset_qq },
-    { "0000110011DDDDDD101bbbbb", "brset #n, S, xxxx", dis_brset_reg, emu_brset_reg },
-    { "00001101000100000000CCCC", "bscc xxxx", NULL, emu_bscc_long },
-    { "00000101CCCC00aaaa0aaaaa", "bscc xxx", NULL, emu_bscc_imm },
-    { "0000110100011RRR0000CCCC", "bscc Rn", NULL, emu_bscc_rn },
-    { "0000110110MMMRRR0S0bbbbb", "bsclr #n, [X or Y]:ea, xxxx", NULL, emu_bsclr_ea, match_A19 },
-    { "0000110110aaaaaa1S0bbbbb", "bsclr #n, [X or Y]:aa, xxxx", NULL, emu_bsclr_aa },
-    { "0000010010qqqqqq1S0bbbbb", "bsclr #n, [X or Y]:qq, xxxx", NULL, emu_bsclr_qq },
-    { "0000110111pppppp0S0bbbbb", "bsclr #n, [X or Y]:pp, xxxx", NULL, emu_bsclr_pp },
-    { "0000110111DDDDDD100bbbbb", "bsclr, #n, S, xxxx", NULL, emu_bsclr_reg },
-    { "0000101001MMMRRR0S1bbbbb", "bset #n, [X or Y]:ea", dis_bset_ea, emu_bset_ea, match_MMMRRR },
-    { "0000101000aaaaaa0S1bbbbb", "bset #n, [X or Y]:aa", dis_bset_aa, emu_bset_aa },
-    { "0000101010pppppp0S1bbbbb", "bset #n, [X or Y]:pp", dis_bset_pp, emu_bset_pp },
-    { "0000000100qqqqqq0S1bbbbb", "bset #n, [X or Y]:qq", NULL, emu_bset_qq },
-    { "0000101011DDDDDD011bbbbb", "bset, #n, D", dis_bset_reg, emu_bset_reg },
-    { "000011010001000010000000", "bsr xxxx", dis_bsr_long, emu_bsr_long },
-    { "00000101000010aaaa0aaaaa", "bsr xxx", dis_bsr_imm, emu_bsr_imm },
-    { "0000110100011RRR10000000", "bsr Rn", NULL, emu_bsr_rn },
-    { "0000110110MMMRRR0S1bbbbb", "bsset #n, [X or Y]:ea, xxxx", NULL, emu_bsset_ea, match_A19 },
-    { "0000110110aaaaaa1S1bbbbb", "bsset #n, [X or Y]:aa, xxxx", NULL, emu_bsset_aa },
-    { "0000110111pppppp0S1bbbbb", "bsset #n, [X or Y]:pp, xxxx", NULL, emu_bsset_pp },
-    { "0000010010qqqqqq1S1bbbbb", "bsset #n, [X or Y]:qq, xxxx", NULL, emu_bsset_qq },
-    { "0000110111DDDDDD101bbbbb", "bsset #n, S, xxxx", NULL, emu_bsset_reg },
-    { "0000101101MMMRRR0S1bbbbb", "btst #n, [X or Y]:ea", dis_btst_ea, emu_btst_ea, match_A18 },
-    { "0000101100aaaaaa0S1bbbbb", "btst #n, [X or Y]:aa", dis_btst_aa, emu_btst_aa },
-    { "0000101110pppppp0S1bbbbb", "btst #n, [X or Y]:pp", dis_btst_pp, emu_btst_pp },
-    { "0000000101qqqqqq0S1bbbbb", "btst #n, [X or Y]:qq", NULL, emu_btst_qq },
-    { "0000101111DDDDDD011bbbbb", "btst #n, D", dis_btst_reg, emu_btst_reg },
-    { "0000110000011110000000SD", "clb S, D", NULL, emu_clb },
-    { "0000000101iiiiii1000d101", "cmp #xx, S2", dis_cmp_imm, emu_cmp_imm },
-    { "00000001010000001100d101", "cmp #xxxx, S2", dis_cmp_long, emu_cmp_long },
-    { "00001100000111111111gggd", "cmpu S1, S2", dis_cmpu, emu_cmpu },
-    { "000000000000001000000000", "debug", NULL, NULL },
-    { "00000000000000110000CCCC", "debugcc", NULL, NULL },
-    { "00000000000000000000101d", "dec D", NULL /*dis_dec*/, emu_dec },
-    { "000000011000000001JJd000", "div S, D", dis_div, emu_div },
-    { "000000010010010s1sdkQQQQ", "dmac S1, S2, D", NULL, emu_dmac },
-    { "0000011001MMMRRR0S000000", "do [X or Y]:ea, expr", dis_do_ea, emu_do_ea, match_A19 },
-    { "0000011000aaaaaa0S000000", "do [X or Y]:aa, expr", dis_do_aa, emu_do_aa },
-    { "00000110iiiiiiii1000hhhh", "do #xxx, expr", dis_do_imm, emu_do_imm },
-    { "0000011011DDDDDD00000000", "do S, expr", dis_do_reg, emu_do_reg },
-    { "000000000000001000000011", "do_f", NULL, NULL },
-    { "0000011001MMMRRR0S010000", "dor [X or Y]:ea, label", NULL, emu_dor_ea, match_A19 },
-    { "0000011000aaaaaa0S010000", "dor [X or Y]:aa, label", NULL, emu_dor_aa },
-    { "00000110iiiiiiii1001hhhh", "dor #xxx, label", dis_dor_imm, emu_dor_imm },
-    { "0000011011DDDDDD00010000", "dor S, label", dis_dor_reg, emu_dor_reg },
-    { "000000000000001000000010", "dor_f", NULL, NULL },
-    { "000000000000000010001100", "enddo", NULL, emu_enddo },
-    { "0000000101iiiiii1000d011", "eor #xx, D", NULL, emu_eor_imm },
-    { "00000001010000001100d011", "eor #xxxx, D", NULL, emu_eor_long },
-    { "0000110000011010000sSSSD", "extract S1, S2, D", NULL, emu_extract_reg },
-    { "0000110000011000000s000D", "extract #CO, S2, D", NULL, emu_extract_imm },
-    { "0000110000011010100sSSSD", "extractu S1, S2, D", NULL, emu_extractu_reg },
-    { "0000110000011000100s000D", "extractu #CO, S2, D", NULL, emu_extractu_imm },
-    { "000000000000000000000101", "ill", NULL, emu_illegal },
-    { "00000000000000000000100d", "inc D", NULL, emu_inc },
-    { "00001100000110110qqqSSSD", "insert S1, S2, D", NULL, emu_insert_reg },
-    { "00001100000110010qqq000D", "insert #CO, S2, D", NULL, emu_insert_imm },
-    { "00001110CCCCaaaaaaaaaaaa", "jcc xxx", dis_jcc_imm, emu_jcc_imm },
-    { "0000101011MMMRRR1010CCCC", "jcc ea", dis_jcc_ea, emu_jcc_ea, match_A18 },
-    { "0000101001MMMRRR1S0bbbbb", "jclr #n, [X or Y]:ea, xxxx", dis_jclr_ea, emu_jclr_ea, match_A19 },
-    { "0000101000aaaaaa1S0bbbbb", "jclr #n, [X or Y]:aa, xxxx", dis_jclr_aa, emu_jclr_aa },
-    { "0000101010pppppp1S0bbbbb", "jclr #n, [X or Y]:pp, xxxx", dis_jclr_pp, emu_jclr_pp },
-    { "0000000110qqqqqq1S0bbbbb", "jclr #n, [X or Y]:qq, xxxx", NULL, emu_jclr_qq },
-    { "0000101011DDDDDD000bbbbb", "jclr #n, S, xxxx", dis_jclr_reg, emu_jclr_reg },
-    { "0000101011MMMRRR10000000", "jmp ea", dis_jmp_ea, emu_jmp_ea, match_A18 },
-    { "000011000000aaaaaaaaaaaa", "jmp xxx", dis_jmp_imm, emu_jmp_imm },
-    { "00001111CCCCaaaaaaaaaaaa", "jscc xxx", dis_jscc_imm, emu_jscc_imm },
-    { "0000101111MMMRRR1010CCCC", "jscc ea", dis_jscc_ea, emu_jscc_ea, match_A18 },
-    { "0000101101MMMRRR1S0bbbbb", "jsclr #n, [X or Y]:ea, xxxx", dis_jsclr_ea, emu_jsclr_ea, match_A19 },
-    { "0000101100aaaaaa1S0bbbbb", "jsclr #n, [X or Y]:aa, xxxx", dis_jsclr_aa, emu_jsclr_aa },
-    { "0000101110pppppp1S0bbbbb", "jsclr #n, [X or Y]:pp, xxxx", dis_jsclr_pp, emu_jsclr_pp },
-    { "0000000111qqqqqq1S0bbbbb", "jsclr #n, [X or Y]:qq, xxxx", NULL, emu_jsclr_qq },
-    { "0000101111DDDDDD000bbbbb", "jsclr #n, S, xxxx", dis_jsclr_reg, emu_jsclr_reg },
-    { "0000101001MMMRRR1S1bbbbb", "jset #n, [X or Y]:ea, xxxx", dis_jset_ea, emu_jset_ea, match_A19 },
-    { "0000101000aaaaaa1S1bbbbb", "jset #n, [X or Y]:aa, xxxx", dis_jset_aa, emu_jset_aa },
-    { "0000101010pppppp1S1bbbbb", "jset #n, [X or Y]:pp, xxxx", dis_jset_pp, emu_jset_pp },
-    { "0000000110qqqqqq1S1bbbbb", "jset #n, [X or Y]:qq, xxxx", NULL, emu_jset_qq },
-    { "0000101011DDDDDD001bbbbb", "jset #n, S, xxxx", dis_jset_reg, emu_jset_reg },
-    { "0000101111MMMRRR10000000", "jsr ea", dis_jsr_ea, emu_jsr_ea, match_A18 },
-    { "000011010000aaaaaaaaaaaa", "jsr xxx", dis_jsr_imm, emu_jsr_imm },
-    { "0000101101MMMRRR1S1bbbbb", "jsset #n, [X or Y]:ea, xxxx", dis_jsset_ea, emu_jsset_ea, match_A19 },
-    { "0000101100aaaaaa1S1bbbbb", "jsset #n, [X or Y]:aa, xxxx", dis_jsset_aa, emu_jsset_aa },
-    { "0000101110pppppp1S1bbbbb", "jsset #n, [X or Y]:pp, xxxx", dis_jsset_pp, emu_jsset_pp },
-    { "0000000111qqqqqq1S1bbbbb", "jsset #n, [X or Y]:qq, xxxx", NULL, emu_jsset_qq },
-    { "0000101111DDDDDD001bbbbb", "jsset #n, S, xxxx", dis_jsset_reg, emu_jsset_reg },
-    { "0000010011000RRR000ddddd", "lra Rn, D", NULL, emu_lra_rn },
-    { "0000010001000000010ddddd", "lra xxxx, D", NULL, emu_lra_long },
-    { "000011000001111010iiiiiD", "lsl #ii, D", dis_lsl_imm, emu_lsl_imm },
-    { "00001100000111100001sssD", "lsl S, D", NULL, emu_lsl_reg },
-    { "000011000001111011iiiiiD", "lsr #ii, D", NULL, emu_lsr_imm },
-    { "00001100000111100011sssD", "lsr S, D", NULL, emu_lsr_reg },
-    { "00000100010MMRRR000ddddd", "lua ea, D", dis_lua, emu_lua },
-    { "0000010000aaaRRRaaaadddd", "lua (Rn + aa), D", dis_lua_rel, emu_lua_rel },
-    { "00000001000sssss11QQdk10", "mac S, #n, D", NULL, emu_mul_n },
-    { "000000010100000111qqdk10", "maci #xxxx, S, D", NULL, emu_mul_imm },
-    { "00000001001001101sdkQQQQ", "mac_s_u S1, S2, D", NULL, emu_mac_su },
-    { "00000001000sssss11QQdk11", "macr S, #n, D", NULL, emu_mul_n },
-    { "000000010100000111qqdk11", "macri #xxxx, S, D", NULL, emu_mul_imm },
-    { "00001100000110111000sssD", "merge S, D", NULL, emu_merge },
-    { "0000101001110RRR1WDDDDDD", "move X:(Rn + xxxx) <-> R", dis_move_x_long, emu_move_x_long },
-    { "0000101101110RRR1WDDDDDD", "move Y:(Rn + xxxx) <-> R", NULL, emu_move_y_long },
-    { "0000001aaaaaaRRR1a0WDDDD", "move X:(Rn + xxx) <-> R", dis_move_x_imm, emu_move_x_imm },
-    { "0000001aaaaaaRRR1a1WDDDD", "move Y:(Rn + xxx) <-> R", dis_move_y_imm, emu_move_y_imm },
-    { "00000101W1MMMRRR0s1ddddd", "movec [X or Y]:ea <-> R", dis_movec_ea, emu_movec_ea, match_MMMRRR },
-    { "00000101W0aaaaaa0s1ddddd", "movec [X or Y]:aa <-> R", dis_movec_aa, emu_movec_aa },
-    { "00000100W1eeeeee101ddddd", "movec R1, R2", dis_movec_reg, emu_movec_reg },
-    { "00000101iiiiiiii101ddddd", "movec #xx, D1", dis_movec_imm, emu_movec_imm },
-    { "00000111W1MMMRRR10dddddd", "movem P:ea <-> R", dis_movem_ea, emu_movem_ea, match_A18 },
-    { "00000111W0aaaaaa00dddddd", "movem P:aa <-> R", dis_movem_aa, emu_movem_aa },
-    { "0000100sW1MMMRRR1Spppppp", "movep [X or Y]:ea <-> [X or Y]:pp", dis_movep_23, emu_movep_23, match_MMMRRR },
-    { "00000111W1MMMRRR0Sqqqqqq", "movep [X or Y]:ea <-> X:qq", dis_movep_x_qq, emu_movep_x_qq, match_MMMRRR },
-    { "00000111W0MMMRRR1Sqqqqqq", "movep [X or Y]:ea <-> Y:qq", NULL, emu_movep_y_qq, match_MMMRRR },
-    { "0000100sW1MMMRRR01pppppp", "movep [X or Y]:pp <-> P:ea", dis_movep_1, emu_movep_1, match_MMMRRR },
-    { "000000001WMMMRRR0sqqqqqq", "movep [X or Y]:qq <-> P:ea", NULL, emu_movep_qq_p, match_MMMRRR },
-    { "0000100sW1dddddd00pppppp", "movep [X or Y]:pp <-> R", dis_movep_0, emu_movep_0 },
-    { "00000100W1dddddd1q0qqqqq", "movep X:qq <-> R", NULL, emu_movep_qq_reg },
-    { "00000100W1dddddd0q1qqqqq", "movep Y:qq <-> R", NULL, emu_movep_qq_reg },
-    { "00000001000sssss11QQdk00", "mpy S, #n, D", NULL, emu_mul_n },
-    { "00000001001001111sdkQQQQ", "mpy_s_u S1, S2, D", NULL, emu_mpy_su },
-    { "000000010100000111qqdk00", "mpyi #xxxx, S, D", dis_mpyi, emu_mpyi },
-    { "00000001000sssss11QQdk01", "mpyr S, #n, D", NULL, emu_mul_n },
-    { "000000010100000111qqdk01", "mpyri #xxxx, S, D", NULL, emu_mul_imm },
-    { "000000000000000000000000", "nop", NULL, emu_nop},
-    { "0000000111011RRR0001d101", "norm Rn, D", dis_norm, emu_norm },
-    { "00001100000111100010sssD", "normf S, D", NULL, emu_normf },
-    { "0000000101iiiiii1000d010", "or #xx, D", NULL, emu_or_imm },
-    { "00000001010000001100d010", "or #xxxx, D", dis_or_long, emu_or_long },
-    { "00000000iiiiiiii111110EE", "ori #xx, D", dis_ori, emu_ori },
-    { "000000000000000000000011", "pflush", NULL, emu_nop },
-    { "000000000000000000000001", "pflushun", NULL, emu_nop },
-    { "000000000000000000000010", "pfree", NULL, emu_nop },
-    { "0000101111MMMRRR10000001", "plock ea", NULL, emu_pcache_ea, match_A18 },
-    { "000000000000000000001111", "plockr xxxx", NULL, emu_pcache_rel },
-    { "0000101011MMMRRR10000001", "punlock ea", NULL, emu_pcache_ea, match_A18 },
-    { "000000000000000000001110", "punlockr xxxx", NULL, emu_pcache_rel },
-    { "0000011001MMMRRR0S100000", "rep [X or Y]:ea", dis_rep_ea, emu_rep_ea, match_A19 },
-    { "0000011000aaaaaa0S100000", "rep [X or Y]:aa", dis_rep_aa, emu_rep_aa },
-    { "00000110iiiiiiii1010hhhh", "rep #xxx", dis_rep_imm, emu_rep_imm },
-    { "0000011011dddddd00100000", "rep S", dis_rep_reg, emu_rep_reg },
-    { "000000000000000010000100", "reset", NULL, emu_reset },
-    { "000000000000000000000100", "rti", NULL, emu_rti },
-    { "000000000000000000001100", "rts", NULL, emu_rts },
-    { "000000000000000010000111", "stop", NULL, emu_stop },
-    { "0000000101iiiiii1000d100", "sub #xx, D", dis_sub_imm, emu_sub_imm },
-    { "00000001010000001100d100", "sub #xxxx, D", dis_sub_long, emu_sub_long },
-    { "00000010CCCC00000JJJd000", "tcc S1, D1", dis_tcc, emu_tcc },
-    { "00000011CCCC0ttt0JJJdTTT", "tcc S1,D2 S2,D2", dis_tcc, emu_tcc },
-    { "00000010CCCC1ttt00000TTT", "tcc S2, D2", dis_tcc, emu_tcc },
-    { "000000000000000000000110", "trap", NULL, NULL },
-    { "00000000000000000001CCCC", "trapcc", NULL, NULL },
-    { "0000101S11MMMRRR110i0000", "vsl", NULL, NULL, match_MMMRRR },
-    { "000000000000000010000110", "wait", NULL, emu_wait },
+    { "0000000101iiiiii1000d000", "add #xx, D", emu_add_imm },
+    { "00000001010000001100d000", "add #xxxx, D", emu_add_long },
+    { "0000000101iiiiii1000d110", "and #xx, D", emu_and_imm },
+    { "00000001010000001100d110", "and #xxxx, D", emu_and_long },
+    { "00000000iiiiiiii101110EE", "andi #xx, D", emu_andi },
+    { "0000110000011101SiiiiiiD", "asl #ii, S2, D", emu_asl_imm },
+    { "0000110000011110010SsssD", "asl S1, S2, D", emu_asl_reg },
+    { "0000110000011100SiiiiiiD", "asr #ii, S2, D", emu_asr_imm },
+    { "0000110000011110011SsssD", "asr S1, S2, D", emu_asr_reg },
+    { "00001101000100000100CCCC", "bcc xxxx", emu_bcc_long }, //??
+    { "00000101CCCC01aaaa0aaaaa", "bcc xxx", emu_bcc_imm },
+    { "0000110100011RRR0100CCCC", "bcc Rn", emu_bcc_rn },
+    { "0000101101MMMRRR0S0bbbbb", "bchg #n, [X or Y]:ea", emu_bchg_ea, match_MMMRRR },
+    { "0000101100aaaaaa0S0bbbbb", "bchg #n, [X or Y]:aa", emu_bchg_aa },
+    { "0000101110pppppp0S0bbbbb", "bchg #n, [X or Y]:pp", emu_bchg_pp },
+    { "0000000101qqqqqq0S0bbbbb", "bchg #n, [X or Y]:qq", emu_bchg_qq },
+    { "0000101111DDDDDD010bbbbb", "bchg, #n, D", emu_bchg_reg },
+    { "0000101001MMMRRR0S0bbbbb", "bclr #n, [X or Y]:ea", emu_bclr_ea, match_MMMRRR },
+    { "0000101000aaaaaa0S0bbbbb", "bclr #n, [X or Y]:aa", emu_bclr_aa },
+    { "0000101010pppppp0S0bbbbb", "bclr #n, [X or Y]:pp", emu_bclr_pp },
+    { "0000000100qqqqqq0S0bbbbb", "bclr #n, [X or Y]:qq", emu_bclr_qq },
+    { "0000101011DDDDDD010bbbbb", "bclr #n, D", emu_bclr_reg },
+    { "000011010001000011000000", "bra xxxx", emu_bra_long },
+    { "00000101000011aaaa0aaaaa", "bra xxx", emu_bra_imm },
+    { "0000110100011RRR11000000", "bra Rn", emu_bra_rn },
+    { "0000110010MMMRRR0S0bbbbb", "brclr #n, [X or Y]:ea, xxxx", emu_brclr_ea, match_A19 },
+    { "0000110010aaaaaa1S0bbbbb", "brclr #n, [X or Y]:aa, xxxx", emu_brclr_aa },
+    { "0000110011pppppp0S0bbbbb", "brclr #n, [X or Y]:pp, xxxx", emu_brclr_pp },
+    { "0000010010qqqqqq0S0bbbbb", "brclr #n, [X or Y]:qq, xxxx", emu_brclr_qq },
+    { "0000110011DDDDDD100bbbbb", "brclr #n, S, xxxx", emu_brclr_reg },
+    { "00000000000000100001CCCC", "brkcc", emu_brkcc },
+    { "0000110010MMMRRR0S1bbbbb", "brset #n, [X or Y]:ea, xxxx", emu_brset_ea, match_A19 },
+    { "0000110010aaaaaa1S1bbbbb", "brset #n, [X or Y]:aa, xxxx", emu_brset_aa },
+    { "0000110011pppppp0S1bbbbb", "brset #n, [X or Y]:pp, xxxx", emu_brset_pp },
+    { "0000010010qqqqqq0S1bbbbb", "brset #n, [X or Y]:qq, xxxx", emu_brset_qq },
+    { "0000110011DDDDDD101bbbbb", "brset #n, S, xxxx", emu_brset_reg },
+    { "00001101000100000000CCCC", "bscc xxxx", emu_bscc_long },
+    { "00000101CCCC00aaaa0aaaaa", "bscc xxx", emu_bscc_imm },
+    { "0000110100011RRR0000CCCC", "bscc Rn", emu_bscc_rn },
+    { "0000110110MMMRRR0S0bbbbb", "bsclr #n, [X or Y]:ea, xxxx", emu_bsclr_ea, match_A19 },
+    { "0000110110aaaaaa1S0bbbbb", "bsclr #n, [X or Y]:aa, xxxx", emu_bsclr_aa },
+    { "0000010010qqqqqq1S0bbbbb", "bsclr #n, [X or Y]:qq, xxxx", emu_bsclr_qq },
+    { "0000110111pppppp0S0bbbbb", "bsclr #n, [X or Y]:pp, xxxx", emu_bsclr_pp },
+    { "0000110111DDDDDD100bbbbb", "bsclr, #n, S, xxxx", emu_bsclr_reg },
+    { "0000101001MMMRRR0S1bbbbb", "bset #n, [X or Y]:ea", emu_bset_ea, match_MMMRRR },
+    { "0000101000aaaaaa0S1bbbbb", "bset #n, [X or Y]:aa", emu_bset_aa },
+    { "0000101010pppppp0S1bbbbb", "bset #n, [X or Y]:pp", emu_bset_pp },
+    { "0000000100qqqqqq0S1bbbbb", "bset #n, [X or Y]:qq", emu_bset_qq },
+    { "0000101011DDDDDD011bbbbb", "bset, #n, D", emu_bset_reg },
+    { "000011010001000010000000", "bsr xxxx", emu_bsr_long },
+    { "00000101000010aaaa0aaaaa", "bsr xxx", emu_bsr_imm },
+    { "0000110100011RRR10000000", "bsr Rn", emu_bsr_rn },
+    { "0000110110MMMRRR0S1bbbbb", "bsset #n, [X or Y]:ea, xxxx", emu_bsset_ea, match_A19 },
+    { "0000110110aaaaaa1S1bbbbb", "bsset #n, [X or Y]:aa, xxxx", emu_bsset_aa },
+    { "0000110111pppppp0S1bbbbb", "bsset #n, [X or Y]:pp, xxxx", emu_bsset_pp },
+    { "0000010010qqqqqq1S1bbbbb", "bsset #n, [X or Y]:qq, xxxx", emu_bsset_qq },
+    { "0000110111DDDDDD101bbbbb", "bsset #n, S, xxxx", emu_bsset_reg },
+    { "0000101101MMMRRR0S1bbbbb", "btst #n, [X or Y]:ea", emu_btst_ea, match_A18 },
+    { "0000101100aaaaaa0S1bbbbb", "btst #n, [X or Y]:aa", emu_btst_aa },
+    { "0000101110pppppp0S1bbbbb", "btst #n, [X or Y]:pp", emu_btst_pp },
+    { "0000000101qqqqqq0S1bbbbb", "btst #n, [X or Y]:qq", emu_btst_qq },
+    { "0000101111DDDDDD011bbbbb", "btst #n, D", emu_btst_reg },
+    { "0000110000011110000000SD", "clb S, D", emu_clb },
+    { "0000000101iiiiii1000d101", "cmp #xx, S2", emu_cmp_imm },
+    { "00000001010000001100d101", "cmp #xxxx, S2", emu_cmp_long },
+    { "00001100000111111111gggd", "cmpu S1, S2", emu_cmpu },
+    { "000000000000001000000000", "debug", NULL },
+    { "00000000000000110000CCCC", "debugcc", NULL },
+    { "00000000000000000000101d", "dec D", emu_dec },
+    { "000000011000000001JJd000", "div S, D", emu_div },
+    { "000000010010010s1sdkQQQQ", "dmac S1, S2, D", emu_dmac },
+    { "0000011001MMMRRR0S000000", "do [X or Y]:ea, expr", emu_do_ea, match_A19 },
+    { "0000011000aaaaaa0S000000", "do [X or Y]:aa, expr", emu_do_aa },
+    { "00000110iiiiiiii1000hhhh", "do #xxx, expr", emu_do_imm },
+    { "0000011011DDDDDD00000000", "do S, expr", emu_do_reg },
+    { "000000000000001000000011", "do_f", NULL },
+    { "0000011001MMMRRR0S010000", "dor [X or Y]:ea, label", emu_dor_ea, match_A19 },
+    { "0000011000aaaaaa0S010000", "dor [X or Y]:aa, label", emu_dor_aa },
+    { "00000110iiiiiiii1001hhhh", "dor #xxx, label", emu_dor_imm },
+    { "0000011011DDDDDD00010000", "dor S, label", emu_dor_reg },
+    { "000000000000001000000010", "dor_f", NULL },
+    { "000000000000000010001100", "enddo", emu_enddo },
+    { "0000000101iiiiii1000d011", "eor #xx, D", emu_eor_imm },
+    { "00000001010000001100d011", "eor #xxxx, D", emu_eor_long },
+    { "0000110000011010000sSSSD", "extract S1, S2, D", emu_extract_reg },
+    { "0000110000011000000s000D", "extract #CO, S2, D", emu_extract_imm },
+    { "0000110000011010100sSSSD", "extractu S1, S2, D", emu_extractu_reg },
+    { "0000110000011000100s000D", "extractu #CO, S2, D", emu_extractu_imm },
+    { "000000000000000000000101", "ill", emu_illegal },
+    { "00000000000000000000100d", "inc D", emu_inc },
+    { "00001100000110110qqqSSSD", "insert S1, S2, D", emu_insert_reg },
+    { "00001100000110010qqq000D", "insert #CO, S2, D", emu_insert_imm },
+    { "00001110CCCCaaaaaaaaaaaa", "jcc xxx", emu_jcc_imm },
+    { "0000101011MMMRRR1010CCCC", "jcc ea", emu_jcc_ea, match_A18 },
+    { "0000101001MMMRRR1S0bbbbb", "jclr #n, [X or Y]:ea, xxxx", emu_jclr_ea, match_A19 },
+    { "0000101000aaaaaa1S0bbbbb", "jclr #n, [X or Y]:aa, xxxx", emu_jclr_aa },
+    { "0000101010pppppp1S0bbbbb", "jclr #n, [X or Y]:pp, xxxx", emu_jclr_pp },
+    { "0000000110qqqqqq1S0bbbbb", "jclr #n, [X or Y]:qq, xxxx", emu_jclr_qq },
+    { "0000101011DDDDDD000bbbbb", "jclr #n, S, xxxx", emu_jclr_reg },
+    { "0000101011MMMRRR10000000", "jmp ea", emu_jmp_ea, match_A18 },
+    { "000011000000aaaaaaaaaaaa", "jmp xxx", emu_jmp_imm },
+    { "00001111CCCCaaaaaaaaaaaa", "jscc xxx", emu_jscc_imm },
+    { "0000101111MMMRRR1010CCCC", "jscc ea", emu_jscc_ea, match_A18 },
+    { "0000101101MMMRRR1S0bbbbb", "jsclr #n, [X or Y]:ea, xxxx", emu_jsclr_ea, match_A19 },
+    { "0000101100aaaaaa1S0bbbbb", "jsclr #n, [X or Y]:aa, xxxx", emu_jsclr_aa },
+    { "0000101110pppppp1S0bbbbb", "jsclr #n, [X or Y]:pp, xxxx", emu_jsclr_pp },
+    { "0000000111qqqqqq1S0bbbbb", "jsclr #n, [X or Y]:qq, xxxx", emu_jsclr_qq },
+    { "0000101111DDDDDD000bbbbb", "jsclr #n, S, xxxx", emu_jsclr_reg },
+    { "0000101001MMMRRR1S1bbbbb", "jset #n, [X or Y]:ea, xxxx", emu_jset_ea, match_A19 },
+    { "0000101000aaaaaa1S1bbbbb", "jset #n, [X or Y]:aa, xxxx", emu_jset_aa },
+    { "0000101010pppppp1S1bbbbb", "jset #n, [X or Y]:pp, xxxx", emu_jset_pp },
+    { "0000000110qqqqqq1S1bbbbb", "jset #n, [X or Y]:qq, xxxx", emu_jset_qq },
+    { "0000101011DDDDDD001bbbbb", "jset #n, S, xxxx", emu_jset_reg },
+    { "0000101111MMMRRR10000000", "jsr ea", emu_jsr_ea, match_A18 },
+    { "000011010000aaaaaaaaaaaa", "jsr xxx", emu_jsr_imm },
+    { "0000101101MMMRRR1S1bbbbb", "jsset #n, [X or Y]:ea, xxxx", emu_jsset_ea, match_A19 },
+    { "0000101100aaaaaa1S1bbbbb", "jsset #n, [X or Y]:aa, xxxx", emu_jsset_aa },
+    { "0000101110pppppp1S1bbbbb", "jsset #n, [X or Y]:pp, xxxx", emu_jsset_pp },
+    { "0000000111qqqqqq1S1bbbbb", "jsset #n, [X or Y]:qq, xxxx", emu_jsset_qq },
+    { "0000101111DDDDDD001bbbbb", "jsset #n, S, xxxx", emu_jsset_reg },
+    { "0000010011000RRR000ddddd", "lra Rn, D", emu_lra_rn },
+    { "0000010001000000010ddddd", "lra xxxx, D", emu_lra_long },
+    { "000011000001111010iiiiiD", "lsl #ii, D", emu_lsl_imm },
+    { "00001100000111100001sssD", "lsl S, D", emu_lsl_reg },
+    { "000011000001111011iiiiiD", "lsr #ii, D", emu_lsr_imm },
+    { "00001100000111100011sssD", "lsr S, D", emu_lsr_reg },
+    { "00000100010MMRRR000ddddd", "lua ea, D", emu_lua },
+    { "0000010000aaaRRRaaaadddd", "lua (Rn + aa), D", emu_lua_rel },
+    { "00000001000sssss11QQdk10", "mac S, #n, D", emu_mul_n },
+    { "000000010100000111qqdk10", "maci #xxxx, S, D", emu_mul_imm },
+    { "00000001001001101sdkQQQQ", "mac_s_u S1, S2, D", emu_mac_su },
+    { "00000001000sssss11QQdk11", "macr S, #n, D", emu_mul_n },
+    { "000000010100000111qqdk11", "macri #xxxx, S, D", emu_mul_imm },
+    { "00001100000110111000sssD", "merge S, D", emu_merge },
+    { "0000101001110RRR1WDDDDDD", "move X:(Rn + xxxx) <-> R", emu_move_x_long },
+    { "0000101101110RRR1WDDDDDD", "move Y:(Rn + xxxx) <-> R", emu_move_y_long },
+    { "0000001aaaaaaRRR1a0WDDDD", "move X:(Rn + xxx) <-> R", emu_move_x_imm },
+    { "0000001aaaaaaRRR1a1WDDDD", "move Y:(Rn + xxx) <-> R", emu_move_y_imm },
+    { "00000101W1MMMRRR0s1ddddd", "movec [X or Y]:ea <-> R", emu_movec_ea, match_MMMRRR },
+    { "00000101W0aaaaaa0s1ddddd", "movec [X or Y]:aa <-> R", emu_movec_aa },
+    { "00000100W1eeeeee101ddddd", "movec R1, R2", emu_movec_reg },
+    { "00000101iiiiiiii101ddddd", "movec #xx, D1", emu_movec_imm },
+    { "00000111W1MMMRRR10dddddd", "movem P:ea <-> R", emu_movem_ea, match_A18 },
+    { "00000111W0aaaaaa00dddddd", "movem P:aa <-> R", emu_movem_aa },
+    { "0000100sW1MMMRRR1Spppppp", "movep [X or Y]:ea <-> [X or Y]:pp", emu_movep_23, match_MMMRRR },
+    { "00000111W1MMMRRR0Sqqqqqq", "movep [X or Y]:ea <-> X:qq", emu_movep_x_qq, match_MMMRRR },
+    { "00000111W0MMMRRR1Sqqqqqq", "movep [X or Y]:ea <-> Y:qq", emu_movep_y_qq, match_MMMRRR },
+    { "0000100sW1MMMRRR01pppppp", "movep [X or Y]:pp <-> P:ea", emu_movep_1, match_MMMRRR },
+    { "000000001WMMMRRR0sqqqqqq", "movep [X or Y]:qq <-> P:ea", emu_movep_qq_p, match_MMMRRR },
+    { "0000100sW1dddddd00pppppp", "movep [X or Y]:pp <-> R", emu_movep_0 },
+    { "00000100W1dddddd1q0qqqqq", "movep X:qq <-> R", emu_movep_qq_reg },
+    { "00000100W1dddddd0q1qqqqq", "movep Y:qq <-> R", emu_movep_qq_reg },
+    { "00000001000sssss11QQdk00", "mpy S, #n, D", emu_mul_n },
+    { "00000001001001111sdkQQQQ", "mpy_s_u S1, S2, D", emu_mpy_su },
+    { "000000010100000111qqdk00", "mpyi #xxxx, S, D", emu_mpyi },
+    { "00000001000sssss11QQdk01", "mpyr S, #n, D", emu_mul_n },
+    { "000000010100000111qqdk01", "mpyri #xxxx, S, D", emu_mul_imm },
+    { "000000000000000000000000", "nop", emu_nop},
+    { "0000000111011RRR0001d101", "norm Rn, D", emu_norm },
+    { "00001100000111100010sssD", "normf S, D", emu_normf },
+    { "0000000101iiiiii1000d010", "or #xx, D", emu_or_imm },
+    { "00000001010000001100d010", "or #xxxx, D", emu_or_long },
+    { "00000000iiiiiiii111110EE", "ori #xx, D", emu_ori },
+    { "000000000000000000000011", "pflush", emu_nop },
+    { "000000000000000000000001", "pflushun", emu_nop },
+    { "000000000000000000000010", "pfree", emu_nop },
+    { "0000101111MMMRRR10000001", "plock ea", emu_pcache_ea, match_A18 },
+    { "000000000000000000001111", "plockr xxxx", emu_pcache_rel },
+    { "0000101011MMMRRR10000001", "punlock ea", emu_pcache_ea, match_A18 },
+    { "000000000000000000001110", "punlockr xxxx", emu_pcache_rel },
+    { "0000011001MMMRRR0S100000", "rep [X or Y]:ea", emu_rep_ea, match_A19 },
+    { "0000011000aaaaaa0S100000", "rep [X or Y]:aa", emu_rep_aa },
+    { "00000110iiiiiiii1010hhhh", "rep #xxx", emu_rep_imm },
+    { "0000011011dddddd00100000", "rep S", emu_rep_reg },
+    { "000000000000000010000100", "reset", emu_reset },
+    { "000000000000000000000100", "rti", emu_rti },
+    { "000000000000000000001100", "rts", emu_rts },
+    { "000000000000000010000111", "stop", emu_stop },
+    { "0000000101iiiiii1000d100", "sub #xx, D", emu_sub_imm },
+    { "00000001010000001100d100", "sub #xxxx, D", emu_sub_long },
+    { "00000010CCCC00000JJJd000", "tcc S1, D1", emu_tcc },
+    { "00000011CCCC0ttt0JJJdTTT", "tcc S1,D2 S2,D2", emu_tcc },
+    { "00000010CCCC1ttt00000TTT", "tcc S2, D2", emu_tcc },
+    { "000000000000000000000110", "trap", NULL },
+    { "00000000000000000001CCCC", "trapcc", NULL },
+    { "0000101S11MMMRRR110i0000", "vsl", NULL, match_MMMRRR },
+    { "000000000000000010000110", "wait", emu_wait },
 };
 
 static bool matches_initialised;
@@ -416,11 +407,6 @@ void dsp56k_reset_cpu(dsp_core_t* dsp)
 
     /* Misc */
     dsp->loop_rep = 0;
-
-
-    /* runtime shit */
-
-    // start_time = apu_host_ms();
     dsp->num_inst = 0;
 
     dsp->exception_debugging = true;
@@ -429,7 +415,7 @@ void dsp56k_reset_cpu(dsp_core_t* dsp)
 
 /* A word no opcode matches: undefined (no template, no emu_func), run as
  * emu_undefined like the table's entries without one. */
-static const OpcodeEntry undefined_opcode = { NULL, "undefined", NULL, NULL, NULL };
+static const OpcodeEntry undefined_opcode = { NULL, "undefined", NULL, NULL };
 
 static const OpcodeEntry *lookup_opcode_slow(uint32_t op) {
     for (int i = 0; i < ARRAY_SIZE(nonparallel_opcodes); i++) {
@@ -462,181 +448,14 @@ static const OpcodeEntry *lookup_opcode(uint32_t op) {
     return opcache[tag].entry;
 }
 
-static uint16_t disasm_instruction(dsp_core_t* dsp, dsp_trace_disasm_t mode)
-{
-    dsp->disasm_mode = mode;
-    if (mode == DSP_TRACE_MODE) {
-        if (dsp->disasm_prev_inst_pc == dsp->pc) {
-            if (!dsp->disasm_is_looping) {
-                DPRINTF("Looping on DSP instruction at PC = $%04x\n", dsp->disasm_prev_inst_pc);
-                dsp->disasm_is_looping = true;
-            }
-            return 0;
-        }
-    }
-
-    dsp->disasm_prev_inst_pc = dsp->pc;
-    dsp->disasm_is_looping = false;
-
-    dsp->disasm_cur_inst = dsp56k_read_memory(dsp, DSP_SPACE_P, dsp->pc);
-    dsp->disasm_cur_inst_len = 1;
-
-    dsp->disasm_parallelmove_name[0] = 0;
-
-    if (dsp->disasm_cur_inst < 0x100000) {
-        const OpcodeEntry *op = lookup_opcode(dsp->disasm_cur_inst);
-        if (op->template) {
-            if (op->dis_func) {
-                op->dis_func(dsp);
-            } else {
-                sprintf(dsp->disasm_str_instr, "%s", op->name);
-            }
-        } else {
-            dis_undefined(dsp);
-        }
-    } else {
-        dis_pm(dsp);
-        sprintf(dsp->disasm_str_instr, "%s %s",
-            disasm_opcodes_alu[dsp->disasm_cur_inst & BITMASK(8)], dsp->disasm_parallelmove_name);
-    }
-    return dsp->disasm_cur_inst_len;
-}
-
-static void disasm_reg_save(dsp_core_t* dsp)
-{
-    memcpy(dsp->disasm_registers_save, dsp->registers , sizeof(dsp->disasm_registers_save));
-#ifdef DSP_DISASM_REG_PC
-    dsp->pc_save = dsp->pc;
-#endif
-}
-
-static void disasm_reg_compare(dsp_core_t* dsp)
-{
-    int i;
-    bool bRegA = false;
-    bool bRegB = false;
-
-    for (i=4; i<64; i++) {
-        if (dsp->disasm_registers_save[i] == dsp->registers[i]) {
-            continue;
-        }
-
-        switch(i) {
-            case DSP_REG_X0:
-            case DSP_REG_X1:
-            case DSP_REG_Y0:
-            case DSP_REG_Y1:
-                DPRINTF("\tReg: %s  $%06x -> $%06x\n",
-                    registers_name[i], dsp->disasm_registers_save[i], dsp->registers[i]);
-                break;
-            case DSP_REG_R0:
-            case DSP_REG_R1:
-            case DSP_REG_R2:
-            case DSP_REG_R3:
-            case DSP_REG_R4:
-            case DSP_REG_R5:
-            case DSP_REG_R6:
-            case DSP_REG_R7:
-            case DSP_REG_M0:
-            case DSP_REG_M1:
-            case DSP_REG_M2:
-            case DSP_REG_M3:
-            case DSP_REG_M4:
-            case DSP_REG_M5:
-            case DSP_REG_M6:
-            case DSP_REG_M7:
-            case DSP_REG_N0:
-            case DSP_REG_N1:
-            case DSP_REG_N2:
-            case DSP_REG_N3:
-            case DSP_REG_N4:
-            case DSP_REG_N5:
-            case DSP_REG_N6:
-            case DSP_REG_N7:
-            case DSP_REG_SR:
-            case DSP_REG_LA:
-            case DSP_REG_LC:
-                DPRINTF("\tReg: %s  $%04x -> $%04x\n",
-                    registers_name[i], dsp->disasm_registers_save[i], dsp->registers[i]);
-                break;
-            case DSP_REG_OMR:
-            case DSP_REG_SP:
-            case DSP_REG_SSH:
-            case DSP_REG_SSL:
-                DPRINTF("\tReg: %s  $%02x -> $%02x\n",
-                    registers_name[i], dsp->disasm_registers_save[i], dsp->registers[i]);
-                break;
-            case DSP_REG_A0:
-            case DSP_REG_A1:
-            case DSP_REG_A2:
-                if (bRegA == false) {
-                    DPRINTF("\tReg: a   $%02x:%06x:%06x -> $%02x:%06x:%06x\n",
-                        dsp->disasm_registers_save[DSP_REG_A2], dsp->disasm_registers_save[DSP_REG_A1], dsp->disasm_registers_save[DSP_REG_A0],
-                        dsp->registers[DSP_REG_A2], dsp->registers[DSP_REG_A1], dsp->registers[DSP_REG_A0]
-                    );
-                    bRegA = true;
-                }
-                break;
-            case DSP_REG_B0:
-            case DSP_REG_B1:
-            case DSP_REG_B2:
-                if (bRegB == false) {
-                    DPRINTF("\tReg: b   $%02x:%06x:%06x -> $%02x:%06x:%06x\n",
-                        dsp->disasm_registers_save[DSP_REG_B2], dsp->disasm_registers_save[DSP_REG_B1], dsp->disasm_registers_save[DSP_REG_B0],
-                        dsp->registers[DSP_REG_B2], dsp->registers[DSP_REG_B1], dsp->registers[DSP_REG_B0]
-                    );
-                    bRegB = true;
-                }
-                break;
-        }
-    }
-
-#ifdef DSP_DISASM_REG_PC
-    if (pc_save != dsp->pc) {
-        DPRINTF("\tReg: pc  $%04x -> $%04x\n", pc_save, dsp->pc);
-    }
-#endif
-}
-
-static const char* disasm_get_instruction_text(dsp_core_t* dsp)
-{
-    if (dsp->disasm_is_looping) {
-        dsp->disasm_str_instr2[0] = 0;
-    }
-    if (dsp->disasm_cur_inst_len == 1) {
-        snprintf(dsp->disasm_str_instr2, sizeof(dsp->disasm_str_instr2), "p:%04x  %06x         (%02d cyc)  %s", dsp->disasm_prev_inst_pc, dsp->disasm_cur_inst, dsp->instr_cycle, dsp->disasm_str_instr);
-    } else {
-        snprintf(dsp->disasm_str_instr2, sizeof(dsp->disasm_str_instr2), "p:%04x  %06x %06x  (%02d cyc)  %s", dsp->disasm_prev_inst_pc, dsp->disasm_cur_inst, read_memory_p(dsp, dsp->disasm_prev_inst_pc + 1), dsp->instr_cycle, dsp->disasm_str_instr);
-    }
-    return dsp->disasm_str_instr2;
-}
-
 void dsp56k_execute_instruction(dsp_core_t* dsp)
 {
-
-    uint32_t disasm_return = 0;
-    dsp->disasm_memory_ptr = 0;
-
     /* Decode and execute current instruction */
     dsp->cur_inst = read_memory_p(dsp, dsp->pc);
 
     /* Initialize instruction size and cycle counter */
     dsp->cur_inst_len = 1;
     dsp->instr_cycle = 2;
-
-    if (unlikely(TRACE_DSP_DISASM ||
-                 false)) {
-        disasm_return = disasm_instruction(dsp, DSP_TRACE_MODE);
-        if (disasm_return) {
-            const char *text = disasm_get_instruction_text(dsp);
-            if (TRACE_DSP_DISASM) {
-                DPRINTF("%s\n", text);
-            }
-            if (TRACE_DSP_DISASM_REG) {
-                disasm_reg_save(dsp);
-            }
-        }
-    }
 
     if (dsp->cur_inst < 0x100000) {
         /* the cache covers P memory; a PC past it (the guest program's
@@ -658,20 +477,6 @@ void dsp56k_execute_instruction(dsp_core_t* dsp)
     } else {
         /* Do parallel move read */
         opcodes_parmove[(dsp->cur_inst>>20) & BITMASK(4)](dsp);
-    }
-
-    if (unlikely(disasm_return)) {
-        if (TRACE_DSP_DISASM_REG) {
-            disasm_reg_compare(dsp);
-        }
-        if (TRACE_DSP_DISASM_MEM) {
-            if (dsp->disasm_memory_ptr == 1)
-                DPRINTF("\t%s\n", dsp->str_disasm_memory[0]);
-            else if (dsp->disasm_memory_ptr == 2) {
-                DPRINTF("\t%s\n", dsp->str_disasm_memory[0]);
-                DPRINTF("\t%s\n", dsp->str_disasm_memory[1]);
-            }
-        }
     }
 
     /*
@@ -696,19 +501,6 @@ void dsp56k_execute_instruction(dsp_core_t* dsp)
     }
 
     dsp->num_inst += dsp->instr_cycle;
-
-#ifdef DSP_COUNT_IPS
-    ++dsp->num_inst;
-    if ((dsp->num_inst & 63) == 0) {
-        /* Evaluate time after <N> instructions have been executed to avoid asking too frequently */
-        uint32_t cur_time = (uint32_t)apu_host_ms();
-        if (cur_time-start_time>1000) {
-            DPRINTF("Dsp: %d i/s\n", (dsp->num_inst*1000)/(cur_time-start_time));
-            start_time=cur_time;
-            dsp->num_inst=0;
-        }
-    }
-#endif
 }
 
 /**********************************
@@ -995,14 +787,6 @@ uint32_t dsp56k_read_memory(dsp_core_t* dsp, int space, uint32_t address)
 
 void dsp56k_write_memory(dsp_core_t* dsp, int space, uint32_t address, uint32_t value)
 {
-    if (TRACE_DSP_DISASM_MEM)
-        write_memory_disasm(dsp, space, address, value);
-    else
-        write_memory_raw(dsp, space, address, value);
-}
-
-static void write_memory_raw(dsp_core_t* dsp, int space, uint32_t address, uint32_t value)
-{
     assert((value & 0xFF000000) == 0);
     assert((address & 0xFF000000) == 0);
 
@@ -1030,41 +814,6 @@ static void write_memory_raw(dsp_core_t* dsp, int space, uint32_t address, uint3
         }
     } else {
         assert(false);
-    }
-}
-
-static uint32_t read_memory_disasm(dsp_core_t* dsp, int space, uint32_t address)
-{
-    return dsp56k_read_memory(dsp, space, address);
-}
-
-static void write_memory_disasm(dsp_core_t* dsp, int space, uint32_t address, uint32_t value)
-{
-    uint32_t oldvalue, curvalue;
-    char space_c;
-
-    oldvalue = read_memory_disasm(dsp, space, address);
-
-    write_memory_raw(dsp, space, address, value);
-
-    switch(space) {
-        case DSP_SPACE_X:
-            space_c = 'x';
-            break;
-        case DSP_SPACE_Y:
-            space_c = 'y';
-            break;
-        case DSP_SPACE_P:
-            space_c = 'p';
-            break;
-        default:
-            assert(false);
-    }
-
-    curvalue = read_memory_disasm(dsp, space, address);
-    if (dsp->disasm_memory_ptr < ARRAY_SIZE(dsp->str_disasm_memory)) {
-        sprintf(dsp->str_disasm_memory[dsp->disasm_memory_ptr], "Mem: %c:0x%04x  0x%06x -> 0x%06x", space_c, address, oldvalue, curvalue);
-        dsp->disasm_memory_ptr ++;
     }
 }
 

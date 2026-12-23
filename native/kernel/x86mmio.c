@@ -38,18 +38,29 @@ static unsigned slot_of(uint32_t eip)
 /* Each change retranslates every block holding the instruction (a long
  * function's multiblocks: milliseconds each), so they are logged, at most
  * 10 a second. */
+static uint64_t g_log_window;
+static unsigned g_logged;
+
 static void site_log(const char *what, uint32_t eip)
 {
-    static uint64_t window;
-    static unsigned logged;
     const uint64_t now = nc_ke_now_ns();
-    if (now - window > 1000000000ull) {
-        window = now;
-        logged = 0;
+    if (now - g_log_window > 1000000000ull) {
+        g_log_window = now;
+        g_logged = 0;
     }
-    if (logged++ < 10) {
+    if (g_logged++ < 10) {
         nc_log("xbased-native", "x86mmio: site %08x %s: its blocks are translated again", eip, what);
     }
+}
+
+void nc_x86mmio_end(void)
+{
+    memset(g_site, 0, sizeof(g_site));
+    memset(g_strikes, 0, sizeof(g_strikes));
+    memset(g_pending, 0, sizeof(g_pending));
+    g_npending = 0;
+    g_log_window = 0;
+    g_logged = 0;
 }
 
 int nc_x86mmio_site_state(uint32_t eip)

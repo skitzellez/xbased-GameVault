@@ -30,6 +30,10 @@ bool nc_nbd_is(int fd);
 /* len bytes of the image at off; zeros past its end. */
 bool nc_nbd_read(int fd, void *buf, size_t len, uint64_t off);
 uint64_t nc_nbd_size(int fd);
+/* The run's stop (before the threads that read the disc are joined): a read
+ * waiting on the server lets go, failed, as do the reads after it until
+ * the disc is closed (nc_disc_close; the next attach connects again). */
+void nc_nbd_abort(void);
 
 #ifdef __cplusplus
 }

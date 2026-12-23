@@ -13,6 +13,14 @@ if(EXISTS "${NC_DEPS}/Vulkan-Headers/include/vulkan/vulkan.h")
 endif()
 if(WIN32)
   target_compile_definitions(nc_volk PUBLIC VK_NO_PROTOTYPES VK_USE_PLATFORM_WIN32_KHR)
+elseif(NC_MACOS)
+  # MoltenVK: the window's surface from SDL too, VK_KHR_portability_subset
+  # (a beta extension's header)
+  target_compile_definitions(nc_volk PUBLIC VK_NO_PROTOTYPES VK_ENABLE_BETA_EXTENSIONS)
+elseif(ANDROID)
+  # Android: the window's surface made through volk (vk/swapchain.c), so a GPU
+  # driver of the user's own, with a loader of its own, can take it
+  target_compile_definitions(nc_volk PUBLIC VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR)
 else()
   # Linux: the window's surface comes from SDL (SDL_Vulkan_CreateSurface)
   target_compile_definitions(nc_volk PUBLIC VK_NO_PROTOTYPES)
@@ -108,11 +116,9 @@ add_library(xbased_apu STATIC
   ${NC_APU}/apu.c
   ${NC_APU}/out.c
   ${NC_APU}/state.c
-  ${NC_APU}/dsp/debug.c
   ${NC_APU}/dsp/dsp.c
   ${NC_APU}/dsp/dsp_cpu.c
   ${NC_APU}/dsp/dsp_dma.c
-  ${NC_APU}/dsp/dsp_rec.cpp
   ${NC_APU}/dsp/gp_ep.c
   ${NC_APU}/vp/resample.c
   ${NC_APU}/vp/vp.c
@@ -120,12 +126,18 @@ add_library(xbased_apu STATIC
 target_include_directories(xbased_apu PRIVATE "${NC_REPO}")
 target_compile_options(xbased_apu PRIVATE -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare
                        -Wno-unused-variable)
-# the GP's program compiled to x86-64 (dsp/dsp_rec.cpp) with Zydis's encoder
-target_link_libraries(xbased_apu PRIVATE nc_zydis)
+if(NC_A64)
+  # the GP's program compiled to AArch64
+  target_sources(xbased_apu PRIVATE ${NC_APU}/dsp/dsp_rec_a64.cpp)
+else()
+  # the GP's program compiled to x86-64 (dsp/dsp_rec.cpp) with Zydis's encoder
+  target_sources(xbased_apu PRIVATE ${NC_APU}/dsp/dsp_rec.cpp)
+  target_link_libraries(xbased_apu PRIVATE nc_zydis)
+endif()
 # the audio output on SDL3's audio streams (dev/apu/out.c)
 target_link_libraries(xbased_apu PUBLIC xbased_hle SDL3::SDL3)
 
-if(NC_LINUX_X64)
+if(NC_LINUX OR NC_MACOS)
   # the window's Vulkan surface from SDL (vk/swapchain.c)
   target_link_libraries(xbased_hle PUBLIC SDL3::SDL3)
 endif()

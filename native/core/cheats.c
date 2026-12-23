@@ -52,6 +52,8 @@ static unsigned g_n;
 
 void nc_cheats_reset(void)
 {
+    memset(g_ops, 0, sizeof(g_ops));
+    memset(g_cheats, 0, sizeof(g_cheats));
     g_nops = 0;
     g_n = 0;
 }

@@ -34,6 +34,8 @@
 static uint32_t g_pd_pa = UINT32_MAX;
 static uint32_t g_pd_applied[1024];
 static uint32_t *g_pt_applied[1024]; /* per present PDE: the PTEs applied */
+static unsigned g_outside_warned;     /* map_page's, the first 8 */
+static unsigned g_selfmap_told;       /* selfmap_write's, the first 4 */
 
 uint32_t nc_paging_cr3(NcKernel *k)
 {
@@ -66,8 +68,7 @@ static void unmap(NcKernel *k, uint32_t va, uint32_t len)
 static void map_page(NcKernel *k, uint32_t va, uint32_t pa, uint32_t len)
 {
     if ((uint64_t)pa + len > k->vm->ram_size) {
-        static unsigned s_warned;
-        if (s_warned++ < 8) {
+        if (g_outside_warned++ < 8) {
             nc_log("xbased-native", "paging: %08x -> pa %08x is outside RAM: left unmapped", va, pa);
         }
         return;
@@ -237,9 +238,8 @@ static void selfmap_write(void *opaque, uint32_t off, uint64_t value, unsigned s
 {
     const uint64_t now = selfmap_read(opaque, off, size);
     const uint64_t mask = size >= 8 ? UINT64_MAX : (1ull << (8 * size)) - 1;
-    static unsigned s_told;
-    if (((now ^ value) & mask) && s_told < 4) {
-        s_told++;
+    if (((now ^ value) & mask) && g_selfmap_told < 4) {
+        g_selfmap_told++;
         nc_log("xbased-native", "paging: a store of %llx to the page tables' self-map at %08x (it reads %llx): left as it was",
                (unsigned long long)(value & mask), SELFMAP_VA + off, (unsigned long long)now);
     }
@@ -254,20 +254,36 @@ static bool selfmap_owns(void *opaque, uint32_t off)
            !(nc_rd32(k->vm->ram + g_pd_pa + 4 * ((SELFMAP_VA + off) >> 22)) & PTE_PRESENT);
 }
 
+/* The self-map's window, registered once a run (the registry is the run's:
+ * core/mmio.c) */
+static NcMmioDev g_selfmap_dev = {
+    .name = "page tables",
+    .base = SELFMAP_VA,
+    .size = SELFMAP_SIZE,
+    .read = selfmap_read,
+    .write = selfmap_write,
+    .owns = selfmap_owns,
+};
+
 void nc_paging_init(NcKernel *k)
 {
-    static NcMmioDev dev = {
-        .name = "page tables",
-        .base = SELFMAP_VA,
-        .size = SELFMAP_SIZE,
-        .read = selfmap_read,
-        .write = selfmap_write,
-        .owns = selfmap_owns,
-    };
-    if (!dev.opaque) {
-        dev.opaque = k;
-        nc_mmio_register(&dev);
+    if (!g_selfmap_dev.opaque) {
+        g_selfmap_dev.opaque = k;
+        nc_mmio_register(&g_selfmap_dev);
     }
+}
+
+void nc_paging_end(void)
+{
+    g_pd_pa = UINT32_MAX;
+    memset(g_pd_applied, 0, sizeof(g_pd_applied));
+    for (unsigned i = 0; i < 1024; i++) {
+        free(g_pt_applied[i]);
+        g_pt_applied[i] = NULL;
+    }
+    g_outside_warned = 0;
+    g_selfmap_told = 0;
+    g_selfmap_dev.opaque = NULL;        /* registered again by the next run's nc_paging_init */
 }
 
 /* ---------------------------------------------------------- savestates */

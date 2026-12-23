@@ -37,15 +37,35 @@ void nc_core_set_loadstate(const char *path);
 /* The disc's program to boot instead of default.xbe (its path on the disc,
  * either slash; "" or "default.xbe" for that one), the xbe= option. */
 void nc_core_set_xbe(const char *name);
-/* The next boot is a relaunch: it boots the XBE the saved launch data page
- * names (nc_kernel_relaunch_file) instead of default.xbe. */
+/* The next boot is a relaunch: it boots the XBE the launch data page the
+ * run before handed over names (nc_kernel_relaunch_take) instead of
+ * default.xbe. */
 void nc_core_set_relaunch(bool on);
 /* The next boot is the dashboard's (C:\xboxdash.xbe), with no disc: the app's
  * Dashboard, where Xbox Live accounts are made. */
 void nc_core_set_dashboard(bool on);
+/* The next boot is the hard disk's program at path (an Xbox path,
+ * \Device\Harddisk0\PartitionN\...), with no disc, as the dashboard's:
+ * the boot animation before a game (#819). NULL or "": none. */
+void nc_core_set_hdd_xbe(const char *path);
 
 /* Runs the guest until it stops; logs its summary. */
 void nc_core_run(NcCore *c);
+/* Any thread: the run stops, the guest's CPU leaving at its next kernel
+ * entry (why: the log's reason), so nc_core_run returns; asked before the
+ * guest runs, it doesn't start. A read on the disc waiting lets go. */
+void nc_core_stop(NcCore *c, const char *why);
+/* The run's end, after nc_core_stop and with nc_core_run's thread joined:
+ * the GPU's, the devices' and the kernel's threads stopped, then every part
+ * as a new process has it (the process's own kept: the address space, the
+ * presenter, the fault handlers), so the next nc_core_boot boots as the
+ * first did. relaunch: the title's handoff (its launch page, the memory it
+ * keeps) stays for the next boot, which the app makes a relaunch's
+ * (nc_core_set_relaunch); otherwise it is dropped. */
+void nc_core_end(NcCore *c, bool relaunch);
+/* The part nc_core_end is in (for the log when it doesn't finish), NULL
+ * outside it */
+extern const char *volatile nc_core_end_step;
 
 /* The core works through faults: device registers (MMIO), the HLE GPU's
  * dirty tracking and the JIT's call-ret stack all trap. A front end's
@@ -56,7 +76,7 @@ bool nc_core_fault(NcCore *c, int sig, siginfo_t *info, void *ucontext);
  * process's access violations to nc_core_fault for c. */
 void nc_core_fault_install(NcCore *c);
 /* Called first by the crash handler (an unhandled exception): the HLE GPU's
- * note of a driver crash (hw/xbox/hle/vk/precision.h). NULL: none. */
+ * note of a driver crash (hw/xbox/hle/vk/drvcrash.h). NULL: none. */
 extern void (*nc_crash_hook)(void);
 
 #ifdef __cplusplus

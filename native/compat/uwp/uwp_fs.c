@@ -45,7 +45,7 @@ WINBASEAPI BOOL WINAPI MoveFileFromAppW(LPCWSTR, LPCWSTR);
 WINBASEAPI BOOL WINAPI SetFileAttributesFromAppW(LPCWSTR, DWORD);
 WINBASEAPI BOOL WINAPI ReplaceFileFromAppW(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPVOID, LPVOID);
 
-/* name defined over uwp_name: the import's pointer, and the symbol a call
+/* name defined over uwp_<name>: the import's pointer, and the symbol a call
  * without dllimport reaches (a jump through that pointer) */
 #define UWP_OVERRIDE(name)                                                                                            \
     void *__imp_##name = (void *)uwp_##name;                                                                          \

@@ -24,6 +24,13 @@
 #else
 #include <sys/statvfs.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include "native/compat/android/android_app.h"
+#include <dirent.h>
+#endif
+#ifdef __APPLE__
+#include <sys/mount.h>
+#endif
 #define SEP '/'
 #endif
 
@@ -564,6 +571,82 @@ static void mount_space(const char *path, const char *fs, char *sub, size_t cap)
     }
 }
 
+#ifdef __ANDROID__
+/* Android: the phone's storage and its SD cards and USB drives
+ * (/storage/<id>), with the access to all files (android/: XbasedSetup).
+ * The cards are Android's to tell: most phones don't let /storage be
+ * listed. Without the access to all files, a card's own folder for
+ * xbased (Android/data/...), what's copied there. */
+static void drives(void)
+{
+    char sub[160];
+    mount_space("/storage/emulated/0", NULL, sub, sizeof(sub));
+    place_add("/storage/emulated/0", T(S_BR_PHONE), sub, PK_DISK, 2);
+    static char vols[4096];     /* "<its folder>\t<its name>\t<xbased's folder on it>\n" each */
+    nc_android_string("xbasedVolumes", vols, sizeof(vols));
+    for (char *l = vols, *next; *l; l = next) {
+        next = strchr(l, '\n');
+        next = next ? (*next = 0, next + 1) : l + strlen(l);
+        char *name = strchr(l, '\t'), *own = name ? strchr(name + 1, '\t') : NULL;
+        if (!name) {
+            continue;
+        }
+        *name++ = 0;
+        if (own) {
+            *own++ = 0;
+        }
+        const char *at = access(l, R_OK | X_OK) == 0 ? l : own && own[0] && access(own, R_OK | X_OK) == 0 ? own : NULL;
+        if (at) {
+            mount_space(at, NULL, sub, sizeof(sub));
+            place_add(at, name, sub, PK_REMOVABLE, 2);
+        }
+    }
+    DIR *d = opendir("/storage");
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        if (e->d_name[0] == '.' || !strcmp(e->d_name, "emulated") || !strcmp(e->d_name, "self")) {
+            continue;
+        }
+        char mnt[300];
+        snprintf(mnt, sizeof(mnt), "/storage/%s", e->d_name);
+        if (access(mnt, R_OK | X_OK) != 0) {
+            continue;
+        }
+        mount_space(mnt, NULL, sub, sizeof(sub));
+        place_add(mnt, e->d_name, sub, PK_REMOVABLE, 2);
+    }
+    if (d) {
+        closedir(d);
+    }
+}
+#elif defined(__APPLE__)
+/* macOS: the system disk and what /Volumes holds (disks, discs, network
+ * shares), the system's own volumes left out */
+static void drives(void)
+{
+    char sub[160];
+    mount_space("/", NULL, sub, sizeof(sub));
+    place_add("/", T(S_BR_ROOT), sub, PK_ROOT, 2);
+    struct statfs *m = NULL;
+    const int n = getmntinfo(&m, MNT_NOWAIT);
+    for (int i = 0; i < n; i++) {
+        const char *mnt = m[i].f_mntonname, *fs = m[i].f_fstypename;
+        if ((m[i].f_flags & MNT_DONTBROWSE) || strncmp(mnt, "/Volumes/", 9) || access(mnt, R_OK | X_OK) != 0) {
+            continue;
+        }
+        const bool net = !(m[i].f_flags & MNT_LOCAL) || !strcmp(fs, "smbfs") || !strcmp(fs, "nfs") ||
+                         !strcmp(fs, "afpfs") || !strcmp(fs, "webdav");
+        const bool optical = !strcmp(fs, "cd9660") || !strcmp(fs, "udf") || !strcmp(fs, "cddafs");
+        const bool usb = !strcmp(fs, "msdos") || !strcmp(fs, "exfat") || !strcmp(fs, "ntfs");
+        if (net) {
+            snprintf(sub, sizeof(sub), "%s", m[i].f_mntfromname);
+        } else {
+            mount_space(mnt, fs, sub, sizeof(sub));
+        }
+        place_add(mnt, base_name(mnt), sub, net ? PK_NETWORK : optical ? PK_OPTICAL : usb ? PK_REMOVABLE : PK_DISK, 2);
+    }
+}
+#else
 static void drives(void)
 {
     char sub[160];
@@ -628,6 +711,7 @@ static void drives(void)
     }
 }
 #endif
+#endif
 
 static void places_load(void)
 {
@@ -637,9 +721,10 @@ static void places_load(void)
     for (int i = 0; i < nd; i++) {
         place_add(v[i], NULL, v[i], PK_LIBRARY, 0);
     }
-#ifdef XBASED_UWP
+#if defined(XBASED_UWP) || defined(__ANDROID__)
     /* the Xbox: its drives alone (the USB drive's games), no user's folders
-     * nor a system picker there */
+     * nor a system picker there; Android: its storage (the picker's answers
+     * are content: addresses, not paths) */
     drives();
 #else
     user_folder(SDL_FOLDER_HOME, S_BR_HOME, PK_HOME);
@@ -1223,6 +1308,13 @@ static void go_up(void)
 {
     char up[PATH_MAX_B];
     parent(B.cwd, up, sizeof(up));
+#ifdef __ANDROID__
+    /* the storage's own folders (/storage, /storage/emulated) can't be
+     * read: a place's top is a root */
+    if (!strcmp(up, "/storage") || !strcmp(up, "/storage/emulated") || !strcmp(up, "/mnt/media_rw")) {
+        up[0] = 0;
+    }
+#endif
     char from[PATH_MAX_B];
     snprintf(from, sizeof(from), "%s", base_name(B.cwd));
     if (!up[0]) {
@@ -1295,10 +1387,9 @@ void scr_browse(void)
             bw = ui_text_width(t, 22, UI_FONT_BOLD) + 74;
             bx = fx + fw - bw;
             const bool over = in.mx >= bx && in.mx < bx + bw && in.my >= 128 && in.my < 172;
-            ui_round(bx, 128, bw, 44, 22, over ? (UiColor){0x3C, 0x9A, 0x12, 0xFF} : (UiColor){0x10, 0x2C, 0x07, 0xE0});
-            ui_round_outline(bx, 128, bw, 44, 22, over ? 2 : 1, over ? UI_GREEN_HI : UI_GREEN_DIM);
+            ui_capsule(bx, 128, bw, 44, over, 1);
             draw_button_glyph(bx + 12, 135, 2, 30);
-            ui_text(bx + bw - 18, 138, t, 22, UI_FONT_BOLD, UI_WHITE, UI_ALIGN_RIGHT);
+            ui_capsule_text(bx + bw - 18, 138, t, 22, UI_FONT_BOLD, UI_WHITE, UI_ALIGN_RIGHT, bw - 60);
             if (over && in.click) {
                 in.click = false;
                 in.x = true;

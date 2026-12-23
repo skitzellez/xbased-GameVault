@@ -194,6 +194,15 @@ void nc_xcheat_set(const char *path, const char *states)
     g_nrun++;
 }
 
+void nc_xcheat_end(void)
+{
+    memset(g_paths, 0, sizeof(g_paths));
+    memset(g_states_of, 0, sizeof(g_states_of));
+    g_nrun = 0;
+    g_path[0] = 0;
+    g_states[0] = 0;
+}
+
 #define KERNEL_STORE 0x8000000Cu   /* where the console's loader keeps its block's address */
 
 static uint32_t install_one(struct NcKernel *k, struct NcVm *vm, uint32_t entry, uint32_t title_id);

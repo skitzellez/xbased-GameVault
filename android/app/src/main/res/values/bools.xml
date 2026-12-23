@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- the dev app's own: a native library the dev tools sent loaded in place of the APK's (XbasedActivity) -->
+    <bool name="dev_native">false</bool>
+</resources>

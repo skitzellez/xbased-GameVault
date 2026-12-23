@@ -32,6 +32,11 @@ bool nc_save_mac_recrypt(uint32_t title_id, const char *name, uint8_t *d, size_t
  * Returns how many. */
 int nc_save_mac_move(const char *udata, const uint8_t from[6], const uint8_t to[6], const uint8_t hd_key[16]);
 
+/* HMAC-SHA1 under a retail Xbox's certificate key (ex.c), the same on every
+ * one: over a game's signature key, its first 16 bytes are the key the
+ * game's saves are signed with on an Xbox, an Xbox 360 and xemu. */
+void nc_cert_hmac(const uint8_t *data, size_t len, uint8_t out[20]);
+
 #ifdef __cplusplus
 }
 #endif

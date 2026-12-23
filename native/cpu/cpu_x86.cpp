@@ -2,7 +2,7 @@
  * xbased native core — the guest CPU (cpu.h) on x86-64 hosts (Windows,
  * Linux): a dynamic translator from the title's x86-32 code to x86-64.
  *
- * The guest's 4 GiB live at host address 0 (core/vm_win.c), so a guest
+ * The guest's 4 GiB live at host address 0 (core/vm_win.cpp), so a guest
  * address is a host address: translated instructions keep their guest
  * encoding, re-encoded for 64-bit mode with a 32-bit address size (0x67),
  * which wraps the effective address at 4 GiB as the guest's does. Guest
@@ -26,6 +26,9 @@
 #include "native/cpu/cpu.h"
 #include "native/cpu/x64asm.h"
 #include "native/cpu/rcp_p3.h"
+#include "native/cpu/rsqrt_p3.h"
+#include "native/cpu/spin.h"
+#include "native/core/devenv.h"
 #ifdef XBASED_UWP
 #include "native/core/jit_mem.h"
 #endif
@@ -185,12 +188,32 @@ struct NcCpu {
     std::vector<Block *> graveyard;                     /* dead, freed at the next flush */
     NcFrame *frame = nullptr;
     DWORD thread_id = 0;
-    PVOID veh = nullptr;
     uint64_t translated = 0, flushes = 0;
     ZydisDecoder dec {};
+#ifdef _WIN32
+    /* the profile's threads (prof_thread): told to stop and joined by
+     * nc_cpu_destroy, which frees what they read */
+    volatile LONG prof_stop = 0;
+    std::vector<HANDLE> prof_threads;
+#endif
 };
 
+/* the run's CPU (nc_cpu_create to nc_cpu_destroy): the poll's handler and
+ * the profile find it here */
 static NcCpu *g_cpu;
+/* The poll's vectored handler, installed by the first nc_cpu_create and kept
+ * for the process (Linux's compat layer can't take one away, and a handler
+ * per run would pile up): between runs g_cpu is NULL and it passes. */
+static PVOID g_veh;
+#ifdef _WIN32
+/* g_cpu taken for a profile's start (another thread's) against its end */
+static SRWLOCK g_prof_lock = SRWLOCK_INIT;
+#endif
+/* the "no translation" lines' count (translate): each run logs its first 64 */
+static unsigned g_untranslated_logged;
+#if XBASED_DIAG && defined(_WIN32)
+static bool g_prof_started;     /* XBASED_PROF's profile started this run (nc_cpu_run) */
+#endif
 /* Diagnostics, in builds made with NC_CPU_DIAG only (the tests' cputest; the
  * app with -DXBASED_CPU_DIAG=ON): a release has none of it.
  * NC_SMC_CHECK=1: no chaining and no dispatcher table, so every block is
@@ -200,6 +223,7 @@ static NcCpu *g_cpu;
  * whether a title rewrites code it has run, which nothing else here does. */
 #ifdef NC_CPU_DIAG
 static bool g_smc_check;
+static unsigned g_smc_logged;   /* (code_for: each run logs its first 200) */
 #else
 #define g_smc_check false
 #endif
@@ -250,7 +274,6 @@ static const ZydisRegister k_r16[8] = {ZYDIS_REGISTER_AX, ZYDIS_REGISTER_CX, ZYD
                                        ZYDIS_REGISTER_BX, ZYDIS_REGISTER_R12W, ZYDIS_REGISTER_BP,
                                        ZYDIS_REGISTER_SI, ZYDIS_REGISTER_DI};
 
-#define FR(field) M(ZYDIS_REGISTER_R15, (int64_t)offsetof(NcFrame, field), 0)
 #define FR8(field, add) M(ZYDIS_REGISTER_R15, (int64_t)offsetof(NcFrame, field) + (add), 8)
 #define FR4(field, add) M(ZYDIS_REGISTER_R15, (int64_t)offsetof(NcFrame, field) + (add), 4)
 
@@ -608,6 +631,50 @@ static bool rcp_host_is_model()
     for (uint32_t i = 0; i < 2048; i++) {
         for (uint32_t e = 2; e < 254; e += 25) {
             const uint32_t x = e << 23 | i << 12 | ((i * 2654435761u) & 0xFFFu);
+            if (!agree(x) || !agree(x | 0x80000000u)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* RSQRTSS / RSQRTPS as the Pentium III gives them (rsqrt_p3.h), as RCP's:
+ * an AMD host's differ on about half of the positive normal floats (the
+ * Xbox Series X's Zen 2 too). Its two tables one after the other, indexed by
+ * the exponent's low bit and the mantissa's top 10 bits, (x >> 13) & 2047. */
+static bool g_rsqrt_model;
+alignas(16) static uint16_t k_rsqrt_tab[2048];
+
+enum { RS_7FF, RS_ABS, RS_MINNORM, RS_INF, RS_QUIET, RS_SIGN, RS_190, RS_ONE, RS_DNAN, RS_COUNT };
+alignas(16) static const uint32_t k_rsqrt_const[RS_COUNT][4] = {
+    {0x7FF, 0x7FF, 0x7FF, 0x7FF}, {0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF},
+    {0x00800000, 0x00800000, 0x00800000, 0x00800000}, {0x7F800000, 0x7F800000, 0x7F800000, 0x7F800000},
+    {0x00400000, 0x00400000, 0x00400000, 0x00400000}, {0x80000000, 0x80000000, 0x80000000, 0x80000000},
+    {190, 190, 190, 190}, {1, 1, 1, 1}, {0xFFC00000, 0xFFC00000, 0xFFC00000, 0xFFC00000},
+};
+
+/* The host's RSQRTSS against the model, as rcp_host_is_model. */
+static bool rsqrt_host_is_model()
+{
+    static const uint32_t special[] = {0, 0x80000000u, 1, 0x807FFFFFu, 0x7F800000u, 0xFF800000u, 0x7FC00000u,
+                                       0xFFC00000u, 0x7F800001u, 0xBF800000u, 0x7F7FFFFFu, 0x00800000u, 0x3F800000u};
+    auto agree = [](uint32_t x) {
+        float f, r;
+        memcpy(&f, &x, 4);
+        r = _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(f)));
+        uint32_t h;
+        memcpy(&h, &r, 4);
+        return h == nc_rsqrt_model(x);
+    };
+    for (uint32_t x : special) {
+        if (!agree(x)) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < 2048; i++) {
+        for (uint32_t e = 2; e < 254; e += 25) {
+            const uint32_t x = (e + (i >> 10)) << 23 | (i & 1023) << 13 | ((i * 2654435761u) & 0x1FFFu);
             if (!agree(x) || !agree(x | 0x80000000u)) {
                 return false;
             }
@@ -1091,6 +1158,80 @@ struct Translator {
         return a.op(ps ? ZYDIS_MNEMONIC_MOVAPS : ZYDIS_MNEMONIC_MOVSS, {R(d.reg.value), R(X11)});
     }
 
+    /* RSQRTSS / RSQRTPS by the model (rsqrt_p3.h), as rcp's: in XMM8-15, R8,
+     * R13 and R14, no flags touched. The result: the table's entry << 8, the
+     * exponent 190 - (e + 1) / 2; then, the stronger case last, +infinity a
+     * zero, a negative value the default NaN, a NaN quieted, zero or a
+     * denormal an infinity of its sign. */
+    bool rsqrt(const ZydisDecodedInstruction &in, const ZydisDecodedOperand *ops)
+    {
+        const bool ps = in.mnemonic == ZYDIS_MNEMONIC_RSQRTPS;
+        const ZydisDecodedOperand &d = ops[0], &s = ops[1];
+        if (in.encoding != ZYDIS_INSTRUCTION_ENCODING_LEGACY || d.type != ZYDIS_OPERAND_TYPE_REGISTER ||
+            !rcp_source(s, ps)) {
+            return false;
+        }
+        const ZydisRegister X8 = ZYDIS_REGISTER_XMM8, X9 = ZYDIS_REGISTER_XMM9, X10 = ZYDIS_REGISTER_XMM10,
+                            X11 = ZYDIS_REGISTER_XMM11, X12 = ZYDIS_REGISTER_XMM12, X13 = ZYDIS_REGISTER_XMM13,
+                            X14 = ZYDIS_REGISTER_XMM14, X15 = ZYDIS_REGISTER_XMM15;
+        const ZydisRegister K = ZYDIS_REGISTER_R13, T = ZYDIS_REGISTER_R14;
+        auto C = [&](int i) { return M(K, i * 16, 16); };
+        a.op(ZYDIS_MNEMONIC_MOV, {R(K), I((int64_t)(uintptr_t)k_rsqrt_const)});
+        a.op(ZYDIS_MNEMONIC_MOV, {R(T), I((int64_t)(uintptr_t)k_rsqrt_tab)});
+        /* the mantissa: table[(x >> 13) & 2047] << 8 */
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X9), R(X8)});
+        a.op(ZYDIS_MNEMONIC_PSRLD, {R(X9), I(13)});
+        a.op(ZYDIS_MNEMONIC_PAND, {R(X9), C(RS_7FF)});
+        a.op(ZYDIS_MNEMONIC_PXOR, {R(X10), R(X10)});
+        for (int i = 0; i < (ps ? 4 : 1); i++) {
+            a.op(ZYDIS_MNEMONIC_PEXTRW, {R(ZYDIS_REGISTER_R8D), R(X9), I(2 * i)});
+            a.op(ZYDIS_MNEMONIC_MOVZX, {R(ZYDIS_REGISTER_R8D), M(T, 0, 2, ZYDIS_REGISTER_R8, 2)});
+            a.op(ZYDIS_MNEMONIC_PINSRW, {R(X10), R(ZYDIS_REGISTER_R8D), I(2 * i)});
+        }
+        a.op(ZYDIS_MNEMONIC_PSLLD, {R(X10), I(8)});
+        /* the exponent: 190 - (e + 1) / 2, e the input's (a positive normal's) */
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X13), R(X8)});
+        a.op(ZYDIS_MNEMONIC_PAND, {R(X13), C(RS_ABS)});
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X11), R(X13)});
+        a.op(ZYDIS_MNEMONIC_PSRLD, {R(X11), I(23)});
+        a.op(ZYDIS_MNEMONIC_PADDD, {R(X11), C(RS_ONE)});
+        a.op(ZYDIS_MNEMONIC_PSRLD, {R(X11), I(1)});
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X12), C(RS_190)});
+        a.op(ZYDIS_MNEMONIC_PSUBD, {R(X12), R(X11)});
+        a.op(ZYDIS_MNEMONIC_PSLLD, {R(X12), I(23)});
+        a.op(ZYDIS_MNEMONIC_POR, {R(X12), R(X10)});
+        /* the masks: zero / denormal (X14), NaN (X15) */
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X14), C(RS_MINNORM)});
+        a.op(ZYDIS_MNEMONIC_PCMPGTD, {R(X14), R(X13)});
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X15), R(X13)});
+        a.op(ZYDIS_MNEMONIC_PCMPGTD, {R(X15), C(RS_INF)});
+        /* +infinity: zero */
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X9), R(X13)});
+        a.op(ZYDIS_MNEMONIC_PCMPEQD, {R(X9), C(RS_INF)});
+        a.op(ZYDIS_MNEMONIC_PANDN, {R(X9), R(X12)});
+        /* a negative value (-infinity too): the default NaN */
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X10), R(X8)});
+        a.op(ZYDIS_MNEMONIC_PSRAD, {R(X10), I(31)});
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X11), R(X10)});
+        a.op(ZYDIS_MNEMONIC_PANDN, {R(X10), R(X9)});
+        a.op(ZYDIS_MNEMONIC_PAND, {R(X11), C(RS_DNAN)});
+        a.op(ZYDIS_MNEMONIC_POR, {R(X10), R(X11)});
+        /* a NaN: quieted */
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X11), R(X8)});
+        a.op(ZYDIS_MNEMONIC_POR, {R(X11), C(RS_QUIET)});
+        a.op(ZYDIS_MNEMONIC_PAND, {R(X11), R(X15)});
+        a.op(ZYDIS_MNEMONIC_PANDN, {R(X15), R(X10)});
+        a.op(ZYDIS_MNEMONIC_POR, {R(X15), R(X11)});
+        /* zero or a denormal: an infinity of its sign */
+        a.op(ZYDIS_MNEMONIC_MOVAPS, {R(X11), R(X8)});
+        a.op(ZYDIS_MNEMONIC_PAND, {R(X11), C(RS_SIGN)});
+        a.op(ZYDIS_MNEMONIC_POR, {R(X11), C(RS_INF)});
+        a.op(ZYDIS_MNEMONIC_PAND, {R(X11), R(X14)});
+        a.op(ZYDIS_MNEMONIC_PANDN, {R(X14), R(X15)});
+        a.op(ZYDIS_MNEMONIC_POR, {R(X14), R(X11)});
+        return a.op(ps ? ZYDIS_MNEMONIC_MOVAPS : ZYDIS_MNEMONIC_MOVSS, {R(d.reg.value), R(X14)});
+    }
+
     /* Stores a 16-bit then a 32-bit value at a memory operand (SIDT/SGDT). */
     bool store_table_reg(const ZydisDecodedOperand &o, uint16_t limit, uint32_t base)
     {
@@ -1529,6 +1670,11 @@ struct Translator {
                 return rcp(in, ops) ? CONTINUE : FAIL;
             }
             return generic(in, ops) ? CONTINUE : FAIL;
+        case ZYDIS_MNEMONIC_RSQRTSS: case ZYDIS_MNEMONIC_RSQRTPS:
+            if (g_rsqrt_model) {
+                return rsqrt(in, ops) ? CONTINUE : FAIL;
+            }
+            return generic(in, ops) ? CONTINUE : FAIL;
         default:
             return generic(in, ops) ? CONTINUE : FAIL;
         }
@@ -1684,6 +1830,17 @@ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass)
      * its code ever found it. */
     uint64_t dep_end = (uint64_t)eip + 1;
     bool probe = false;
+    /* a spin-wait's start: the kernel decides each pass whether the host
+     * waits for an interrupt meanwhile, then runs it (the bypass
+     * translation). Its whole loop is what the block depends on. */
+    uint32_t spin_end;
+    if (!bypass && cpu->cfg.spin_waits && !(cpu->cfg.hook_query && cpu->cfg.hook_query(cpu->cfg.opaque, eip)) &&
+        nc_spin_analyze(&cpu->dec, NULL, eip, guest_readable, &spin_end)) {
+        b->map.push_back({(uint32_t)(a.p - b->code), eip, 0});
+        dep_end = spin_end;
+        t.sysop(eip, NC_SYSOP_SPIN, 0);
+        ended = true;
+    }
     while (!ended) {
         const uint32_t at = t.eip;
         b->map.push_back({(uint32_t)(a.p - b->code), at, 0});
@@ -1739,8 +1896,7 @@ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass)
             a.failed = false;
             b->map.back().swap = 0;
             b->map.back().borrow = 0;
-            static unsigned logged;
-            if (logged++ < 64) {
+            if (g_untranslated_logged++ < 64) {
                 char txt[96] = "?";
                 ZydisFormatter fmt;
                 ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
@@ -1820,8 +1976,7 @@ static uint8_t *code_for(NcCpu *cpu, uint32_t eip)
             g_ok_page = UINT64_MAX;
             const uint32_t n = (uint32_t)b->src.size();
             if (guest_readable(eip, n) && memcmp((const void *)(uintptr_t)eip, b->src.data(), n)) {
-                static unsigned logged;
-                if (logged++ < 200) {
+                if (g_smc_logged++ < 200) {
                     uint32_t at = 0;
                     while (((const uint8_t *)(uintptr_t)eip)[at] == b->src[at]) {
                         at++;
@@ -2172,7 +2327,7 @@ static const InsnMap *insn_at(const Block *b, uintptr_t pc)
 
 static LONG CALLBACK poll_handler(PEXCEPTION_POINTERS ep)
 {
-    NcCpu *cpu = g_cpu;
+    NcCpu *cpu = __atomic_load_n(&g_cpu, __ATOMIC_ACQUIRE);    /* (NULL between runs) */
     const EXCEPTION_RECORD *er = ep->ExceptionRecord;
     if (!cpu || er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2 ||
         (uintptr_t)er->ExceptionInformation[1] - (uintptr_t)cpu->poll_trap >= 0x1000) {
@@ -2350,6 +2505,26 @@ extern "C" void nc_context_import(NcCpuContext *c, const NcCpuState *st)
     s.fx[FX_FTW] = st->ftw;
 }
 
+/* The translation buffer (stubs, table, code) back to the host. It goes
+ * with the run, 192 MiB of address space and the pages the run wrote: the
+ * next run's is a new one, untouched, as a fresh process has it. */
+static void release_region(NcCpu *cpu)
+{
+#ifdef XBASED_UWP
+    nc_jit_forget(&cpu->jit);
+    nc_jit_release(cpu->region, REGION_SIZE);
+#elif defined(_WIN32)
+    if (cpu->region) {
+        VirtualFree(cpu->region, 0, MEM_RELEASE);
+    }
+#else
+    if (cpu->region) {
+        VirtualFree(cpu->region, REGION_SIZE, MEM_RELEASE);  /* (compat/linux: munmap, which wants the size) */
+    }
+#endif
+    cpu->region = nullptr;
+}
+
 extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
 {
     if (cfg->membase != nullptr) {
@@ -2366,6 +2541,12 @@ extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
         g_rcp_model = !rcp_host_is_model();
         nc_log("xbased-native", "cpu: RCPSS/RCPPS %s", g_rcp_model ? "by the Pentium III's table (the host's differ)"
                                                                    : "native (the host's are the Pentium III's)");
+        memcpy(k_rsqrt_tab, k_rsqrt_tab0, sizeof(k_rsqrt_tab0));
+        memcpy(k_rsqrt_tab + 1024, k_rsqrt_tab1, sizeof(k_rsqrt_tab1));
+        g_rsqrt_model = !rsqrt_host_is_model();
+        nc_log("xbased-native", "cpu: RSQRTSS/RSQRTPS %s",
+               g_rsqrt_model ? "by the Pentium III's table (the host's differ)"
+                             : "native (the host's are the Pentium III's)");
     }
 
 #ifdef XBASED_UWP
@@ -2376,6 +2557,7 @@ extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
     if (!cpu->region) {
 #endif
         nc_log("xbased-native", "cpu: no translation buffer (%lu)", (unsigned long)GetLastError());
+        release_region(cpu);
         delete cpu;
         return nullptr;
     }
@@ -2391,6 +2573,7 @@ extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
     cpu->code_begin = cpu->code_p = cpu->region + REGION_CODE;
     cpu->code_end = cpu->region + REGION_SIZE;
     if (!build_stubs(cpu)) {
+        release_region(cpu);
         delete cpu;
         return nullptr;
     }
@@ -2406,18 +2589,64 @@ extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
     f->host_mxcsr = 0x1F80;
     fx_reset(f->fx);
     cpu->frame = f;
-    g_cpu = cpu;
 #ifdef NC_CPU_DIAG
-    if (const char *e = getenv("NC_SMC_CHECK")) {
+    if (const char *e = nc_devenv("NC_SMC_CHECK")) {
         g_smc_check = atoi(e) != 0;
         if (g_smc_check) {
             nc_log("xbased-native", "cpu: NC_SMC_CHECK: every block checked against its code as it is entered (slow)");
         }
     }
 #endif
-    cpu->veh = AddVectoredExceptionHandler(1, poll_handler);
+    __atomic_store_n(&g_cpu, cpu, __ATOMIC_RELEASE);
+    if (!g_veh) {
+        g_veh = AddVectoredExceptionHandler(1, poll_handler);
+    }
     nc_log("xbased-native", "cpu: x86-64 translator, TSC %.1f MHz, KPCR at %08x", tsc_hz() / 1e6, fs_base);
     return cpu;
+}
+
+extern "C" void nc_cpu_destroy(NcCpu *cpu)
+{
+    if (!cpu) {
+        return;
+    }
+    /* nothing finds it any more: the poll's handler passes, a profile can't start */
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&g_prof_lock);
+#endif
+    if (__atomic_load_n(&g_cpu, __ATOMIC_ACQUIRE) == cpu) {
+        __atomic_store_n(&g_cpu, nullptr, __ATOMIC_RELEASE);
+    }
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&g_prof_lock);
+    /* a profile still sampling reads the blocks and the region: it ends first */
+    InterlockedExchange(&cpu->prof_stop, 1);
+    for (HANDLE h : cpu->prof_threads) {
+        WaitForSingleObject(h, INFINITE);
+        CloseHandle(h);
+    }
+    cpu->prof_threads.clear();
+#endif
+    free_all_blocks(cpu);
+    _aligned_free(cpu->frame);
+    cpu->frame = nullptr;
+    release_region(cpu);
+    delete cpu;
+    nc_spin_reset();
+    g_untranslated_logged = 0;
+    g_poll_faults = 0;
+    g_poll_lost = 0;
+    g_int_requests = 0;
+    g_int_sysops = 0;
+#ifdef NC_CPU_DIAG
+    g_smc_check = false;
+    g_smc_logged = 0;
+#endif
+#if XBASED_DIAG && defined(_WIN32)
+    g_prof_started = false;
+#endif
+    /* (kept: the host's TSC rate, whether its RCPSS/RSQRTSS are the
+     * Pentium III's, the RSQRT table: facts of the host) */
 }
 
 /* ------------------------------------------------------------ profile */
@@ -2426,8 +2655,8 @@ extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
 /* XBASED_PROF=<start s>,<seconds> (debug): the vCPU thread sampled at about
  * 2 kHz over that window (suspended, its RIP read), and where its time
  * went logged at the end: translated code (and its hottest guest blocks),
- * the stubs, this executable's functions (offsets for llvm-symbolizer:
- * tools/native/winprof.sh), other modules by name. */
+ * the stubs, this executable's functions (offsets for llvm-symbolizer),
+ * other modules by name. */
 extern "C" volatile int g_nc_idle_waiting; /* core/irq.c: the guest CPU's idle wait */
 extern "C" volatile int g_nc_in_sysop;     /* kernel/kernel.c: inside a system op */
 
@@ -2440,9 +2669,15 @@ static DWORD WINAPI prof_thread(void *arg)
 {
     ProfArgs pa = *(ProfArgs *)arg;
     delete (ProfArgs *)arg;
-    Sleep(pa.start_s * 1000);
+    /* (the wait to its start cut short by the run's end, nc_cpu_destroy) */
+    for (unsigned waited = 0; waited < pa.start_s * 1000 && !pa.cpu->prof_stop; waited += 50) {
+        Sleep(50);
+    }
+    if (pa.cpu->prof_stop) {
+        return 0;
+    }
     DWORD tid = pa.cpu->thread_id;
-    if (const char *want = getenv("XBASED_PROF_THREAD")) {
+    if (const char *want = nc_devenv("XBASED_PROF_THREAD")) {
         /* another thread by its name (SetThreadDescription's), the same report */
         typedef HRESULT(WINAPI * GetDesc)(HANDLE, PWSTR *);
         auto get = (GetDesc)(void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "GetThreadDescription");
@@ -2490,7 +2725,7 @@ static DWORD WINAPI prof_thread(void *arg)
     const uint64_t tsc0 = rdtsc_now();
     LARGE_INTEGER f, t;
     QueryPerformanceFrequency(&f);
-    while (GetTickCount64() < end) {
+    while (GetTickCount64() < end && !pa.cpu->prof_stop) {
         QueryPerformanceCounter(&t);
         const LONGLONG next = t.QuadPart + f.QuadPart / 2000;
         if (SuspendThread(th) != (DWORD)-1) {
@@ -2623,6 +2858,16 @@ static DWORD WINAPI prof_thread(void *arg)
     return 0;
 }
 
+/* A profile of cpu from start_s seconds on: its thread kept for
+ * nc_cpu_destroy to join (the vCPU's thread, or g_prof_lock held). */
+static void prof_spawn(NcCpu *cpu, unsigned start_s, unsigned secs)
+{
+    HANDLE h = CreateThread(nullptr, 0, prof_thread, new ProfArgs{cpu, start_s, secs}, 0, nullptr);
+    if (h) {
+        cpu->prof_threads.push_back(h);
+    }
+}
+
 #endif
 
 extern "C" void nc_cpu_prof_start(unsigned secs)
@@ -2633,9 +2878,12 @@ extern "C" void nc_cpu_prof_start(unsigned secs)
     return;
 #endif
 #ifdef _WIN32
-    if (g_cpu && g_cpu->thread_id && secs) {
-        CreateThread(nullptr, 0, prof_thread, new ProfArgs{g_cpu, 0, secs}, 0, nullptr);
+    AcquireSRWLockExclusive(&g_prof_lock);
+    NcCpu *cpu = g_cpu;
+    if (cpu && cpu->thread_id && secs) {
+        prof_spawn(cpu, 0, secs);
     }
+    ReleaseSRWLockExclusive(&g_prof_lock);
 #endif
 }
 
@@ -2646,12 +2894,13 @@ extern "C" void nc_cpu_run(NcCpu *cpu, const NcCpuContext *c)
 #if XBASED_DIAG && defined(_WIN32)
     /* XBASED_PROF (a build made to investigate): the environment was read at
      * every entry here, one for each kernel call's return */
-    static bool prof_started;
-    const char *pe = prof_started ? nullptr : getenv("XBASED_PROF");
+    const char *pe = g_prof_started ? nullptr : nc_devenv("XBASED_PROF");
     unsigned ps = 0, pn = 0;
     if (pe && sscanf(pe, "%u,%u", &ps, &pn) == 2 && pn) {
-        prof_started = true;
-        CreateThread(nullptr, 0, prof_thread, new ProfArgs{cpu, ps, pn}, 0, nullptr);
+        g_prof_started = true;
+        AcquireSRWLockExclusive(&g_prof_lock);
+        prof_spawn(cpu, ps, pn);
+        ReleaseSRWLockExclusive(&g_prof_lock);
     }
 #endif
     nc_frame_load(f, c);

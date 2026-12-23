@@ -7,6 +7,9 @@
  * An element of a wheel is a code: 0 none, 1 + button, WH_AXIS + axis * 4 +
  * how (0 the whole travel from its rest, a pedal's; 1 its positive half; 2
  * its negative half), WH_HAT + hat * 4 + direction (up, right, down, left).
+ * An element of another controller that is neither a gamepad nor a wheel
+ * (pedals on a USB cable of their own, a shifter: #801) is WH_EXT + its
+ * place among those * WH_EXT_DEV + the element's code on it.
  * The menu and the game share the list (both open the wheels by it).
  */
 #ifndef NATIVE_APP_UI_WHEEL_H
@@ -20,6 +23,8 @@
 #define WH_MAX 4
 #define WH_AXIS 1000
 #define WH_HAT 3000
+#define WH_EXT 10000
+#define WH_EXT_DEV 4000
 
 /* What a game gets from a wheel: the Duke's inputs a steering wheel
  * drives (its report is the Duke's): the steering on the left stick's X,
@@ -33,6 +38,10 @@ enum {
 
 /* The wheels SDL has now opened, the ones gone closed; true when the list changed. */
 bool wh_sync(void);
+/* A device worth opening (not one looked at and left, nor one that failed
+ * three times), and one that wasn't opened: unwanted, or it failed */
+bool wh_may_open(SDL_JoystickID id);
+void wh_not_opened(SDL_JoystickID id, bool unwanted);
 /* A joystick that is a wheel (kept out of the gamepads). */
 bool wh_is_wheel(SDL_JoystickID id);
 int wh_count(void);                     /* open wheels, in the order plugged in */
@@ -51,9 +60,10 @@ float wh_value(int k, int code);
 /* An element just pressed or pushed most of its way (the remapping), 0 none;
  * called every frame while one is awaited, so a held one isn't taken */
 int wh_moved(int k);
-/* "Button 13", "Axis 3", "Axis 1 +", "Hat up" */
+/* "Button 13", "Axis 3", "Axis 1 +", "Hat up"; another controller's with its name first */
 void wh_code_name(int code, char *out, size_t n);
-/* As the settings keep it ("b12", "a2", "a0+", "a0-", "h0u") and back (-1: not one) */
+/* As the settings keep it ("b12", "a2", "a0+", "a0-", "h0u"; another controller's "x0a1")
+ * and back (-1: not one) */
 void wh_code_str(int code, char *out, size_t n);
 int wh_code_parse(const char *s);
 /* The input's name in the settings ("steerl", "gas", "gearup") */

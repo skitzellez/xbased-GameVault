@@ -34,6 +34,7 @@ static struct {
     double until[32];       /* k_ctl's, held until then */
     float amount[32];       /* a stick's push, 0..1 ("LUP=0.3"): 1 unless given */
     void (*save)(int), (*load)(int);
+    void (*dash)(void);     /* "dash": back to the dashboard (nc_auto_set_dash) */
     bool menu;              /* the in-game menu asked for */
     bool sticks_set;        /* "STICKS lx ly rx ry": the sticks held there till the next (up positive) */
     int16_t sticks[4];
@@ -203,7 +204,7 @@ static void act(const char *a, const char *label)
             SDL_INIT_INTERFACE(&d);
             d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
             d.naxes = SDL_GAMEPAD_AXIS_COUNT;
-            d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+            d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT + 2;  /* (two past its mapping: a handheld's own) */
             d.name = "xbased virtual gamepad";
             vj = SDL_OpenJoystick(SDL_AttachVirtualJoystick(&d));
             for (int i = SDL_GAMEPAD_AXIS_LEFT_TRIGGER; vj && i <= SDL_GAMEPAD_AXIS_RIGHT_TRIGGER; i++) {
@@ -218,12 +219,26 @@ static void act(const char *a, const char *label)
             return;
         }
         sscanf(a + 5, "%15s %d", bn, &down);
+        if (vj && (bn[0] == '#')) {
+            /* "VPAD #<n> <1|0>": its button by number (past the mapping too) */
+            SDL_SetJoystickVirtualButton(vj, atoi(bn + 1), down != 0);
+            nc_log("xbased-auto", "%.1f s: virtual gamepad button %s %s", now_s() - g_auto.t0, bn + 1,
+                   down ? "down" : "up");
+            return;
+        }
         for (unsigned i = 0; vj && i < sizeof(k_b) / sizeof(k_b[0]); i++) {
             if (!_stricmp(bn, k_b[i].n)) {
                 SDL_SetJoystickVirtualButton(vj, k_b[i].b, down != 0);
                 nc_log("xbased-auto", "%.1f s: virtual gamepad %s %s", now_s() - g_auto.t0, k_b[i].n,
                        down ? "down" : "up");
             }
+        }
+        return;
+    }
+    if (!_stricmp(a, "dash")) {
+        nc_log("xbased-auto", "%.1f s: back to the dashboard", now_s() - g_auto.t0);
+        if (g_auto.dash) {
+            g_auto.dash();
         }
         return;
     }
@@ -277,6 +292,11 @@ static int by_time(const void *x, const void *y)
 {
     const double a = ((const AutoEvent *)x)->at, b = ((const AutoEvent *)y)->at;
     return a < b ? -1 : a > b;
+}
+
+void nc_auto_set_dash(void (*dash)(void))
+{
+    g_auto.dash = dash;
 }
 
 void nc_auto_init(const char *exe_dir, void (*save)(int slot), void (*load)(int slot))

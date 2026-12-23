@@ -69,6 +69,8 @@ NcUsbDev *nc_usb_find(NcUsbDev *d, uint8_t addr);
 /* usb_hub.c: a hub with nports downstream ports (1-based). */
 NcUsbDev *nc_usb_hub_new(unsigned nports);
 void nc_usb_hub_attach(NcUsbDev *hub, unsigned port, NcUsbDev *child);
+/* the run ended (nc_dev_ohci_end): every hub it made freed */
+void nc_usb_hub_end(void);
 
 /* Savestates: a hub's ports (status and change, 1-based, up to 4) and the
  * device on each; a port whose device came or went since (the controllers
@@ -85,13 +87,22 @@ void nc_usb_hub_port_changed(NcUsbDev *hub, unsigned port);
 /* communicator.c: the Xbox Communicator (the voice headset), its microphone
  * and earpiece the system's (#254). */
 NcUsbDev *nc_comm_new(void);
+/* The run's end: the system's devices closed (stop, after OHCI's frame
+ * thread is joined), then the communicators freed (end) */
+void nc_comm_stop(void);
+void nc_comm_end(void);
 
 /* xmu.c: an Xbox memory unit (#533), USB mass storage, its files the
  * kernel's (native/kernel/io.c). */
 NcUsbDev *nc_xmu_new(void);
+/* the run ended (nc_dev_ohci_end): its memory units freed */
+void nc_xmu_end(void);
 
 /* xid.c: an Xbox gamepad (Duke) for player 0-3, and its input. */
 NcUsbDev *nc_xid_gamepad_new(unsigned player);
+/* the run ended (nc_dev_ohci_end): its pads freed, what the title left in
+ * them (rumble, lights, forces) as before the first run */
+void nc_xid_end(void);
 /* The kind of controller player 0-3's port shows the title, from its next
  * enumeration (a change takes the port's replug: nc_dev_ohci_set_pads);
  * true when it changed */
@@ -176,6 +187,12 @@ void nc_dev_ohci_init(struct NcVm *vm);
 /* The players with a controller now (bit n: player n + 1): the others'
  * controllers pulled out, theirs plugged in, as the title would see it. */
 void nc_dev_ohci_set_pads(unsigned mask);
+/* The run's end (nc_dev_stop / nc_dev_end): the frame thread joined (stop);
+ * the controller's registers and its devices let go of, freed (end). Its
+ * lock stays for the process: nc_dev_ohci_set_pads may come between runs
+ * and is kept for the next boot. */
+void nc_dev_ohci_stop(void);
+void nc_dev_ohci_end(void);
 
 #ifdef __cplusplus
 }

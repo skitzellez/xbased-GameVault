@@ -36,6 +36,7 @@ typedef void *HANDLE;
 
 void nc_win_thread_name(const char *name);     /* compat/linux/linux.c */
 void nc_win_thread_priority(int level);
+void nc_win_thread_fastest(void);               /* (aarch64) */
 
 static inline DWORD GetModuleFileNameA(void *m, char *out, DWORD n)
 {

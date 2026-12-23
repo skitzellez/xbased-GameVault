@@ -219,7 +219,9 @@ static void test_reflect(void)
 
 /* NGB's shadow receivers: t0 a D24 shadow buffer (PROJECT3D, SHADOWFUNC
  * GREATEREQUAL). The coordinates go through NV2A's projection, so a
- * receiver with oT0 = 0 compares r = 0 (lit) instead of NaN weights. */
+ * receiver with oT0 = 0 compares r = 0 (lit) instead of NaN weights. An r
+ * at the top word compares as just under it, a float buffer's as it is
+ * (#786); one past the top's rounding as the top word itself. */
 static void test_shadow_project(void)
 {
     uint32_t rs[HLE_PS_REGS] = { 0 };
@@ -236,8 +238,13 @@ static void test_shadow_project(void)
     dump("psh_shadow");
     HT_CHECK(strstr(buf, "vec3 pq = nvproj(vTex0);") != NULL);
     HT_CHECK(strstr(buf, "float m = 16777215.0, r = clamp(pq.z, 0.0, m);") != NULL);
-    HT_CHECK(strstr(buf, "greaterThanEqual(d, vec4(r))") != NULL);
+    HT_CHECK(strstr(buf, "bool hi = r >= m && pq.z < m * 1.000003814697265625;") != NULL);
+    HT_CHECK(strstr(buf, "greaterThanEqual(hi ? d - m : d, vec4(hi ? -0.5 : r))") != NULL);
     HT_CHECK(strstr(buf, "/ vTex0.w") == NULL);
+    k.shadow_fmt = 3;
+    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+    HT_CHECK(strstr(buf, "greaterThanEqual(d, vec4(r))") != NULL);
+    HT_CHECK(strstr(buf, "bool hi") == NULL);
 }
 
 /* Otogi's title ripple (modes 0x004c1): t0 the bump map, t1 BUMPENVMAP of
@@ -380,6 +387,55 @@ static void test_texture_kind(void)
     HT_EQ_U32(k.compare & 0xFFFF, 0);
 }
 
+/* where s is in the text from "from" on; NULL if not there */
+static const char *at(const char *from, const char *s)
+{
+    return from ? strstr(from, s) : NULL;
+}
+
+/* the text each key's extras put in the preamble, each in its own place:
+ * the rect helpers before samp() and their test inside it, HILO_1's inside
+ * dmap(), YCbCr's before main(). One argument without its place moved all
+ * those after it: the helpers inside samp(), a shader that didn't compile
+ * and drew through the interpreters (Splinter Cell Pandora Tomorrow's night
+ * vision, a few frames a second on a phone). */
+static void test_preamble_slots(void)
+{
+    uint32_t rs[HLE_PS_REGS] = { 0 };
+    rs[HLE_PS_RGB_IN] = IN4(R_T0, R_V0, R_ZERO, R_ZERO);
+    rs[HLE_PS_ALPHA_IN] = IN4(R_T0 | CH_A, R_V0 | CH_A, R_ZERO, R_ZERO);
+    rs[HLE_PS_RGB_OUT] = R_R0 << 4;
+    rs[HLE_PS_ALPHA_OUT] = R_R0 << 4;
+    rs[HLE_PS_COUNT] = 1;
+    rs[HLE_PS_TEXMODES] = 1;
+    static const unsigned k_vol[2] = { HLE_PSH_RECT, HLE_PSH_RECT4 };
+    for (unsigned yuv = 0; yuv < 2; yuv++) {
+        for (unsigned i = 0; i < 2; i++) {
+            HlePshKey k;
+            hle_psh_key(rs, &k);
+            k.vol |= k_vol[i];
+            k.dot_map = 4u << 4;                    /* stage 1 HILO_1 */
+            if (yuv) {
+                k.compare |= 0x11u << 20;           /* stage 0 and the output in YCbCr */
+            }
+            HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+            dump(yuv ? "psh_slots_yuv" : "psh_slots");
+            const char *samp = strstr(buf, "vec4 samp1(uint s, vec2 uv) {"), *samp3 = at(samp, "vec4 samp3(");
+            const char *dmap = at(samp3, "vec3 dmap(uint m, vec4 c) {"), *sgn8 = at(dmap, "vec2 sgn8(");
+            const char *mn = at(sgn8, "void main() {");
+            HT_CHECK(samp && samp3 && dmap && sgn8 && mn);
+            const char *helper = strstr(buf, "float nvaxis(");
+            HT_CHECK(helper && helper < samp);
+            const char *test = at(samp, i ? "uv = nvrectr(uv, r," : "uv = nvrect(uv,");
+            HT_CHECK(test && test < samp3);
+            const char *hilo = at(dmap, "if (m == 4u) { uvec4 i");
+            HT_CHECK(hilo && hilo < sgn8);
+            const char *ycc = strstr(buf, "vec3 nvycc(");
+            HT_CHECK(yuv ? ycc && ycc > sgn8 && ycc < mn : ycc == NULL);
+        }
+    }
+}
+
 static void test_overflow(void)
 {
     uint32_t rs[HLE_PS_REGS] = { 0 };
@@ -400,6 +456,7 @@ int main(void)
     HT_RUN(test_bumpenv);
     HT_RUN(test_color_key);
     HT_RUN(test_texture_kind);
+    HT_RUN(test_preamble_slots);
     HT_RUN(test_overflow);
     HT_DONE();
 }

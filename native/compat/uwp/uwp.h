@@ -1,44 +1,46 @@
 /*
- * xbased — the Xbox build's (XBASED_UWP) app: its folders and its runs.
+ * xbased — the Xbox build's (XBASED_UWP) app: its folders and its start.
  *
- * A UWP app is one process that can't start another: each run of the
- * desktop's (the dashboard, a game, the game again for a state loaded or a
- * title's relaunch) is this app restarted (CoreApplication's
- * RequestRestartAsync), the arguments and the XBASED_ environment it would
- * have had written for it in LocalState's next-run.txt, which the next start
- * reads (uwp_next_run) before anything else.
+ * A UWP app is one process that can't start another, its one window the
+ * dashboard's and every game's, as xbased everywhere. The dev tools start
+ * it with a game through LocalState's next-run.txt (the arguments and the
+ * XBASED_ environment), which the start reads (uwp_next_run) before
+ * anything else.
+ *
+ * Android's app is the same (XBASED_SOLE_APP: the system starts the app
+ * once, and the app has no window to close back to: compat/android,
+ * android/).
  */
 #ifndef NC_UWP_H
 #define NC_UWP_H
 
-#ifdef XBASED_UWP
+#if defined(XBASED_UWP) || defined(__ANDROID__)
+#define XBASED_SOLE_APP 1
+#endif
+
+#ifdef XBASED_SOLE_APP
 #include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* the app's own data folder (LocalState), a separator at the end ("" if only
- * the Windows Runtime knows it and the app isn't running yet) */
+/* the app's own data folder (LocalState; Android's: cfg_data_dir), a
+ * separator at the end ("" if only the Windows Runtime knows it and the app
+ * isn't running yet) */
 const char *uwp_local_dir(void);
 /* SDL runs the app: the Windows Runtime may be used from here on */
 void uwp_app_started(void);
-/* The arguments the run before left for this one, its XBASED_ variables
- * set in this environment: the count with argv0 first (*argv allocated, kept),
- * 0 when there were none (a start from the console's menu). The note is
- * gone after. */
+/* The arguments the dev tools left for this start, its XBASED_ variables
+ * set in this environment: the count with argv0 first (*argv allocated,
+ * kept), 0 when there were none (a start from the console's menu). The
+ * note is gone after. */
 int uwp_next_run(const char *argv0, char ***argv);
-/* The next run's note: argv[0..argc) (none: the dashboard) and this
- * environment's XBASED_ variables, good for valid_s seconds */
-void uwp_note_next(int argc, const char *const *argv, int valid_s);
-/* This app started again (the note written first, uwp_note_next): returns
- * only if Windows didn't restart it, the note then kept for ten minutes (the
- * next start from the console's menu takes it) */
-bool uwp_restart(int argc, const char *const *argv);
-/* no note for the next start (a restart refused while the dashboard stays) */
-void uwp_note_clear(void);
-/* the app closes (CoreApplication's Exit) */
+/* the app closes (CoreApplication's Exit; Android: the activity finished) */
 void uwp_exit(void);
+#endif
+
+#ifdef XBASED_UWP
 /* The memory the app may use (Windows.System.MemoryManager's
  * AppMemoryUsageLimit): 1 GB with Dev Home's App type, 5 GB with Game; 0
  * unknown. Once the app runs (uwp_app_started). */
@@ -74,9 +76,12 @@ void uwp_audio_pause(struct SDL_AudioStream *st, bool on);
 /* the stream's sound stopped, the stream destroyed */
 void uwp_audio_close(struct SDL_AudioStream *st);
 
+#endif
+
+#ifdef XBASED_SOLE_APP
 #ifdef __cplusplus
 }
 #endif
-
 #endif
+
 #endif
