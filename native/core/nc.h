@@ -24,7 +24,11 @@ extern "C" {
 /* Log line under the given tag (log.c). */
 void nc_log(const char *tag, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void nc_log_set_file(FILE *f);   /* nc_log to f, not stderr (the Xbox) */
-void nc_log_set_mirror(FILE *f); /* every nc_log line also to f, its first 2 MB */
+void nc_log_set_mirror(FILE *f);
+/* Game Vault: a game's own text before it is logged: long runs of hex digits (9 or more) are starred out. The
+ * Insignia setup disc prints the console's serial number, hard drive key and online key, and players send us their
+ * logs. An address (8 digits) stays as it is. */
+void nc_log_hide_keys(char *text); /* every nc_log line also to f, its first 2 MB */
 /* A report line ("tag: text\n") to fd, or with fd < 0 to the log (the app's
  * on-demand dumps). */
 void nc_dump_line(int fd, const char *line, size_t len);

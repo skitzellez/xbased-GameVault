@@ -973,6 +973,7 @@ static uint64_t DbgPrint(NcKernel *k, NcFrame *f, const uint32_t *a)
         n--;
     }
     out[n] = 0;
+    nc_log_hide_keys(out);
     nc_log("xbased-native-dbg", "%s", out);
     return 0;
 }

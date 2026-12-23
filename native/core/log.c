@@ -4,6 +4,7 @@
 #include "native/core/nc.h"
 
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 /* the log's own file where stderr can't be turned into one (the Xbox: an
@@ -23,6 +24,20 @@ void nc_log_set_mirror(FILE *f)
 {
     g_log_mirror = f;
     g_mirror_left = 2L << 20;
+}
+
+void nc_log_hide_keys(char *text)
+{
+    for (char *p = text; *p;) {
+        char *e = p;
+        while ((*e >= '0' && *e <= '9') || (*e >= 'a' && *e <= 'f') || (*e >= 'A' && *e <= 'F')) {
+            e++;
+        }
+        if (e - p > 8) {
+            memset(p, '*', (size_t)(e - p));
+        }
+        p = e > p ? e : p + 1;
+    }
 }
 
 /* A line in one write: fprintf to the unbuffered stream wrote it a byte at

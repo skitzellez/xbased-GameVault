@@ -1751,6 +1751,7 @@ static void debug_service(NcKernel *k, NcFrame *f, uint32_t eip)
         }
         text[n] = 0;
         g_klogs.prints++;
+        nc_log_hide_keys(text);
         nc_log("xbased-native-dbg", "%s", text);
     }
     nc_frame_set_gpr(f, NC_EAX, 0);
