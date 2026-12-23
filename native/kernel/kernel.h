@@ -814,6 +814,7 @@ void nc_mm_handoff_drop(void);
  * names matched as FATX does): its host path in out; false when the path
  * isn't on a partition or names no file. */
 bool nc_io_host_file(const char *xbox_path, char *out, size_t n);
+bool nc_io_dashboard_whole(void);     /* the dashboard on C: has its fonts too: a disc's update can run on it */
 /* \??\D:, the directory the title was launched from (its XBE's). */
 void nc_io_set_launch_dir(const char *dir);
 /* Console timing: reads take the console's drives' time, their thread waiting

@@ -1442,12 +1442,12 @@ static bool relaunch_page(NcKernel *k, NcFrame *f, uint32_t page)
          * all: it has nothing to update and stops with an unhandled
          * exception ("DashUnhandledExceptionFilter called -- Rebooting"),
          * which closed the game with no word (Game Vault reports 12-12, 3 in
-         * a row). It isn't run: the game closes and the app says why. */
-        if (named && !strcasecmp(name_of(xbe), "dashupdate.xbe") &&
-            !nc_io_host_file(NC_DASHBOARD_PATH, host, sizeof(host))) {
+         * a row). It isn't run: the game closes and the app says why. The
+         * same with an xboxdash.xbe that has none of the dashboard's files. */
+        if (named && !strcasecmp(name_of(xbe), "dashupdate.xbe") && !nc_io_dashboard_whole()) {
             k->quit = true;
             k->quit_dash_update = true;
-            nc_kernel_request_stop(k, f, "the disc's dashboard update (%s) not run: no dashboard on C: to update", xbe);
+            nc_kernel_request_stop(k, f, "the disc's dashboard update (%s) not run: no whole dashboard on C: to update", xbe);
             return true;
         }
         go = dashboard_page(pg, xbe, sizeof(xbe)) || back_to_dashboard(k, pg, xbe, sizeof(xbe)) ||

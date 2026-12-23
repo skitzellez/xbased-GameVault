@@ -526,6 +526,39 @@ bool nc_io_host_file(const char *xbox_path, char *out, size_t n)
            S_ISREG(st.st_mode);
 }
 
+static bool has_fonts(const char *dir)
+{
+    DIR *d = opendir(dir);
+    bool found = false;
+    for (struct dirent *e; d && !found && (e = readdir(d));) {
+        const size_t n = strlen(e->d_name);
+        found = n > 4 && !strcasecmp(e->d_name + n - 4, ".xtf");
+    }
+    if (d) {
+        closedir(d);
+    }
+    return found;
+}
+
+/* The Xbox dashboard on C: is one a disc's dashboard update can run on: xboxdash.xbe and its fonts, in C:\fonts or on
+ * C: itself (the older ones). The update writes its screen with them and stops with an unhandled exception when there
+ * are none: a stand-in or another program under the dashboard's name (reports 12-22, 12-23: Halo 2, Counter-Strike). */
+bool nc_io_dashboard_whole(void)
+{
+    char host[512], fonts[600];
+    if (!nc_io_host_file(NC_DASHBOARD_PATH, host, sizeof(host))) {
+        return false;
+    }
+    char *s = strrchr(host, '/'), *b = strrchr(host, '\\');
+    s = b > s ? b : s;
+    if (!s) {
+        return true;
+    }
+    *s = 0;
+    snprintf(fonts, sizeof(fonts), "%s/fonts", host);
+    return has_fonts(fonts) || has_fonts(host);
+}
+
 void nc_io_set_launch_dir(const char *dir)
 {
     link_set("\\??\\D:", dir);
