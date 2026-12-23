@@ -83,8 +83,10 @@ enum {
      * depth as a float, unrounded to 24 bits, and two passes over the same
      * surface (Halo 2's ground and its lighting, each player's shadow over
      * it) came out a hair apart and failed their depth test in scattered
-     * pixels: dark, dotted ground and speckled shadows on Xbox Series. */
-    HLE_QUIRK_FLOAT_DEPTH = 1u << 8,
+     * pixels: dark, dotted ground and speckled shadows on Xbox Series.
+     * Game Vault's own: numbered from the top, away from xbased's next ones
+     * (as 8 it was VI_AFTER_PIPELINE too, and Scaler's shadow was a box). */
+    HLE_QUIRK_FLOAT_DEPTH = 1u << 30,
 #endif
     /* Binding a pipeline drops the dynamic vertex input: a draw whose input
      * equals the last one's (so the back end does not record it again)
