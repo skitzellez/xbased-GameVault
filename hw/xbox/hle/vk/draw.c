@@ -7,6 +7,7 @@
  */
 #include "hw/xbox/hle/base.h"
 #include <math.h>
+#include "native/core/core.h"
 #include "native/core/devenv.h"
 #include "native/core/props.h"
 
@@ -1002,6 +1003,7 @@ static void retired_gone(const HleRetired *e, void *ctx)
     T.vkDestroyImageView(g_hvk.dev, (VkImageView)(uintptr_t)e->h[1], NULL);
     T.vkDestroyImage(g_hvk.dev, (VkImage)(uintptr_t)e->h[0], NULL);
     T.vkFreeMemory(g_hvk.dev, (VkDeviceMemory)(uintptr_t)e->h[3], NULL);
+    nc_core_end_beat++;
     if (e->slot && g_nfree_slot < ARRAY_SIZE(g_free_slot)) {
         g_free_slot[g_nfree_slot++] = e->slot;
     }
@@ -8681,7 +8683,16 @@ static void ahead_run_done(void)
  * pipelines. */
 void hle_draw_run_end(void)
 {
+    const int64_t t0 = hle_now_ns();
+    const unsigned npipes = g_dr.npipes;
+    nc_core_end_step = "the GPU's reset: the look-ahead's builds";
+    if (g_ah.started && (g_ah.running || hle_pipe_inflight())) {
+        hle_log("xbased-hle-pipe", "the run ends: %u builds of the look-ahead's going (%u the interpreters'), "
+                "%u queued, %u more behind; the workers' %u", g_ah.running, g_ah.urunning, g_ah.qn, g_ah.bqn,
+                hle_pipe_inflight());
+    }
     ahead_run_end();
+    nc_core_end_step = "the GPU's reset: the workers' builds";
     /* the workers: queued jobs dropped, those being built taken as they end */
     hle_pipe_drop_queued();
     while (hle_pipe_inflight()) {
@@ -8691,6 +8702,7 @@ void hle_draw_run_end(void)
         bool took = false;
         while (hle_pipe_take(&h, &p, &r, &vsh)) {
             took = true;
+            nc_core_end_beat++;
             if (p) {
                 T.vkDestroyPipeline(g_hvk.dev, p, NULL);
             }
@@ -8699,6 +8711,8 @@ void hle_draw_run_end(void)
             g_usleep(500);
         }
     }
+    const int64_t t1 = hle_now_ns();
+    nc_core_end_step = "the GPU's reset: its pipelines";
     for (unsigned n = 0; n < g_nheld; n++) {
         if (g_held[n].p) {
             T.vkDestroyPipeline(g_hvk.dev, g_held[n].p, NULL);
@@ -8709,6 +8723,7 @@ void hle_draw_run_end(void)
     for (unsigned i = 0; i < g_dr.npipes; i++) {
         if (g_dr.pipes[i].pipe) {
             T.vkDestroyPipeline(g_hvk.dev, g_dr.pipes[i].pipe, NULL);
+            nc_core_end_beat++;
         }
     }
     memset(g_dr.pipes, 0, sizeof(g_dr.pipes));
@@ -8740,6 +8755,12 @@ void hle_draw_run_end(void)
     ahead_run_done();
     /* the textures and the target copies through their retirement, all of
      * it destroyed now (the device is idle) */
+    const int64_t t2 = hle_now_ns();
+    nc_core_end_step = "the GPU's reset: its textures";
+    unsigned ntex = 0;
+    for (unsigned i = 0; i < HLE_MAX_TEX; i++) {
+        ntex += g_dr.tex[i].img != VK_NULL_HANDLE;
+    }
     for (unsigned i = 0; i < HLE_MAX_TEX; i++) {
         tex_free(&g_dr.tex[i]);
     }
@@ -8846,6 +8867,11 @@ void hle_draw_run_end(void)
     memset(g_fr_prev, 0, sizeof(g_fr_prev));
 #endif
     /* the title's record and pipeline cache, written and closed */
+    const int64_t t3 = hle_now_ns();
+    nc_core_end_step = "the GPU's reset: the title's record and caches";
     hle_pipe_title_end();
     hle_pcache_title_end();
+    hle_log("xbased-hle-pipe", "the run's end: builds waited for %.0f ms, %u pipelines let go of in %.0f ms, "
+            "%u textures in %.0f ms, caches %.0f ms", (t1 - t0) / 1e6, npipes, (t2 - t1) / 1e6, ntex,
+            (t3 - t2) / 1e6, (hle_now_ns() - t3) / 1e6);
 }

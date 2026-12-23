@@ -3151,6 +3151,36 @@ static void log_empty(const char *path)
     }
 }
 
+#ifdef XBASED_UWP
+/* The log of a run that ended without a way back (the app fell, or the console closed it) kept as "<name> - earlier.log":
+ * players open xbased from the console's menu next, with no game, and that start emptied the only record of it. */
+static void log_keep_cut(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        return;
+    }
+    char tail[4097];
+    fseek(f, 0, SEEK_END);
+    const long size = ftell(f);
+    fseek(f, size > 4096 ? size - 4096 : 0, SEEK_SET);
+    const size_t n = fread(tail, 1, sizeof(tail) - 1, f);
+    fclose(f);
+    tail[n] = 0;
+    if (size < 3000 || strstr(tail, "back to Game Vault")) {
+        return;   /* no game ran, or it ended as it should */
+    }
+    char old[MAX_PATH + 80];
+    snprintf(old, sizeof(old), "%s", path);
+    char *dot = strrchr(old, '.');
+    if (!dot || (size_t)(dot - old) + 16 > sizeof(old)) {
+        return;
+    }
+    strcpy(dot, " - earlier.log");
+    MoveFileExA(path, old, MOVEFILE_REPLACE_EXISTING);
+}
+#endif
+
 static void log_setup(bool console)
 {
     char path[MAX_PATH + 16];
@@ -3182,6 +3212,7 @@ static void log_setup(bool console)
             snprintf(pk, sizeof(mp) - (size_t)(pk - mp), "\\Publishers\\w8c8c10g47ykp\\games\\logs");
             CreateDirectoryA(mp, NULL);
             strncat(mp, "\\Xbox (xbased).log", sizeof(mp) - strlen(mp) - 1);
+            log_keep_cut(mp);
             FILE *m = fopen(mp, "w");
             if (m) {
                 setvbuf(m, NULL, _IONBF, 0);
@@ -3712,15 +3743,44 @@ static void run_reset(void)
 static SDL_AtomicInt g_end_armed;
 static uint64_t g_end_by;
 
+#ifdef XBASED_UWP
+/* (the app's thread, waiting for the run's end) */
+static void end_stuck_back(void)
+{
+    gv_return();
+    fflush(NULL);
+    TerminateProcess(GetCurrentProcess(), 1);
+}
+#endif
+
 static int SDLCALL end_watch(void *arg)
 {
     (void)arg;
+    const char *step = NULL;
+    uint32_t beat = 0;
+    uint64_t last = SDL_GetTicks();
     for (;;) {
         SDL_Delay(250);
+        /* it goes on (another part, one more thing let go of), or the console had the app asleep: from now again */
+        const uint64_t now = SDL_GetTicks();
+        if (nc_core_end_step != step || nc_core_end_beat != beat || now - last > 2000) {
+            step = nc_core_end_step;
+            beat = nc_core_end_beat;
+            g_end_by = now + END_WAIT_MS;
+        }
+        last = now;
         if (SDL_GetAtomicInt(&g_end_armed) && SDL_GetTicks() > g_end_by) {
             const char *at = nc_core_end_step;
             nc_log("xbased-app", "the run's end didn't finish in %d s, stuck at %s", END_WAIT_MS / 1000,
                    at ? at : "the game's CPU stopping");
+#ifdef XBASED_UWP
+            /* (no message box on the Xbox off the window's thread: SDL's fell over there. The caches'
+             * write waits for the same threads: not asked for) */
+            gv_run_state("closed");
+            nc_core_end_stuck = end_stuck_back;
+            SDL_Delay(8000);        /* (the app's thread stuck somewhere else: closed all the same) */
+            TerminateProcess(GetCurrentProcess(), 1);
+#endif
             fatal_box("xbased", "The game didn't stop in time, so xbased has to close. The log says where it stopped.");
             app_exit(1);
         }

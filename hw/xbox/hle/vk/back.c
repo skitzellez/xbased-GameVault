@@ -4,6 +4,7 @@
  * READBACK with the front end's timeline value.
  */
 #include "hw/xbox/hle/base.h"
+#include "native/core/core.h"
 #include "native/core/devenv.h"
 #include "native/core/props.h"
 #include "native/core/waitline.h"
@@ -3106,7 +3107,13 @@ static void run_end_post(uint32_t stage)
     c->stage = stage;
     hle_fe_commit();
     hle_back_kick();
-    hle_sem_wait(&g_back.ended);
+    while (!hle_sem_timedwait(&g_back.ended, 250)) {
+        void (*stuck)(void) = nc_core_end_stuck;
+        if (stuck) {
+            stuck();
+        }
+        hle_back_kick();
+    }
 }
 
 void hle_back_run_stop(void)

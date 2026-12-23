@@ -881,6 +881,8 @@ void nc_core_stop(NcCore *c, const char *why)
 }
 
 const char *volatile nc_core_end_step;
+volatile uint32_t nc_core_end_beat;
+void (*volatile nc_core_end_stuck)(void);
 
 void nc_core_end(NcCore *c, bool relaunch)
 {

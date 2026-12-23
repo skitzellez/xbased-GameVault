@@ -66,6 +66,11 @@ void nc_core_end(NcCore *c, bool relaunch);
 /* The part nc_core_end is in (for the log when it doesn't finish), NULL
  * outside it */
 extern const char *volatile nc_core_end_step;
+/* Counts up as its long parts go on (a pipeline, a texture let go of): slow is not stuck */
+extern volatile uint32_t nc_core_end_beat;
+/* Set when it is stuck: called again and again by the app's thread while it waits (Game Vault opened again from there:
+ * no other thread can), NULL otherwise */
+extern void (*volatile nc_core_end_stuck)(void);
 
 /* The core works through faults: device registers (MMIO), the HLE GPU's
  * dirty tracking and the JIT's call-ret stack all trap. A front end's
