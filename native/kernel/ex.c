@@ -1249,6 +1249,26 @@ static bool dashboard_page(uint8_t *page, char *xbe, size_t n)
     return true;
 }
 
+/* The dashboard's Xbox Live part (C:\XODash) goes back to the dashboard with a
+ * plain quick reboot: no launch path, no launch data. It does so at once when
+ * the console's owner has not accepted the dashboard's legal information yet
+ * (EEPROM misc flag 8), whatever page a game asked it for: Halo 2's "Register
+ * New Account" then closed the game with no word. The dashboard boots, as on
+ * the console, and asks. */
+static bool back_to_dashboard(NcKernel *k, uint8_t *page, char *xbe, size_t n)
+{
+    static const char own[] = "\\Device\\Harddisk0\\Partition2\\XODash\\";
+    char host[512];
+    if (strncasecmp(k->image_path, own, sizeof(own) - 1) || page[LAUNCH_PATH_OFF] || nc_rd32(page) != 0xFFFFFFFFu ||
+        !nc_io_host_file(NC_DASHBOARD_PATH, host, sizeof(host))) {
+        return false;
+    }
+    memset(page + LAUNCH_PATH_OFF, 0, LAUNCH_PATH_LEN);
+    snprintf((char *)page + LAUNCH_PATH_OFF, LAUNCH_PATH_LEN, "%s", "\\Device\\Harddisk0\\Partition2;xboxdash.xbe");
+    snprintf(xbe, n, "%s", NC_DASHBOARD_PATH);
+    return true;
+}
+
 /* Titles that read XGetLaunchInfo's launch type though the call didn't set
  * it: with no launch data (a boot from the disc) it fails with
  * ERROR_NOT_FOUND and leaves the variable as it was, so they go by whatever
@@ -1379,7 +1399,7 @@ static bool relaunch_page(NcKernel *k, NcFrame *f, uint32_t page)
             nc_kernel_request_stop(k, f, "the disc's dashboard update (%s) not run: no dashboard on C: to update", xbe);
             return true;
         }
-        go = dashboard_page(pg, xbe, sizeof(xbe)) ||
+        go = dashboard_page(pg, xbe, sizeof(xbe)) || back_to_dashboard(k, pg, xbe, sizeof(xbe)) ||
              (named && strcasecmp(xbe, NC_DASHBOARD_PATH) &&
               (!strncasecmp(xbe, "\\Device\\CdRom0", 14) || nc_io_host_file(xbe, host, sizeof(host))));
     }
@@ -1406,15 +1426,50 @@ static bool relaunch_page(NcKernel *k, NcFrame *f, uint32_t page)
     return false;
 }
 
+/* The dashboard starts the disc in the drive with a quick reboot that names
+ * nothing (its legal information accepted, a game's disc in): the kernel boots
+ * the disc. Without a disc, the dashboard closes as before. */
+static bool dashboard_starts_disc(NcKernel *k, NcFrame *f)
+{
+    char path[512];
+    if (strcasecmp(k->image_path, NC_DASHBOARD_PATH) || !k->disc || k->disc->fd < 0) {
+        return false;
+    }
+    static uint8_t page[NC_LAUNCH_PAGE];
+    memset(page, 0, sizeof(page));
+    nc_wr32(page, 0xFFFFFFFFu);
+    snprintf((char *)page + LAUNCH_PATH_OFF, LAUNCH_PATH_LEN, "%s", "\\Device\\CdRom0;default.xbe");
+    nc_kernel_relaunch_file(path, sizeof(path));
+    FILE *fp = fopen(path, "wb");
+    const bool ok = fp && fwrite(page, 1, sizeof(page), fp) == sizeof(page);
+    if (fp) {
+        fclose(fp);
+    }
+    if (!ok) {
+        nc_log("xbased-native", "relaunch: can't write %s", path);
+        return false;
+    }
+    k->relaunch = true;
+    nc_mm_keep_save(k, g_av_saved);
+    nc_kernel_request_stop(k, f, "the dashboard starts the disc");
+    return true;
+}
+
 static uint64_t HalReturnToFirmware(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     const uint32_t slot = data_va(k, "LaunchDataPage");
     const uint32_t page = slot ? nc_vm_rd32(k->vm, slot) : 0;
     char host[512];
+    if (a[0] == 2 && page) {        /* what the title left for the one it reboots into (its account page...) */
+        const uint8_t *pg = nc_vm_host(k->vm, page);
+        nc_log("xbased-native", "launch data: type %u, title %08x, path \"%.80s\", data %08x %08x %08x %08x", nc_rd32(pg),
+               nc_rd32(pg + 4), (const char *)pg + LAUNCH_PATH_OFF, nc_rd32(pg + LAUNCH_DATA_OFF),
+               nc_rd32(pg + LAUNCH_DATA_OFF + 4), nc_rd32(pg + LAUNCH_DATA_OFF + 8), nc_rd32(pg + LAUNCH_DATA_OFF + 12));
+    }
     if (nc_chihiro_on() && chihiro_next(k, f, a[0], page)) {
         return 0;
     }
-    if (a[0] == 2 && relaunch_page(k, f, page)) {
+    if (a[0] == 2 && (relaunch_page(k, f, page) || (!page && dashboard_starts_disc(k, f)))) {
         return 0;
     }
     char launch[LAUNCH_PATH_LEN + 1] = "";
