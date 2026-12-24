@@ -46,6 +46,7 @@ static struct {
     HleSem go;
     HleMutex wmu;                   /* one write at a time: the worker's, the app's at the end */
     bool started, busy, stop;       /* busy: a write in flight */
+    bool filing;                    /* its file going to the disk (nothing of the run's in use) */
     bool inited;                    /* (hle_pcache_init) */
     bool on;                        /* the run's title reads and writes the disk caches */
 } g_pc;
@@ -135,10 +136,7 @@ void hle_pcache_title(void)
  * worker's, then the cache and the title's pack let go of. */
 void hle_pcache_title_end(void)
 {
-    while (hle_atomic_read(&g_pc.busy)) {
-        g_usleep(1000);                 /* (the worker's write of this title's blob) */
-    }
-    hle_pcache_save(true);
+    hle_pcache_save(true);              /* (after the worker's write of this title's blob) */
     if (g_pc.cache) {
         T.vkDestroyPipelineCache(g_hvk.dev, g_pc.cache, NULL);
         g_pc.cache = VK_NULL_HANDLE;
@@ -238,7 +236,13 @@ void hle_pcache_own_save(void)
     hle_mutex_unlock(&g_own.mu);
 }
 
-static void write_blob_locked(void);
+static void write_blob_locked(void)
+{
+    /* (a path of its own: the run may end while the file is still going out) */
+    char *path = g_strdup(g_pc.blob);
+    write_cache(g_pc.cache, path);
+    g_free(path);
+}
 
 static void write_blob(void)
 {
@@ -250,9 +254,22 @@ static void write_blob(void)
     hle_mutex_unlock(&g_pc.wmu);
 }
 
-static void write_blob_locked(void)
+/* Any write of the worker's over, for a run or the process that ends. The
+ * console held such a write for minutes with the game going on (a player's
+ * for 48): the end waited for it until the end watch closed xbased. Once the
+ * file alone is left the worker needs nothing of the run's: a few seconds at
+ * most, then it is left to it. False: still going. */
+#define FILING_WAIT_MS 3000
+static bool write_settled(void)
 {
-    write_cache(g_pc.cache, g_pc.blob);
+    for (int ms = 0; hle_atomic_read(&g_pc.busy);) {
+        if (hle_atomic_read(&g_pc.filing) && ++ms > FILING_WAIT_MS) {
+            hle_log("xbased-hle-pipe", "pipeline cache: the last write is still going to the disk, not waited for");
+            return false;
+        }
+        g_usleep(1000);
+    }
+    return true;
 }
 
 static void write_cache(VkPipelineCache live, const char *path)
@@ -279,7 +296,9 @@ static void write_cache(VkPipelineCache live, const char *path)
     T.vkDestroyPipelineCache(g_hvk.dev, copy, NULL);
     if (buf) {
         const int64_t t2 = g_get_monotonic_time();
+        hle_atomic_set(&g_pc.filing, live == g_pc.cache);  /* (not the interpreters' own) */
         g_file_set_contents(path, buf, n, NULL);   /* temp file + rename */
+        hle_atomic_set(&g_pc.filing, false);
         hle_log("xbased-hle-pipe", "pipeline cache saved: %zu bytes (merged in %.1f ms, "
                 "serialized in %.1f ms, written in %.1f ms), spirv hits=%llu misses=%llu", n,
                 (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, (g_get_monotonic_time() - t2) / 1000.0,
@@ -306,6 +325,9 @@ static void *save_thread(void *opaque)
 void hle_pcache_save(bool force)
 {
     int64_t now = g_get_monotonic_time();
+    if (force && !write_settled()) {
+        return;
+    }
     if (force && g_pc.cache && g_pc.blob) {
         hle_mutex_lock(&g_pc.wmu);      /* (after the worker's write, if one is going) */
         if (g_pc.added != g_pc.saved) {
