@@ -101,6 +101,13 @@ static bool xbe_title(const uint8_t *h, size_t len, uint32_t *tid, uint32_t *ver
     return true;
 }
 
+/* the regions an XBE is for (its certificate: 1 America, 2 Japan, 4 the rest); 0 when it does not say */
+static uint32_t xbe_region(const uint8_t *h, size_t len)
+{
+    const uint32_t cert = nc_rd32(h + 0x118) - nc_rd32(h + 0x104);
+    return cert > len - 0xB0 ? 0 : nc_rd32(h + cert + 0xA0) & 7;
+}
+
 /* Xbox Live refused the running version of a title that has an update (a sign-in answered with "refused by policy",
  * nc_core_live_refused): the next start takes the other version, the disc's, as a console whose kernel knows no title
  * updates runs it. Refused there too: the update again, for good. Noted beside the update (gv-live.txt), so a new
@@ -182,6 +189,15 @@ static bool title_update(const NcDisc *disc, const char *path, char *out, size_t
     if (!read || !xbe_title(u, sizeof(u), &utid, &uver) || utid != tid || uver < ver) {
         nc_log("xbased-native", "title update %s: not this title's newer version (title %08x version %x, "
                "the disc's %08x %x): the disc's boots", out, read ? utid : 0, read ? uver : 0, tid, ver);
+        return false;
+    }
+    /* An update of another region's disc (the lists have one a game: Burnout 3's is the European one): it asks for files
+     * the disc does not have, and the game says the disc is dirty or damaged. The console never ran it either: an
+     * XBE has to be for the console's region, and so has the disc. */
+    const uint32_t dreg = xbe_region(h, sizeof(h)), ureg = xbe_region(u, sizeof(u));
+    if (dreg && ureg && !(dreg & ureg)) {
+        nc_log("xbased-native", "title update: version %x left out, the disc's %x boots: the update is for region %u, the "
+               "disc for %u", uver, ver, ureg, dreg);
         return false;
     }
     if (!strcasecmp(rel, "default.xbe")) {
