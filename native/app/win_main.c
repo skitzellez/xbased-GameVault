@@ -183,6 +183,7 @@ static void exe_dir(void)
     g_exe_dir[n] = 0;
 #endif
     snprintf(g_data_dir, sizeof(g_data_dir), "%s", cfg_data_dir());
+    cfg_room_dir();
 }
 
 static void add_arg(const char *a)
@@ -1867,9 +1868,9 @@ static void update_pads(bool focused)
 static void state_path(int slot, char *out, size_t n)
 {
     char dir[MAX_PATH + 64];
-    snprintf(dir, sizeof(dir), "%sstates", g_data_dir);
+    snprintf(dir, sizeof(dir), "%sstates", cfg_room_dir());
     mkdir(dir, 0775);
-    snprintf(dir, sizeof(dir), "%sstates/%s", g_data_dir, g_key);
+    snprintf(dir, sizeof(dir), "%sstates/%s", cfg_room_dir(), g_key);
     mkdir(dir, 0775);
     snprintf(out, n, "%s/slot%d.hxs", dir, slot);
 }
@@ -3907,7 +3908,7 @@ static void hdd_dir(char *out, size_t n)
     if (hv) {
         snprintf(out, n, "%s", hv);
     } else {
-        snprintf(out, n, "%shdd", g_data_dir);
+        snprintf(out, n, "%shdd", cfg_room_dir());
     }
 }
 
@@ -3953,6 +3954,16 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
 #endif
     run_reset();
     run_args();
+#ifdef XBASED_UWP
+    dash_room_wait();       /* (the saves on their way to another folder) */
+    if (!opt_value("hdd") && !cfg_room_there()) {
+        char msg[1500];
+        nc_log("xbased-app", "the saves' folder %s isn't there: no game without it", cfg_room_dir());
+        snprintf(msg, sizeof(msg), "%s\n\n%s", T(S_ROOM_MISSING), cfg_room_dir());
+        fatal_box("xbased", msg);
+        return run_abort();
+    }
+#endif
     if (again) {
         nc_log("xbased-app", "---- started again (%s)",
                g_after_anim ? "the game, after its boot animation" : opt_flag("relaunch") ? "the title's relaunch"

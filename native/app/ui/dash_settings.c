@@ -904,6 +904,10 @@ void scr_settings(void)
     enum { TAB_DISPLAY, TAB_GRAPHICS, TAB_AUDIO, TAB_CONTROLS, TAB_SYSTEM, TAB_INTERFACE, TAB_HOTKEYS, TAB_N };
     static const enum UiStr tabs[TAB_N] = {S_DISPLAY, S_GRAPHICS, S_AUDIO, S_CONTROLS, S_SYSTEM, S_INTERFACE, S_HOTKEYS};
     D.editing_game = false;
+#ifdef XBASED_UWP
+    bool room_back = false;     /* the selected row the saves' folder, on a drive: X, the console again */
+    dash_room_poll();
+#endif
     dash_import_poll();     /* (a memory unit's image: the toast once it's done) */
     tab_bar(tabs, TAB_N);
     g_sopt_row = false;
@@ -1000,6 +1004,11 @@ void scr_settings(void)
         }
 #endif
         opt_bool(&l, S_PREBUILD, "prebuild", true, false);
+#ifdef XBASED_UWP
+        if (!dash_over_game()) {    /* (its hard disk is open under a game) */
+            room_back = dash_room_row(&l);
+        }
+#endif
         cache_rows(&l);
         {
             /* the boot animation before each game (#819, bootanim=, win_main.c):
@@ -1356,7 +1365,12 @@ void scr_settings(void)
         dash_pop();
     }
     /* X takes the selected folder or file out: said only on them (#336) */
-    draw_hints(T(g_sopt_row ? S_SO_OPTIONS : S_CHANGE), T(S_BACK), removable ? T(S_REMOVE) : clearable ? T(S_CLEAR) : NULL,
+#ifdef XBASED_UWP
+    const char *const x_hint = room_back ? T(S_ROOM_CONSOLE) : removable ? T(S_REMOVE) : clearable ? T(S_CLEAR) : NULL;
+#else
+    const char *const x_hint = removable ? T(S_REMOVE) : clearable ? T(S_CLEAR) : NULL;
+#endif
+    draw_hints(T(g_sopt_row ? S_SO_OPTIONS : S_CHANGE), T(S_BACK), x_hint,
                NULL);
 }
 

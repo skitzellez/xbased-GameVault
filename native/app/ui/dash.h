@@ -25,6 +25,10 @@ bool dash_app_quit(void);
 /* The boot animation before a game (#819, bootanim=1): the one on the hard
  * disk hdd (NULL: the settings' own), its Xbox path in xpath; false if none */
 bool dash_bootanim_find(const char *hdd, char *xpath, size_t n);
+#ifdef XBASED_UWP
+/* a move of the saves to another folder under way: waited for (dash_room.c) */
+void dash_room_wait(void);
+#endif
 /* the window to the front, restored if minimized */
 void window_raise(SDL_Window *win);
 

@@ -36,6 +36,7 @@ set(NC_APP_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/dash_disc.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/cheat_text.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/dash_memory.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/dash_room.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/dash_browse.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/dash_find.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/dash_cover.c"

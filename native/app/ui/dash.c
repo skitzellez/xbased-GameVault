@@ -2596,7 +2596,7 @@ void game_cfg_path(const LibGame *g, char *out, size_t n)
 
 void states_dir(const LibGame *g, char *out, size_t n)
 {
-    snprintf(out, n, "%sstates/%s", cfg_data_dir(), g->g.key);
+    snprintf(out, n, "%sstates/%s", cfg_room_dir(), g->g.key);
 }
 
 /* The way into a game and back: the screen as it was breaks into shards
@@ -2652,7 +2652,7 @@ static void hdd_dir(char *out, size_t n)
     if (hdd && hdd[0]) {
         snprintf(out, n, "%s", hdd);
     } else {
-        snprintf(out, n, "%shdd", cfg_data_dir());
+        snprintf(out, n, "%shdd", cfg_room_dir());
     }
 }
 
@@ -2699,7 +2699,7 @@ static void xbox_dashboard_path(char *p, size_t n)
     if (hdd && hdd[0]) {
         snprintf(p, n, "%s/Partition2/xboxdash.xbe", hdd);
     } else {
-        snprintf(p, n, "%shdd/Partition2/xboxdash.xbe", cfg_data_dir());
+        snprintf(p, n, "%shdd/Partition2/xboxdash.xbe", cfg_room_dir());
     }
 }
 
@@ -2728,7 +2728,7 @@ bool dash_xbox_dashboard_installed(void)
     if (hdd && hdd[0]) {
         snprintf(p, sizeof(p), "%s/Partition2/xboxdash.xbe", hdd);
     } else {
-        snprintf(p, sizeof(p), "%shdd/Partition2/xboxdash.xbe", cfg_data_dir());
+        snprintf(p, sizeof(p), "%shdd/Partition2/xboxdash.xbe", cfg_room_dir());
     }
     return SDL_GetPathInfo(p, NULL);
 }
@@ -2877,7 +2877,7 @@ bool dash_bootanim_find(const char *hdd, char *xpath, size_t n)
         if (h && h[0]) {
             snprintf(root, sizeof(root), "%s", h);
         } else {
-            snprintf(root, sizeof(root), "%shdd", cfg_data_dir());
+            snprintf(root, sizeof(root), "%shdd", cfg_room_dir());
         }
         hdd = root;
     }

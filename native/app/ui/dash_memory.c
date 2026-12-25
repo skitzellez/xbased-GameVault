@@ -40,7 +40,7 @@ static void hdd_dir(char *out, size_t n)
     if (h && *h) {
         snprintf(out, n, "%s", h);
     } else {
-        snprintf(out, n, "%shdd", cfg_data_dir());
+        snprintf(out, n, "%shdd", cfg_room_dir());
     }
 }
 
@@ -373,6 +373,13 @@ void dash_import_poll(void)
     g_disk_gen++;
 }
 
+/* the hard disk is another (dash_room.c): the list again */
+void dash_saves_changed(void)
+{
+    g_loaded = false;
+    g_disk_gen++;
+}
+
 static void exports_dir(char *out, size_t n)
 {
     snprintf(out, n, "%sexports", cfg_data_dir());
@@ -692,7 +699,7 @@ static void del_title(Dash *d)
         char dir[1100];
         static const char *const k_dirs[3] = {"settings", "states", "covers"};
         for (int i = 0; i < 3; i++) {
-            snprintf(dir, sizeof(dir), "%s%s", cfg_data_dir(), k_dirs[i]);
+            snprintf(dir, sizeof(dir), "%s%s", i == 1 ? cfg_room_dir() : cfg_data_dir(), k_dirs[i]);
             remove_named(dir, e->id, i == 2);
         }
         /* the game's settings still read since it was last opened go too:

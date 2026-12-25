@@ -103,7 +103,7 @@ static void hdd_dir(const Config *global, char *out, size_t n)
     if (h && *h) {
         snprintf(out, n, "%s", h);
     } else {
-        snprintf(out, n, "%shdd", cfg_data_dir());
+        snprintf(out, n, "%shdd", cfg_room_dir());
     }
 }
 

@@ -219,6 +219,14 @@ void scr_remap(void);
 void scr_sticks(void);
 void scr_triggers(void);
 void scr_memory(void);
+#ifdef XBASED_UWP
+/* the folder of the hard disk and the states (dash_room.c): Settings' row
+ * (true: selected, and X puts it back on the console), a folder chosen or a
+ * move's end looked for, a move under way waited for */
+bool dash_room_row(List *l);
+void dash_room_poll(void);
+#endif
+void dash_saves_changed(void);
 void dash_import_poll(void);            /* xemu's saves, a memory unit's image: a file chosen, the outcome */
 void dash_mu_rows(List *l);             /* Settings > Controls: a memory unit's image in, the unit out (#533) */
 void dash_mu_sync(void);                /* the linked image and the unit made the same (#583) */

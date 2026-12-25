@@ -444,7 +444,7 @@ int cfg_clear_game_cache(const char *hdd)
     if (hdd && hdd[0]) {
         snprintf(root, sizeof(root), "%s", hdd);
     } else {
-        snprintf(root, sizeof(root), "%shdd", cfg_data_dir());
+        snprintf(root, sizeof(root), "%shdd", cfg_room_dir());
     }
     struct stat st;
     if (stat(root, &st) != 0 || !S_ISDIR(st.st_mode)) {
@@ -463,6 +463,82 @@ int cfg_clear_game_cache(const char *hdd)
     }
     return n;
 }
+
+#ifdef XBASED_UWP
+static char g_room[1100];
+static bool g_room_read;
+
+static void room_note(char *out, size_t n)
+{
+    snprintf(out, n, "%ssave_folder.txt", cfg_data_dir());
+}
+
+const char *cfg_room_dir(void)
+{
+    /* (first asked as the program starts, before any thread: exe_dir) */
+    if (!g_room_read) {
+        g_room_read = true;
+        char p[1200], line[1100] = "";
+        room_note(p, sizeof(p));
+        FILE *f = fopen(p, "rb");
+        if (f) {
+            if (fgets(line, sizeof(line), f)) {
+                line[strcspn(line, "\r\n")] = 0;
+            }
+            fclose(f);
+        }
+        snprintf(g_room, sizeof(g_room), "%s", line);
+    }
+    return g_room[0] ? g_room : cfg_data_dir();
+}
+
+bool cfg_room_there(void)
+{
+    char p[1200];
+    SDL_PathInfo pi;
+    if (!strcmp(cfg_room_dir(), cfg_data_dir())) {
+        return true;
+    }
+    snprintf(p, sizeof(p), "%shdd", cfg_room_dir());
+    return SDL_GetPathInfo(p, &pi) && pi.type == SDL_PATHTYPE_DIRECTORY;
+}
+
+bool cfg_room_set(const char *dir)
+{
+    char p[1200], t[1250];
+    const bool home = !strcmp(dir, cfg_data_dir());
+    cfg_room_dir();
+    room_note(p, sizeof(p));
+    if (home) {
+        SDL_PathInfo pi;
+        if (SDL_GetPathInfo(p, &pi) && !SDL_RemovePath(p)) {
+            return false;
+        }
+        g_room[0] = 0;
+        return true;
+    }
+    snprintf(t, sizeof(t), "%s.new", p);
+    FILE *f = fopen(t, "wb");
+    if (!f) {
+        return false;
+    }
+    bool ok = fprintf(f, "%s\n", dir) > 0;
+    ok = fclose(f) == 0 && ok;
+    if (!ok || rename(t, p) != 0) {
+        remove(p);
+        if (!ok || rename(t, p) != 0) {
+            return false;
+        }
+    }
+    snprintf(g_room, sizeof(g_room), "%s", dir);
+    return true;
+}
+#else
+const char *cfg_room_dir(void)
+{
+    return cfg_data_dir();
+}
+#endif
 
 const char *cfg_data_dir(void)
 {

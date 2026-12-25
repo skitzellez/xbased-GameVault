@@ -54,6 +54,17 @@ void cfg_remove_value(Config *c, const char *key, const char *val);
  * settings/, covers/, games/): beside the executable (Windows, or a portable.txt there), else
  * the user's data folder (Linux: ~/.local/share/xbased). Ends in a separator. */
 const char *cfg_data_dir(void);
+/* Where the consoles' hard disk (hdd) and the save states (states) are: the
+ * data folder, or on the Xbox the folder of a USB drive chosen for them
+ * (Settings > System; dash_room.c). Ends in a separator. The folder chosen
+ * is named even while its drive isn't there: cfg_room_there says whether it
+ * is, and no game starts without it (a blank hard disk on the console would
+ * take the saves made meanwhile). */
+const char *cfg_room_dir(void);
+#ifdef XBASED_UWP
+bool cfg_room_there(void);
+bool cfg_room_set(const char *dir);     /* kept for the next starts; the data folder: the console's again */
+#endif
 /* A game's own settings file, settings/<key>.ini in the data folder (key
  * "<TITLE ID>.<version>"). They were games/<key>.ini, among the games the
  * dashboard copies there (#606) and whatever else a player keeps in it:
