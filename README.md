@@ -41,6 +41,7 @@ Game Vault plays original Xbox games with xemu. This app adds a second choice, x
 
 - The first time you start a game here, its xemu saves come along.
 - Games on a network share are copied to the console first.
+- Low on console space? In xbased, open **Settings > System > Saves and game cache** and pick a folder on your USB drive. A USB hard drive or SSD works best. Keep it plugged in to play.
 - Pick **Xemu** again to go back.
 
 ## 🕹️ Sega Chihiro arcade games
