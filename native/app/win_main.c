@@ -3954,16 +3954,6 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
 #endif
     run_reset();
     run_args();
-#ifdef XBASED_UWP
-    dash_room_wait();       /* (the saves on their way to another folder) */
-    if (!opt_value("hdd") && !cfg_room_there()) {
-        char msg[1500];
-        nc_log("xbased-app", "the saves' folder %s isn't there: no game without it", cfg_room_dir());
-        snprintf(msg, sizeof(msg), "%s\n\n%s", T(S_ROOM_MISSING), cfg_room_dir());
-        fatal_box("xbased", msg);
-        return run_abort();
-    }
-#endif
     if (again) {
         nc_log("xbased-app", "---- started again (%s)",
                g_after_anim ? "the game, after its boot animation" : opt_flag("relaunch") ? "the title's relaunch"
@@ -5249,6 +5239,18 @@ int main(int argc, char *argv[])
             }
             xbox_dash = opt_cmdline("dash") && (!disc || !strcmp(disc, "none"));
         }
+#ifdef XBASED_UWP
+        dash_room_wait();       /* (the saves on their way to another folder) */
+        if (!cfg_room_there()) {
+            /* a blank hard disk in its place would take the saves made
+             * meanwhile: the dashboard says to plug the drive in */
+            nc_log("xbased-app", "the saves' folder %s isn't there: no game without it", cfg_room_dir());
+            dash_room_missing();
+            disc = NULL;
+            xbox_dash = false;
+            continue;
+        }
+#endif
         g_session_paused_ms = 0;
         const int next = game_session(win, xbox_dash, disc);
         /* its time played (the dashboard's game), the dashboard's settings

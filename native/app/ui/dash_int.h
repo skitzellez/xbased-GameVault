@@ -225,6 +225,7 @@ void scr_memory(void);
  * move's end looked for, a move under way waited for */
 bool dash_room_row(List *l);
 void dash_room_poll(void);
+void dash_room_note(void);
 #endif
 void dash_saves_changed(void);
 void dash_import_poll(void);            /* xemu's saves, a memory unit's image: a file chosen, the outcome */

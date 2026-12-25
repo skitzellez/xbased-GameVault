@@ -17,6 +17,8 @@
 #ifdef XBASED_UWP
 #include "native/core/nc.h"
 
+#include <windows.h>
+
 #include <stdio.h>
 #include <string.h>
 
@@ -100,6 +102,48 @@ static bool names_of(const char *dir, Names *l)
     return true;
 }
 
+/* A file copied by its bytes, its time kept (the console refuses its own
+ * CopyFile between the app's storage and a USB drive: error 5) */
+static bool copy_file(const char *from, const char *to)
+{
+    static char buf[1 << 20];       /* (the move's one thread) */
+    HANDLE a = CreateFileA(from, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (a == INVALID_HANDLE_VALUE) {
+        return SDL_SetError("not opened (%lu)", GetLastError());
+    }
+    HANDLE b = CreateFileA(to, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (b == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        CloseHandle(a);
+        return SDL_SetError("not made there (%lu)", e);
+    }
+    DWORD e = 0, n = 0, w = 0;
+    for (;;) {
+        if (!ReadFile(a, buf, sizeof(buf), &n, NULL)) {
+            e = GetLastError();
+            break;
+        }
+        if (!n) {
+            break;
+        }
+        if (!WriteFile(b, buf, n, &w, NULL) || w != n) {
+            e = GetLastError();
+            e = e ? e : ERROR_DISK_FULL;
+            break;
+        }
+    }
+    FILETIME t;
+    if (!e && GetFileTime(a, NULL, NULL, &t)) {
+        SetFileTime(b, NULL, NULL, &t);
+    }
+    if (!e && !FlushFileBuffers(b)) {
+        e = GetLastError();
+    }
+    CloseHandle(a);
+    CloseHandle(b);
+    return e ? SDL_SetError("stopped (%lu)", e) : true;
+}
+
 /* check: the copy only looked at */
 static bool copy_tree(const char *from, const char *to, bool hdd, bool check)
 {
@@ -125,7 +169,7 @@ static bool copy_tree(const char *from, const char *to, bool hdd, bool check)
         if (ok && check) {
             ok = SDL_GetPathInfo(b, &pb) && pb.type == SDL_PATHTYPE_FILE && pb.size == pa.size;
         } else if (ok) {
-            ok = SDL_CopyFile(a, b);
+            ok = copy_file(a, b);
             M.files++;
             M.bytes += (int64_t)pa.size;
         }
@@ -297,6 +341,28 @@ void dash_room_poll(void)
         dash_room_wait();
         dash_toast(T(s == RM_DONE ? S_ROOM_DONE : S_ROOM_FAILED));
         dash_saves_changed();
+    }
+}
+
+static bool g_missing;
+
+void dash_room_missing(void)
+{
+    g_missing = true;
+}
+
+static void missing_ok(Dash *d, int choice)
+{
+    (void)d;
+    (void)choice;
+}
+
+void dash_room_note(void)
+{
+    if (g_missing) {
+        g_missing = false;
+        const char *ok[1] = {T(S_ACCEPT)};
+        dash_choose(T(S_ROOM_MISSING), ok, 1, missing_ok);
     }
 }
 

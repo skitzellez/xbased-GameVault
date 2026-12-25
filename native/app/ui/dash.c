@@ -5145,6 +5145,9 @@ int dash_run(SDL_Window *win, const char *exe)
     bool was_scanning = !back || lib_scanning();
     double pads_at = 0;
     double warm_at = ui_time() + 0.7;   /* (after the first pictures: they come up faster alone) */
+#ifdef XBASED_UWP
+    dash_room_note();
+#endif
     const char **fv;
     int fn;
     while (!D.quit) {

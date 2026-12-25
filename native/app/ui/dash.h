@@ -28,6 +28,8 @@ bool dash_bootanim_find(const char *hdd, char *xpath, size_t n);
 #ifdef XBASED_UWP
 /* a move of the saves to another folder under way: waited for (dash_room.c) */
 void dash_room_wait(void);
+/* the drive with the saves is away: the dashboard says so as it next opens */
+void dash_room_missing(void);
 #endif
 /* the window to the front, restored if minimized */
 void window_raise(SDL_Window *win);
