@@ -277,7 +277,8 @@ bool nc_core_boot(NcCore *c, int disc_fd)
      * StarCraft Ghost's v1.256 build (flags 1) ran out of 64 MiB loading its
      * first mission ("out of physical memory", then a write to 0). */
     const char *mb = getenv("NC_RAM_MB");
-    uint32_t ram = mb && atoi(mb) == 128 ? 128u << 20 : NC_RAM_RETAIL;
+    const char *gv = getenv("XBASED_GVRAM");    /* (Game Vault's choice for this game) */
+    uint32_t ram = (mb && atoi(mb) == 128) || (gv && atoi(gv) == 128) ? 128u << 20 : NC_RAM_RETAIL;
     /* A Sega Chihiro game (its boot.id at the disc's root): the machine's
      * 128 MiB and its media board, the program the boot.id names */
     NcChihiroBootId arcade;

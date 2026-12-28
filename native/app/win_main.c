@@ -628,6 +628,10 @@ static bool gv_link_take(const char **out, bool *xbox_dash)
     char patches[256];
     gv_query(u, "patches", patches, sizeof(patches));
     gv_env("XBASED_GVPATCHES", patches[0] ? patches : NULL);
+    /* Game Vault's Xbox Memory choice for the game (ram=128, core.c); without it xbased's own setting */
+    char ram[8];
+    gv_query(u, "ram", ram, sizeof(ram));
+    gv_env("XBASED_GVRAM", !strcmp(ram, "128") ? ram : NULL);
     char toml[1100];
     gv_query(u, "xemutoml", toml, sizeof(toml));
     gv_env("XBASED_GVTOML", toml[0] ? toml : NULL);
