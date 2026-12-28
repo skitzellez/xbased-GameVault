@@ -12,7 +12,7 @@
 
 #include "native/core/devenv.h"
 #include "native/core/props.h"
-void nc_log(const char *tag, const char *fmt, ...); /* native/core/log.c: the log file */
+void nc_vlog(const char *tag, const char *fmt, va_list ap); /* native/core/log.c: the log file */
 
 HleRuntime g_hle;
 /* Why the HLE GPU can't run here (no Vulkan device, the back end's setup
@@ -24,12 +24,10 @@ uint32_t g_hle_run = 1;
 
 void hle_log(const char *tag, const char *fmt, ...)
 {
-    char buf[1024];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
+    nc_vlog(tag, fmt, ap);
     va_end(ap);
-    nc_log(tag, "%s", buf);
 }
 
 /* XBASED_HLE_PCHIST=1 (debug): the vCPU's EIP sampled every millisecond

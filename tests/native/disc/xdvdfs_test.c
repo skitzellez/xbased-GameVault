@@ -42,7 +42,8 @@ bool nc_chd_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)
 uint64_t nc_chd_size(int fd) { (void)fd; return 0; }
 uint64_t nc_nbd_size(int fd) { (void)fd; return 0; }
 bool nc_ram_image_wanted(void) { return false; }
-bool nc_ram_image_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)buf; (void)len; (void)off; return false; }
+static unsigned g_reads;     /* of the image (each asks here first) */
+bool nc_ram_image_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)buf; (void)len; (void)off; g_reads++; return false; }
 void *nc_chd_reader_open(int fd) { (void)fd; return NULL; }
 bool nc_chd_reader_read(void *r, void *buf, size_t len, uint64_t off) { (void)r; (void)buf; (void)len; (void)off; return false; }
 void nc_chd_reader_close(void *r) { (void)r; }
@@ -51,6 +52,7 @@ void nc_ram_image_detach(int fd) { (void)fd; }
 bool nc_fold_attach(int fd) { (void)fd; return false; }
 void nc_fold_detach(int fd) { (void)fd; }
 bool nc_fold_is(int fd) { (void)fd; return false; }
+bool nc_fold_file_at(int fd, uint64_t off, uint64_t *start, uint64_t *end) { (void)fd; (void)off; (void)start; (void)end; return false; }
 bool nc_fold_fd_path(int fd, char *out, size_t cap) { (void)fd; (void)out; (void)cap; return false; }
 bool nc_fold_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)buf; (void)len; (void)off; return false; }
 
@@ -226,6 +228,9 @@ static char g_iso[600], g_host[600];
 
 static bool make_image(void)
 {
+    const char *tmp = getenv("TMP");
+    snprintf(g_iso, sizeof(g_iso), "%s/xdvdfs_test_%d.iso", tmp && tmp[0] ? tmp : ".", (int)getpid());
+    snprintf(g_host, sizeof(g_host), "%s/xdvdfs_test_%d.mod", tmp && tmp[0] ? tmp : ".", (int)getpid());
     static uint8_t img[39 * SEC];
     static const char magic[] = "MICROSOFT*XBOX*MEDIA";
     memset(img, 0, sizeof(img));
@@ -290,9 +295,6 @@ static void ov_seen(void *ctx, const char *name, uint32_t size, bool is_dir, boo
 
 static void test_rename(void)
 {
-    const char *tmp = getenv("TMP");
-    snprintf(g_iso, sizeof(g_iso), "%s/xdvdfs_test_%d.iso", tmp && tmp[0] ? tmp : ".", (int)getpid());
-    snprintf(g_host, sizeof(g_host), "%s/xdvdfs_test_%d.mod", tmp && tmp[0] ? tmp : ".", (int)getpid());
     CHECK(make_image());
     NcDisc d;
     NcDiscFile f;
@@ -359,6 +361,50 @@ static void test_rename(void)
     printf("%s renamed disc files\n", g_fail ? "FAIL?" : "PASS");
 }
 
+/* each folder's table read once, however many files are opened by their path */
+static void test_folders(void)
+{
+    const int was = g_fail;
+    static uint8_t table[SEC];
+    CHECK(make_image());
+    NcDisc d;
+    NcDiscFile f;
+    CHECK(open_image(&d));
+    g_reads = 0;
+    CHECK(nc_disc_find(&d, "media\\a.bin", &f) && f.sector == 37);
+    CHECK(g_reads == 2);                /* the root's and media's */
+    CHECK(nc_disc_find(&d, "media\\a.bin", &f) && nc_disc_find(&d, "Doa1.xbe", &f));
+    CHECK(!nc_disc_find(&d, "media\\b.bin", &f) && !nc_disc_find(&d, "none\\a.bin", &f));
+    /* a folder listed: the same table */
+    CHECK(nc_disc_find(&d, "media", &f) && (f.attr & 0x10) && f.size == SEC);
+    CHECK(nc_disc_read_file(&d, &f, 0, table, SEC));
+    unsigned n = 0;
+    CHECK(!nc_disc_dir_each(table, SEC, count, &n) && n == 1 && !memcmp(table + 14, "a.bin", 5));
+    CHECK(g_reads == 2);
+    /* a part of it, and a file's bytes: from the image */
+    CHECK(nc_disc_read_file(&d, &f, 14, table, 5) && !memcmp(table, "a.bin", 5) && g_reads == 3);
+    CHECK(nc_disc_find(&d, "doa2.txt", &f) && nc_disc_read_file(&d, &f, 0, table, 4) && !memcmp(table, "doa1", 4));
+    CHECK(g_reads == 4);
+    nc_disc_close(&d);
+    CHECK(d.folders == NULL);
+    /* another disc's are its own */
+    CHECK(open_image(&d));
+    g_reads = 0;
+    CHECK(nc_disc_find(&d, "Doa1.xbe", &f) && g_reads == 1);
+    /* the others read ahead, one at a time, then none left: a file's found with none more */
+    CHECK(nc_disc_folder_ahead(&d) && g_reads == 2 && !nc_disc_folder_ahead(&d) && g_reads == 2);
+    CHECK(nc_disc_find(&d, "media\\a.bin", &f) && f.sector == 37 && g_reads == 2);
+    nc_disc_close(&d);
+    /* from the root, nothing opened before */
+    CHECK(open_image(&d));
+    g_reads = 0;
+    CHECK(nc_disc_folder_ahead(&d) && nc_disc_folder_ahead(&d) && !nc_disc_folder_ahead(&d) && g_reads == 2);
+    nc_disc_close(&d);
+    unlink(g_iso);
+    unlink(g_host);
+    printf("%s each folder's table read once\n", g_fail == was ? "PASS" : "FAIL");
+}
+
 int main(void)
 {
     test_tree();
@@ -366,6 +412,7 @@ int main(void)
     test_loop();
     test_overlap();
     test_rename();
+    test_folders();
     printf(g_fail ? "%d checks failed\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

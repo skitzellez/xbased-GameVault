@@ -36,6 +36,7 @@ bool nc_fold_fd_path(int fd, char *out, size_t cap)
     return g_open_path[0] != 0;
 }
 bool nc_fold_is(int fd) { (void)fd; return false; }
+bool nc_fold_file_at(int fd, uint64_t off, uint64_t *start, uint64_t *end) { (void)fd; (void)off; (void)start; (void)end; return false; }
 bool nc_fold_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)buf; (void)len; (void)off; return false; }
 bool nc_fold_attach(int fd) { (void)fd; return false; }
 void nc_fold_detach(int fd) { (void)fd; }

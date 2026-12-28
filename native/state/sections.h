@@ -25,6 +25,9 @@ NC_SECTION_FNS(kern)  /* native/kernel/kstate.c */
 NC_SECTION_FNS(hndl)  /* ...: the handle table past NcKernel's slots */
 bool nc_hndl_state_wanted(void);
 void nc_hndl_state_absent(void);
+NC_SECTION_FNS(port)  /* ...: the I/O completion ports */
+bool nc_port_state_wanted(void);
+void nc_port_state_absent(void);
 NC_SECTION_FNS(thrd)  /* ... */
 NC_SECTION_FNS(timr)  /* native/kernel/timer.c */
 NC_SECTION_FNS(mm)    /* native/kernel/mm.c */

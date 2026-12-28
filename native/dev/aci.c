@@ -444,7 +444,7 @@ static void *pcm_thread(void *arg)
             clock_gettime(CLOCK_MONOTONIC, &next);
             continue;                       /* (the run's end, or paused again) */
         }
-        next.tv_nsec += 5000000; /* 5 ms: 240 frames */
+        next.tv_nsec += (long)nc_speed_host(5000000); /* 5 ms: 240 frames */
         if (next.tv_nsec >= 1000000000) {
             next.tv_nsec -= 1000000000;
             next.tv_sec++;

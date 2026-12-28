@@ -114,6 +114,10 @@ bool hle_gamma_pass(VkCommandBuffer cb, unsigned slot, const uint8_t ramp[3][256
 bool hle_overlay_key_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *frame, uint32_t sw, uint32_t sh,
                           VkImageView ov, const int32_t s[4], const int32_t d[4], const float key[3],
                           const float tol[3], VkImage dst, uint32_t dw, uint32_t dh);
+/* gamma.c: regions r[0..n) of colour surface s mixed into d (HleCmdCopy.mix),
+ * outside a render pass; slot: the frame's command buffer. NULL, or why not */
+const char *hle_mix_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *s, HleVkSurf *d, uint32_t n,
+                         const VkImageBlit2 *r, uint32_t mix);
 /* zread.c: depth-stencil surface src into colour surface dst as its 32-bit
  * words (HleCmdZRead), outside a pass; slot: the frame's command buffer.
  * NULL = done, else why not. */
@@ -136,9 +140,16 @@ const char *hle_box_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, VkIm
 bool hle_surf_read_pending(HleVkSurf *s, uint32_t rt_id);
 /* Readback of a scaled surface: subresource (level, layer) of owner o, in
  * layout, blitted down to w x h (guest size) into a scratch image left in
- * TRANSFER_SRC_OPTIMAL. VK_NULL_HANDLE = the format cannot be blitted. */
+ * TRANSFER_SRC_OPTIMAL. VK_NULL_HANDLE = the format cannot be blitted. Each
+ * texel is the mean of the four pixels around its middle (an odd scale's
+ * middle one), what a slope has there: Splashdown's water, points drawn into
+ * a target and read as vertices, is the nearest to the console's that way.
+ * exact: one of those four, for the CPU, which may look for a colour:
+ * Morrowind's inventory keys out the red it cleared its character's target
+ * to, and the pixels mixed with it at an even scale stayed, a red line around
+ * the character and along its joints. */
 VkImage hle_surf_down(VkCommandBuffer cb, HleVkSurf *o, VkImageLayout layout,
-                      uint32_t level, uint32_t layer, uint32_t w, uint32_t h);
+                      uint32_t level, uint32_t layer, uint32_t w, uint32_t h, bool exact);
 /* A w x h scratch image of fmt (transfer source and destination) for texels
  * on their way up; VK_NULL_HANDLE = none (the format cannot be blitted). */
 VkImage hle_surf_scratch(VkFormat fmt, uint32_t w, uint32_t h);
@@ -179,6 +190,8 @@ void hle_draw_title(void);
 /* The run's end (render thread, the device idle): the run's pipelines,
  * programs, textures and copies let go of, the title's caches written. */
 void hle_draw_run_end(void);
+/* What the last run's end left to destroy, gone (the next run's start). */
+void hle_draw_left_wait(void);
 void hle_draw_cmd_state(const HleCmdState *s);
 void hle_draw_cmd_state_part(const HleCmdStatePart *p);
 void hle_draw_cmd_tex(const HleCmdTex *c, VkCommandBuffer cb);
@@ -203,6 +216,9 @@ void hle_draw_slot(unsigned slot);
 /* The command buffer's pipeline / dynamic state is no longer what the draws
  * recorded: a new command buffer, or another pipeline bound into it. */
 void hle_draw_state_lost(void);
+/* A pass begins: its first draw records its depth and stencil tests
+ * whatever the last one's were (HLE_QUIRK_DEPTH_AFTER_PASS). */
+void hle_draw_depth_lost(void);
 /* A clear inside a pass (vkCmdClearAttachments): set 0 bound again for the
  * next draw. MoltenVK 1.4.1 and 1.4.2 lose it there (their issue 2872). */
 void hle_draw_set0_lost(void);
@@ -226,6 +242,13 @@ void hle_draw_rs_brief(uint32_t out[9]);
 bool hle_draw_snap_needed(const HleCmdDraw *c, uint32_t rt_id);
 void hle_draw_snap(VkCommandBuffer cb, HleVkSurf *rt, const HleCmdDraw *c);
 void hle_draw_snap_end(void);
+/* Stages of draw c read the depth buffer ds_id it is tested against: 0 none,
+ * 1 the last copy of it still has its depths, 2 it must be copied. The draws
+ * sample that copy (made outside the pass; cb NULL: the last one) from
+ * hle_draw_zsnap to hle_draw_zsnap_end. */
+unsigned hle_draw_zsnap_needed(const HleCmdDraw *c, uint32_t ds_id);
+void hle_draw_zsnap(VkCommandBuffer cb, HleVkSurf *ds);
+void hle_draw_zsnap_end(void);
 /* ... or, where the device has feedback loops, rt_id is a target of its own
  * and no stage reads it as a smaller texture (hle_draw_loop_ok), the target
  * itself in its feedback loop layout, in a pass opened after the earlier
@@ -284,6 +307,7 @@ typedef struct HleDispFrame {
     VkImage img;
     VkImageView view;
     uint64_t due_ns;            /* when it is due on screen (0: as it comes) */
+    bool movie;                 /* a movie's (HleCmdSwap) */
 } HleDispFrame;
 bool hle_disp_acquire(HleDispFrame *f);
 /* The slots' generation (made again at a resize): inside use_begin/end. */

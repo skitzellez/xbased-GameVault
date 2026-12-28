@@ -181,14 +181,23 @@ uint64_t nc_cpu_host_cycles(void)
 #endif
 }
 
-uint64_t nc_cpu_guest_cycles(NcCpu *cpu)
+uint64_t nc_cpu_host_hz(void)
 {
-    return nc_cpu_host_cycles() - cpu->cycle_offset;
+    return 1000000000u;
 }
 
-void nc_cpu_guest_cycles_set(NcCpu *cpu, uint64_t ticks)
+uint64_t nc_cpu_guest_tsc(NcCpu *cpu, uint64_t at)
 {
-    cpu->cycle_offset = nc_cpu_host_cycles() - ticks;
+    return at - cpu->cycle_offset;
+}
+
+void nc_cpu_tsc_rate(NcCpu *cpu, uint64_t rate)
+{
+}
+
+void nc_cpu_guest_tsc_set(NcCpu *cpu, uint64_t count)
+{
+    cpu->cycle_offset = nc_cpu_host_cycles() - count;
 }
 
 void nc_frame_clear_interrupt(NcFrame *f)

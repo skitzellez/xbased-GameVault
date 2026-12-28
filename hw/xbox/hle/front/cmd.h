@@ -175,6 +175,11 @@ typedef struct HleCmdClear {
     HleRect rect[HLE_CMD_MAX_RECTS];
 } HleCmdClear;
 
+/* HleCmdCopy.mix, a 2D blit's BLEND_AND: beta (1-255) of the source and the
+ * rest of the destination; HLE_MIX_ALPHA: beta times the source pixel's alpha */
+#define HLE_MIX_BETA  0xFFu
+#define HLE_MIX_ALPHA 0x100u
+
 /* CopyRects: rectangle i of surface src (pixels, clipped to both surfaces)
  * goes to dst with its top-left at (x[i], y[i]). */
 typedef struct HleCmdCopy {
@@ -184,6 +189,8 @@ typedef struct HleCmdCopy {
                                    resolution: pb/pbdraw.c byte_twin) */
     uint32_t dst_level;         /* the destination's level, where it has levels of its
                                    own (pb/pbdraw.c mips_of_targets) */
+    uint32_t mix;               /* 0: copied; else HLE_MIX_*: colours mixed with the
+                                   destination's */
     uint32_t nrects;
     HleRect rect[HLE_CMD_MAX_RECTS];
     int32_t x[HLE_CMD_MAX_RECTS], y[HLE_CMD_MAX_RECTS];
@@ -207,9 +214,11 @@ typedef struct HleCmdSwap {
     uint64_t value;
     uint32_t swap_id;
     uint32_t surf;              /* object id presented */
+    uint32_t pa;                /* its memory, as a frame waiting for its flip (0: none known) */
     uint32_t src_w, src_h;      /* the part of surf shown, from its top left (guest
                                    pixels, the antialiasing's included); 0: all */
     uint32_t black;             /* the TV encoder's output blanked: the display black */
+    uint32_t movie;             /* a movie's frame (pb/pbdraw.c movie_frame) */
 } HleCmdSwap;
 
 typedef struct HleCmdFence {
@@ -245,6 +254,8 @@ typedef struct HleCmdReadback {
     /* HLE_RB_DIRECT: the rows of a swizzled surface's image, its memory
      * written through a linear view of it (pbdraw.c coh_land) */
     uint32_t view;
+    uint32_t exact;                 /* for the guest's CPU: each texel of a scaled image one of
+                                     * its pixels (hle_surf_down) */
 } HleCmdReadback;
 #define HLE_RB_DIRECT 0xFFFFFFFFu
 /* arena_off: the subresource packed as above into the landing buffer (the
@@ -334,16 +345,36 @@ typedef struct HleCmdDraw {
     float fog_carry[6];         /* the fog (oFog.x) the draw's vertex i finds left for it, at
                                    i mod 6 (the vertex 6 before it, pb/pbdraw.c g_fogc), for
                                    a program writing no oFog; NaN: nothing left yet */
-    uint32_t flat2d;            /* 1: positions without perspective (w the same for every
-                                   vertex: pb/pbdraw.c flat2d), a 2D draw: its stages read
-                                   where the console reads at a resolution scale (ff.h) */
+    uint32_t flat2d;            /* positions without perspective (w the same for every vertex:
+                                   pb/pbdraw.c flat2d): 1 flat on the screen in front of the
+                                   scene, a 2D draw, 2 at a depth, one only without a depth
+                                   test. Its stages read where the console reads at a
+                                   resolution scale (ff.h) */
+    uint32_t one_w;             /* 1: one w for all its vertices, no perspective: their
+                                   depths reach the buffer as they are (shader/ff.h
+                                   HLE_ZCLIP_INV_GLSL) */
     uint32_t taps;              /* bit s: the stage is one of a filter's taps, two or more
                                    stages of one quad reading one colour target
-                                   (pb/pbdraw.c obj_native; vk/draw.c guest copies) */
+                                   (pb/pbdraw.c obj_native; vk/draw.c guest copies);
+                                   HLE_DRAW_TAP1(s): the only one reading it;
+                                   HLE_DRAW_SOFT(s): one of a comb's, read with the
+                                   Gaussian filter (pb/pbdraw.c comb_taps) */
+    uint32_t tex_edge;          /* bit s: the stage's texture wraps along x and the console
+                                   reads none of its other side, a picture drawn pixel by
+                                   pixel (pb/pbdraw.c edge_stages): clamped at its edges;
+                                   bit 4 + s: along y */
     uint32_t psize;             /* a program's point list without point parameters: the
                                    size register (1/8 pixels) its points take where the
                                    program writes no oPts; 0: one pixel (pb/pbdraw.c) */
+    uint32_t rt_xa;             /* 1: the colour target is bound as X8R8G8B8 over an A8R8G8B8
+                                   one's image (pb/pbdraw.c object): its alpha blended as 1
+                                   and left as it is */
+    uint32_t mesh;              /* where its positions lie in the console's memory (0: in the
+                                   draw itself): the passes over a mesh share it */
 } HleCmdDraw;
+
+#define HLE_DRAW_TAP1(s) (16u << (s))       /* taps: stage s's, a quad's only one of its target */
+#define HLE_DRAW_SOFT(s) (256u << (s))      /* taps: stage s's, read with the Gaussian filter */
 
 /* tex_ord: 32-bit texel byte orders other than A8R8G8B8's (names MSB first) */
 #define HLE_DRAW_ORD_ABGR 1u        /* A8B8G8R8: bytes R G B A */

@@ -6,6 +6,7 @@
 #include "native/arcade/jvs.h"
 #include "native/arcade/arcstate.h"
 #include "native/arcade/baseboard.h"
+#include "native/arcade/iccard.h"
 #include "native/arcade/profiles.h"
 #include "native/core/nc.h"
 #include "native/dev/usb.h"
@@ -351,6 +352,7 @@ static uint16_t twin_switches(unsigned player, const NcPadState p[2])
     v |= q->analog[0] >= 0x80 ? 0x0200 : 0;
     v |= q->analog[1] >= 0x80 ? 0x0100 : 0;
     if (player == 0) {
+        v |= nc_iccard_switch() ? NC_ICCARD_SWITCH : 0;
         v |= lever_of_stick(a->lx, a->ly);
         v |= a->analog[6] >= 0x80 ? 0x0200 : 0;
         v |= (a->buttons & NC_PAD_LTHUMB) ? 0x0100 : 0;
@@ -571,6 +573,9 @@ static int command(const uint8_t *s, int left, uint8_t **d, uint8_t *end, const 
             return 0;
         }
         g_io.outputs = s[1] ? s[2] & 0xFC : 0;
+        if (g_io.kind == NC_ARC_TWIN) {
+            nc_iccard_lock((g_io.outputs & NC_ICCARD_LOCK) != 0);
+        }
         *o++ = 0x01, *d = o;
         return 2 + s[1];
     case 0x70:                                  /* Namco's own (the Maximum Tunes): its 0x18 */

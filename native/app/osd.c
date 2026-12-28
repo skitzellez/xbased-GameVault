@@ -321,6 +321,13 @@ static void cpu_name(char *out, size_t n)
         }
         snprintf(out, n, "%s", s);
     }
+#elif defined(_WIN32)
+    /* Windows on ARM: the name Windows knows it by */
+    DWORD sz = (DWORD)n;
+    if (RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString",
+                     RRF_RT_REG_SZ, NULL, out, &sz) != ERROR_SUCCESS) {
+        out[0] = 0;
+    }
 #elif defined(__APPLE__)
     size_t len = n;
     if (sysctlbyname("machdep.cpu.brand_string", out, &len, NULL, 0) != 0) {

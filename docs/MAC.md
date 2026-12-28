@@ -7,7 +7,7 @@ version is new and still experimental.
 
 ## Installing
 
-1. Download `xbased-1.4.0-macos-arm64.zip` from
+1. Download the Mac's `.zip`, the one with `macos-arm64` in its name, from
    [Releases](https://github.com/crazyriddler/xbased/releases/latest) and open
    it. You get `xbased.app`.
 2. Move `xbased.app` to Applications, or to any folder you like.
@@ -26,6 +26,21 @@ there's a new version, the dashboard tells you and opens its download page.
 xbased keeps its settings, saves, states and log in
 `~/Library/Application Support/xbased`. To open that folder in Finder, choose
 **Go > Go to Folder** and paste the path.
+
+## Original Xbox controllers
+
+The Duke and the Controller S work with an adapter from their plug to USB, with
+rumble and with the pressure of their buttons. macOS has no driver for them, so
+xbased reads them itself. Plug yours in and it's in the settings' Controls page
+like any other. Black and White are the right and left shoulder buttons there,
+and if an old stick drifts you can give it a larger dead zone.
+
+## Games on your network
+
+To play the games in a folder shared by another computer, choose **Network
+folder** in Add games and type its address, `smb://PC/folder`. The first time
+macOS may ask whether xbased can find devices on your local network. Allow it,
+or the folder won't open.
 
 ## If something goes wrong
 

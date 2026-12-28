@@ -1,9 +1,13 @@
 #include "hw/xbox/hle/shader/psh.h"
 #include "hw/xbox/hle/shader/ff.h"
 #include "hle_test.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* the render states a key is made of: the program's, then the YCbCr formats' */
+#define REGS (HLE_RS_NV_YUV + 1)
 
 static char buf[65536];
 
@@ -38,7 +42,7 @@ static void dump(const char *name)
 /* tex t0; mul r0, t0, v0 */
 static void test_modulate(void)
 {
-    uint32_t rs[HLE_PS_REGS] = { 0 };
+    uint32_t rs[REGS] = { 0 };
     rs[HLE_PS_RGB_IN] = IN4(R_T0, R_V0, R_ZERO, R_ZERO);
     rs[HLE_PS_ALPHA_IN] = IN4(R_T0 | CH_A, R_V0 | CH_A, R_ZERO, R_ZERO);
     rs[HLE_PS_RGB_OUT] = R_R0 << 4;
@@ -77,11 +81,49 @@ static void test_modulate(void)
     dump("psh_fixed");
 }
 
+/* W-buffering (ff.h HLE_WBUF_CALC_GLSL): a pixel's depth is cut to the buffer's
+ * steps, and what is nearer than the range's start is left out by the pixel,
+ * after the program's own discards */
+static void test_w_depth(void)
+{
+    uint32_t rs[REGS] = { 0 };
+    rs[HLE_PS_RGB_IN] = IN4(R_T0, R_V0, R_ZERO, R_ZERO);
+    rs[HLE_PS_RGB_OUT] = R_R0 << 4;
+    rs[HLE_PS_COUNT] = 1;
+    rs[HLE_PS_TEXMODES] = 1;
+    HlePshKey k;
+    hle_psh_key(rs, &k);
+    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+    HT_CHECK(strstr(buf, "vW") == NULL && strstr(buf, "gl_FragDepth") == NULL);
+    k.wbuf = 1;
+    k.alpha_test = 1;
+    k.alpha_func = 5;
+    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+    dump("psh_wbuf");
+    const char *cut = strstr(buf, "if (pc.mvp[2].y == 1.0) wRaw = floor(wRaw);"), *kill = strstr(buf, "discard");
+    HT_CHECK(cut && kill && cut < kill);
+    const char *front = kill ? strstr(kill + 1, "if (vW < pc.mvp[2].x) discard;") : NULL;
+    HT_CHECK(front && strstr(front, "gl_FragDepth = wDepth;\n}\n"));
+    /* EQUAL where two programs' depths are a step apart: the stored one read,
+     * against the distance the pixel stage made */
+    k.fbfetch = HLE_FB_ZEQ24;
+    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+    dump("psh_wbuf_zeq");
+    HT_CHECK(strstr(buf, "if (wBack < subpassLoad(uZ).r - 1.0 / 16777215.0) discard;") != NULL);
+    HT_CHECK(strstr(buf, "gl_FragCoord.z") == NULL);
+    k.fbfetch = HLE_FB_ZEQ16;
+    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+    HT_CHECK(strstr(buf, "if (wBack < subpassLoad(uZ).r - 1.0 / 65535.0) discard;") != NULL);
+    k.wbuf = 0;
+    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+    HT_CHECK(strstr(buf, "if (gl_FragCoord.z < subpassLoad(uZ).r - 2.0 / 65535.0) discard;") != NULL);
+}
+
 /* fog through the final combiner: xfc fog.a, r0, fog.rgb, zero, zero, zero, r0.a;
  * alpha test GREATEREQUAL; linear fog */
 static void test_final_fog(void)
 {
-    uint32_t rs[HLE_PS_REGS] = { 0 };
+    uint32_t rs[REGS] = { 0 };
     rs[HLE_PS_RGB_IN] = IN4(R_T0, R_ZERO | INVERT, R_ZERO, R_ZERO);   /* t0 * 1 */
     rs[HLE_PS_RGB_OUT] = R_R0 << 4;
     rs[HLE_PS_COUNT] = 1;
@@ -121,7 +163,7 @@ static void test_final_fog(void)
  * an unsupported (cube) mode, blue-to-alpha and output scaling */
 static void test_dot_mux(void)
 {
-    uint32_t rs[HLE_PS_REGS] = { 0 };
+    uint32_t rs[REGS] = { 0 };
     rs[HLE_PS_TEXMODES] = 1 | (3u << 5) | (5u << 10);   /* t0 2D, t1 cube, t2 clip */
     rs[HLE_PS_COMPARE] = 0x5u << 8;                      /* t2: s >= 0, r >= 0 */
     rs[HLE_PS_RGB_IN] = IN4(R_T0 | EXPAND, R_V0 | EXPAND, R_C0, R_T1);
@@ -152,7 +194,7 @@ static void test_dot_mux(void)
  * in shaders that MUX on the MSB, 0.5 in the others */
 static void test_mux_bias(void)
 {
-    uint32_t rs[HLE_PS_REGS] = { 0 };
+    uint32_t rs[REGS] = { 0 };
     rs[HLE_PS_TEXMODES] = 1;
     rs[HLE_PS_ALPHA_IN + 1] = IN4(R_C0 | CH_A, R_ZERO | INVERT, R_T0 | 0xA0, R_ZERO | INVERT);
     rs[HLE_PS_ALPHA_OUT + 1] = R_R0 << 8;               /* r0.a = C0.a + (0.5 - t0.b) */
@@ -198,7 +240,7 @@ static void test_mux_bias(void)
 /* PGR2's car paint: t0 normal map, t1/t2 DOTPRODUCT, t3 DOT_RFLCT_SPEC */
 static void test_reflect(void)
 {
-    uint32_t rs[HLE_PS_REGS] = { 0 };
+    uint32_t rs[REGS] = { 0 };
     rs[HLE_PS_TEXMODES] = 0x64621;
     rs[HLE_PS_DOTMAP] = 0x111;                          /* MINUS1_TO_1_D3D */
     rs[HLE_PS_RGB_IN] = IN4(R_T0, R_V0, R_ZERO, R_ZERO);
@@ -224,7 +266,7 @@ static void test_reflect(void)
  * (#786); one past the top's rounding as the top word itself. */
 static void test_shadow_project(void)
 {
-    uint32_t rs[HLE_PS_REGS] = { 0 };
+    uint32_t rs[REGS] = { 0 };
     rs[HLE_PS_RGB_IN] = IN4(R_T0, R_C0, R_ZERO, R_ZERO);
     rs[HLE_PS_RGB_OUT] = R_R0 << 4;
     rs[HLE_PS_COUNT] = 1;
@@ -251,7 +293,7 @@ static void test_shadow_project(void)
  * the copied scene, t2 2D; then t2 BUMPENVMAP_LUM reading t1 (PSInputTexture) */
 static void test_bumpenv(void)
 {
-    uint32_t rs[HLE_PS_REGS] = { 0 };
+    uint32_t rs[REGS] = { 0 };
     rs[HLE_PS_RGB_IN] = IN4(R_T1, R_ZERO | INVERT, R_ZERO, R_ZERO);
     rs[HLE_PS_RGB_OUT] = R_R0 << 4;
     rs[HLE_PS_COUNT] = 1;
@@ -282,7 +324,7 @@ static void test_bumpenv(void)
 /* The colour key: a stage's fetched texel equal to SET_COLOR_KEY_COLOR, by the stage's mode */
 static void test_color_key(void)
 {
-    uint32_t rs[HLE_PS_REGS] = { 0 };
+    uint32_t rs[REGS] = { 0 };
     rs[HLE_PS_RGB_IN] = IN4(R_T0, R_V0, R_ZERO, R_ZERO);
     rs[HLE_PS_ALPHA_IN] = IN4(R_T0 | CH_A, R_V0 | CH_A, R_ZERO, R_ZERO);
     rs[HLE_PS_RGB_OUT] = R_R0 << 4;
@@ -330,7 +372,7 @@ static void test_color_key(void)
  * DOT_STR_3D, a cube under PROJECT2D */
 static void test_texture_kind(void)
 {
-    uint32_t rs[HLE_PS_REGS] = { 0 };
+    uint32_t rs[REGS] = { 0 };
     rs[HLE_PS_RGB_IN] = IN4(R_T0, R_V0, R_ZERO, R_ZERO);
     rs[HLE_PS_RGB_OUT] = R_R0 << 4;
     rs[HLE_PS_COUNT] = 1;
@@ -375,7 +417,7 @@ static void test_texture_kind(void)
     k.compare |= HLE_PSH_TKIND_BIT(3);
     HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), &un) > 0);
     dump("psh_kind_str3d");
-    HT_CHECK(strstr(buf, "vec4 t3 = samp2(3u, vec2(dot1, dot2));") != NULL);
+    HT_CHECK(strstr(buf, "vec4 t3 = samp(3u, vec2(dot1, dot2));") != NULL);     /* a linear one's in texels */
     rs[HLE_PS_TEXMODES] = HLE_PST_PROJECT2D | HLE_PST_DOTPRODUCT << 5 | HLE_PST_DOTPRODUCT << 10 |
                           HLE_PST_DOT_STR_CUBE << 15;
     hle_psh_key(rs, &k);
@@ -401,7 +443,7 @@ static const char *at(const char *from, const char *s)
  * vision, a few frames a second on a phone). */
 static void test_preamble_slots(void)
 {
-    uint32_t rs[HLE_PS_REGS] = { 0 };
+    uint32_t rs[REGS] = { 0 };
     rs[HLE_PS_RGB_IN] = IN4(R_T0, R_V0, R_ZERO, R_ZERO);
     rs[HLE_PS_ALPHA_IN] = IN4(R_T0 | CH_A, R_V0 | CH_A, R_ZERO, R_ZERO);
     rs[HLE_PS_RGB_OUT] = R_R0 << 4;
@@ -436,9 +478,161 @@ static void test_preamble_slots(void)
     }
 }
 
+/* a 2D draw at a resolution scale: its program apart (pix), run at the
+ * pixel's places and mixed (ff.h mix2d): no pixel left out in the program
+ * itself, main the text's last function (vk/draw.c dither_text) */
+static void test_two_d(void)
+{
+    uint32_t rs[REGS] = { 0 };
+    rs[HLE_PS_RGB_IN] = IN4(R_T0, R_V0, R_ZERO, R_ZERO);
+    rs[HLE_PS_ALPHA_IN] = IN4(R_T0 | CH_A, R_V0 | CH_A, R_ZERO, R_ZERO);
+    rs[HLE_PS_RGB_OUT] = R_R0 << 4;
+    rs[HLE_PS_ALPHA_OUT] = R_R0 << 4;
+    rs[HLE_PS_COUNT] = 1;
+    static const char *const k_n[] = { "psh_2d", "psh_2d_fade", "psh_2d_dither", "psh_2d_signed", "psh_2d_two",
+                                       "psh_2d_lodbias" };
+    for (unsigned i = 0; i < 6; i++) {
+        rs[HLE_PS_TEXMODES] = 1 | (i < 4 ? HLE_PST_BUMPENVMAP : HLE_PST_PROJECT2D) << 5;
+        HlePshKey k;
+        hle_psh_key(rs, &k);
+        k.two_d = 1 | hle_psh_2d_mix(0x302, 0x303, 0x8006);
+        HT_EQ_U32(k.two_d, 1 | HLE_2D_MIX(1, 1));
+        k.alpha_test = 1;
+        k.alpha_func = 5;
+        k.alpha_kill = 3;
+        k.tex_modes |= HLE_PSH_CKEY_BITS(0, 3, 0);
+        k.sblend = i == 1 ? 6 : 0;
+        k.dither = i == 2;
+        k.wbuf = i == 3;
+        k.dot_map |= i == 3 ? 1u << 16 : 0;             /* stage 0 with a signed channel */
+        g_hle_glsl_lodb = i == 5;                       /* (a device without a sampler's bias: ff_gen.c) */
+        HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+        g_hle_glsl_lodb = false;
+        HT_CHECK(i != 5 || (hle_glsl_fixed_slots(buf, sizeof(buf)) && hle_glsl_lod_bias(buf, sizeof(buf))));
+        HT_CHECK(!!strstr(buf, "gL[s] + lodb(si))") == (i == 5));
+        HT_CHECK(!!strstr(buf, "gS[s] = read2d(s, i)") == (i >= 4));
+        dump(k_n[i]);
+        const char *pix = strstr(buf, "vec4 pix(uint pl, "), *mn = at(pix, "void main() {");
+        HT_CHECK(pix && mn && at(pix, "samp2d(0u, pl)"));
+        const char *kill = strstr(buf, "discard");
+        HT_CHECK(kill && kill > mn && at(mn, "mix2d(11u, outc, c1, c2, c3, x);"));
+        HT_CHECK(at(kill, "vec4 ") == NULL || k.sblend || k.dither);
+        /* a place past the quad's sides keeps no pixel of its own (#384) */
+        HT_CHECK(strstr(buf, "x.x = x.x && (x.y || gO.x) && (x.z || gO.y) && (x.w || gO.x || gO.y);"));
+    }
+}
+
+/* the colour hle_psh_2d_mix names leaves any target as it is, by the blend
+ * it is of; and the console's pixels mixed as mix2d does, then blended, are
+ * those pixels blended, then mixed */
+static float factor(uint32_t f, const float s[4], const float d[4], unsigned c)
+{
+    switch (f) {
+    case 0:     return 0.0f;
+    case 1:     return 1.0f;
+    case 0x300: return s[c];
+    case 0x301: return 1.0f - s[c];
+    case 0x302: return s[3];
+    case 0x303: return 1.0f - s[3];
+    case 0x304: return d[3];
+    case 0x305: return 1.0f - d[3];
+    case 0x306: return d[c];
+    case 0x307: return 1.0f - d[c];
+    default:    return 0.3f;                            /* the constant */
+    }
+}
+
+static float blend(uint32_t sf, uint32_t df, uint32_t op, const float s[4], const float d[4], unsigned c)
+{
+    const float a = s[c] * factor(sf, s, d, c), b = d[c] * factor(df, s, d, c);
+    return op == 0x8006 ? a + b : op == 0x800B ? b - a : a - b;
+}
+
+static void test_2d_mix(void)
+{
+    static const uint32_t k_f[] = { 0, 1, 0x300, 0x301, 0x302, 0x303, 0x304, 0x305, 0x306, 0x307, 0x8001 };
+    static const uint32_t k_op[] = { 0x8006, 0x800A, 0x800B };
+    static const float k_nul[8][4] = { { 0 }, { .7f, .2f, .4f, 0 }, { 0, 0, 0, .6f }, { 0, 0, 0, 0 }, { .7f, .2f, .4f, 1 },
+                                       { 0, 0, 0, 1 }, { 1, 1, 1, .6f }, { .5f, .5f, .5f, .6f } };
+    static const float d[4] = { .8f, .35f, .1f, .45f }, w[4] = { .1f, .2f, .3f, .4f };
+    static const float c[4][4] = { { .9f, .1f, .5f, 1 }, { .2f, .6f, .4f, .25f }, { 0, 0, 0, 0 }, { 1, .3f, .7f, .8f } };
+    unsigned named = 0;
+    for (unsigned i = 0; i < sizeof(k_f) / sizeof(k_f[0]); i++) {
+        for (unsigned j = 0; j < sizeof(k_f) / sizeof(k_f[0]); j++) {
+            for (unsigned o = 0; o < 3; o++) {
+                const uint32_t sf = k_f[i], df = k_f[j], op = k_op[o];
+                const unsigned m = hle_psh_2d_mix(sf, df, op), weight = (m >> 1) & 3, nul = (m >> 3) & 7;
+                HT_CHECK(!(m & 1));
+                if (nul) {
+                    named++;
+                    for (unsigned ch = 0; ch < 3; ch++) {
+                        HT_CHECK(fabsf(blend(sf, df, op, k_nul[nul], d, ch) - d[ch]) < 1e-5f);
+                    }
+                }
+                if (sf == 0x300 || sf == 0x301 || df == 0x300 || df == 0x301) {
+                    continue;                           /* (by the colour itself: near enough) */
+                }
+                float q[4], t = 0.0f, mix[4] = { 0 };
+                for (unsigned p = 0; p < 4; p++) {
+                    q[p] = w[p] * (weight == 1 ? c[p][3] : weight == 2 ? 1.0f - c[p][3] : 1.0f);
+                    t += q[p];
+                    mix[3] += w[p] * c[p][3];
+                }
+                for (unsigned ch = 0; ch < 3; ch++) {
+                    float want = 0.0f;
+                    for (unsigned p = 0; p < 4; p++) {
+                        mix[ch] += q[p] / t * c[p][ch];
+                        want += w[p] * blend(sf, df, op, c[p], d, ch);
+                    }
+                    HT_CHECK(fabsf(blend(sf, df, op, mix, d, ch) - want) < 1e-5f);
+                }
+            }
+        }
+    }
+    HT_EQ_INT(named, 92);
+}
+
+/* The stages a program draws by: whatever register their texels go through */
+static void test_tex_used(void)
+{
+    /* Midtown Madness 3's copy of its frame: t0 alone, three more stages on */
+    HlePshKey k = { .count = 1, .tex_modes = 0x8421, .rgb_in = { 0x08200000 }, .rgb_out = { 0xC00 },
+                    .alpha_in = { 0x14200000 }, .alpha_out = { 0xC00 }, .final_abcd = 0x0C, .final_efg = 0x1C80 };
+    HT_EQ_INT(hle_psh_tex_used(&k), 1);
+    k.rgb_in[0] = 0x04200000;                           /* v0's colour, and its alpha for r0's */
+    HT_EQ_INT(hle_psh_tex_used(&k), 0);
+    k.alpha_out[0] = 0;                                 /* r0's alpha is t0's until written */
+    HT_EQ_INT(hle_psh_tex_used(&k), 1);
+    k.alpha_out[0] = 0xC00;
+    k.alpha_in[0] = 0x14200B20;                         /* t3's blue; t2's alpha by the final one */
+    k.final_abcd = 0x1A0C;
+    HT_EQ_INT(hle_psh_tex_used(&k), 4 | 8);
+    k.rgb_out[0] |= 0x4000;                             /* the mux reads r0's alpha */
+    HT_EQ_INT(hle_psh_tex_used(&k), 1 | 4 | 8);
+    /* t1 written by the first combiner (its colour, its alpha from CD's blue),
+     * then read by the second; E * F and v1 + r0 of the final one */
+    k = (HlePshKey){ .count = 2, .tex_modes = 0x8421, .rgb_in = { 0x04200000, 0x09191909 },
+                     .rgb_out = { 0x40099, 0xC00 }, .alpha_out = { 0xC00, 0xC00 }, .final_abcd = 0x0E0F0000,
+                     .final_efg = 0x0A1B1C00 };
+    HT_EQ_INT(hle_psh_tex_used(&k), 4 | 8);
+    k.rgb_out[0] = 0xC90;
+    HT_EQ_INT(hle_psh_tex_used(&k), 2 | 4 | 8);
+    /* no combiner, no final one: r0, black with t0's alpha */
+    k = (HlePshKey){ .tex_modes = 0x8421 };
+    HT_EQ_INT(hle_psh_tex_used(&k), 1);
+    /* a kill, a clip plane, a key; a stage that reads another's texel */
+    k.alpha_kill = 2;
+    k.tex_modes = 0x8021 | HLE_PST_CLIPPLANE << 10;
+    HT_EQ_INT(hle_psh_tex_used(&k), 1 | 2 | 4);
+    k.tex_modes |= 1u << 26;
+    HT_EQ_INT(hle_psh_tex_used(&k), 15);
+    k = (HlePshKey){ .tex_modes = HLE_PST_PROJECT2D | HLE_PST_BUMPENVMAP << 5 };
+    HT_EQ_INT(hle_psh_tex_used(&k), 15);
+}
+
 static void test_overflow(void)
 {
-    uint32_t rs[HLE_PS_REGS] = { 0 };
+    uint32_t rs[REGS] = { 0 };
     rs[HLE_PS_COUNT] = 8;
     HlePshKey k;
     hle_psh_key(rs, &k);
@@ -448,6 +642,7 @@ static void test_overflow(void)
 int main(void)
 {
     HT_RUN(test_modulate);
+    HT_RUN(test_w_depth);
     HT_RUN(test_final_fog);
     HT_RUN(test_dot_mux);
     HT_RUN(test_mux_bias);
@@ -457,6 +652,9 @@ int main(void)
     HT_RUN(test_color_key);
     HT_RUN(test_texture_kind);
     HT_RUN(test_preamble_slots);
+    HT_RUN(test_two_d);
+    HT_RUN(test_2d_mix);
+    HT_RUN(test_tex_used);
     HT_RUN(test_overflow);
     HT_DONE();
 }

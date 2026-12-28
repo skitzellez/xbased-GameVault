@@ -30,6 +30,9 @@ bool nc_fold_is(int fd);
 /* len bytes of the image at off; zeros past its end. False: a file that
  * can't be read. Any thread. */
 bool nc_fold_read(int fd, void *buf, size_t len, uint64_t off);
+/* The file the image's byte at off is of: where its sectors start and end.
+ * False: none (the tables, the space between two). */
+bool nc_fold_file_at(int fd, uint64_t off, uint64_t *start, uint64_t *end);
 
 /* A path the front end may hand over for a game: a folder holding a
  * default.xbe (or that file itself) gives the default.xbe's path in out,

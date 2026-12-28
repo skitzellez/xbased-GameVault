@@ -86,6 +86,50 @@ unsigned hle_uber_prog(const uint32_t *tokens, unsigned nslots, uint32_t *cfg)
     return 0;
 }
 
+/* Stage s's texture read as the pixel stage's text takes it: the kind of image (fetch), 4 where there is one,
+ * << 4 where its coordinates come from (the switch before it). Told apart here, not there: the Xbox Series X's
+ * compiler took a chain of conditions on the mode wrong (a dependent read as a volume's, and Splinter Cell:
+ * Pandora Tomorrow's glow grew until the picture was white). */
+static uint32_t stage_read(const HlePshKey *k, unsigned s)
+{
+    enum { K2D = 4, RAW = 5, VOL = 6, CUBE = 7 };
+    enum { ST, STR = 1 << 4, DIR = 2 << 4, ST_DIR = 3 << 4, DIR_2D = 4 << 4, BUMP = 5 << 4, DOT_ST = 6 << 4,
+           DOT = 7 << 4, DOT_2D = 8 << 4, RFL = 9 << 4, RFL_2D = 10 << 4, DEP_AR = 11 << 4, DEP_GB = 12 << 4 };
+    const bool other = HLE_PSH_TKIND(k, s), vol = (k->vol >> s) & 1;
+    switch ((k->tex_modes >> (5 * s)) & 31u) {
+    case HLE_PST_NONE:
+    case HLE_PST_PASSTHRU:
+    case HLE_PST_CLIPPLANE:
+    case HLE_PST_DOTPRODUCT:
+        return 0;
+    case HLE_PST_PROJECT2D:
+        return other ? CUBE | ST_DIR : vol ? VOL | ST : K2D | ST;
+    case HLE_PST_PROJECT3D:
+        return VOL | STR;
+    case HLE_PST_CUBEMAP:
+        return other ? RAW | DIR_2D : CUBE | DIR;
+    case HLE_PST_BUMPENVMAP:
+    case HLE_PST_BUMPENVMAP_LUM:
+        return !s ? K2D | ST : vol ? VOL | BUMP : K2D | BUMP;
+    case HLE_PST_DOT_ST:
+        return K2D | DOT_ST;
+    case HLE_PST_DOT_RFLCT_DIFF:
+    case HLE_PST_DOT_STR_CUBE:
+        return other ? RAW | DOT_2D : CUBE | DOT;
+    case HLE_PST_DOT_RFLCT_SPEC:
+    case HLE_PST_DOT_RFLCT_SPEC_CONST:
+        return other ? RAW | RFL_2D : CUBE | RFL;
+    case HLE_PST_DOT_STR_3D:
+        return other ? K2D | DOT : VOL | DOT;
+    case HLE_PST_DPNDNT_AR:
+        return !s ? K2D | ST : RAW | DEP_AR;
+    case HLE_PST_DPNDNT_GB:
+        return !s ? K2D | ST : RAW | DEP_GB;
+    default:
+        return K2D | ST;
+    }
+}
+
 void hle_uber_keys(const HleVshKey *vk, const HlePshKey *pk, uint32_t nsteps, uint32_t *cfg)
 {
     memset(cfg, 0, HLE_UBER_STEPS_AT * 4);
@@ -113,13 +157,14 @@ void hle_uber_keys(const HleVshKey *vk, const HlePshKey *pk, uint32_t nsteps, ui
         cfg[46] = pk->compare;
         for (unsigned s = 0; s < 4; s++) {
             cfg[47 + s] = pk->ckey[s];
+            cfg[54] |= stage_read(pk, s) << (8 * s);
         }
         cfg[51] = (uint32_t)pk->alpha_test | (uint32_t)pk->alpha_func << 1 | (uint32_t)pk->fog << 4 |
                   (uint32_t)pk->fog_abs << 8 | (uint32_t)pk->out_bgra << 9 | (uint32_t)pk->specular << 10 |
                   (uint32_t)pk->flat << 11 | (uint32_t)pk->alpha_kill << 12 | (uint32_t)pk->two_side << 16 |
                   (uint32_t)pk->vol << 20;
-        cfg[52] = (uint32_t)pk->shadow | (uint32_t)pk->shadow_fmt << 8;
-        cfg[53] = pk->dither;           /* (psh.h HlePshKey.dither) */
+        cfg[52] = (uint32_t)pk->shadow | (uint32_t)pk->shadow_fmt << 8 | (uint32_t)pk->shadow_col << 16;
+        cfg[53] = pk->dither | (uint32_t)pk->sblend << 8 | (uint32_t)pk->two_d << 16;   /* (psh.h HlePshKey) */
     }
 }
 
@@ -149,11 +194,7 @@ static const char k_vs_head[] =
     "uint cw(uint i) { return u[i >> 2][i & 3u]; }\n"
     /* vsh.c's k_lib: the operations as the stand-ins do them */
     HLE_NVDOT_GLSL
-    "vec4 mulz(vec4 a, vec4 b) {\n"
-    "  vec4 r = a * b;\n"
-    "  vec4 z = vec4(equal(a, vec4(0.0))) + vec4(equal(b, vec4(0.0)));\n"
-    "  return mix(r, vec4(0.0), greaterThan(z, vec4(0.0)));\n"
-    "}\n"
+    "%s"                                                /* mulz (ff.h) */
     "vec4 dst4(vec4 a, vec4 b) { return vec4(1.0, a.y * b.y, a.z, b.w); }\n"
     "vec4 rcp4(float x) { return vec4(x == 0.0 ? uintBitsToFloat(0x7F800000u) : 1.0 / x); }\n"
     "vec4 rcc4(float x) {\n"
@@ -238,14 +279,14 @@ static const char k_vs_head[] =
     "      fogw = true; } else { uint r = ix & 15u;\n"
     "      O[r] = vec4(mk.x ? v.x : O[r].x, mk.y ? v.y : O[r].y, mk.z ? v.z : O[r].z, mk.w ? v.w : O[r].w); }\n"
     "  } else if (ty == 5u) {\n"
-    "    A0 = int(floor(v.x + 1.0 / 1024.0));\n"
+    "    A0 = int(floor(v.x + " HLE_ARL_OVER "));\n"
     "  }\n"
     "}\n";
 
 static const char k_vs_main[] =
     "void main() {\n"
-    "  vSnap = vec4(0.0);\n"
-    "  vKey = vec4(0.0);\n"
+    "  vSnap = vec2(0.0);\n"
+    "  vKey = vec3(0.0);\n"
     "  uint inm = cw(0u), cmpm = cw(1u) >> 16, w1m = cw(2u) & 0xFFFFu;\n"
     "  uint fl = cw(4u);\n"
     "  for (int i = 0; i < 16; i++) {\n"
@@ -299,6 +340,7 @@ static const char k_vs_tail[] =
     "  vec2 scr = oPos.xy;\n"
     "%s"
     "  vec2 ndc = scr * pc.vp + vec2(-1.0, 1.0);\n"
+    "  if (pc.psc[18] == %uu && oPos.z > 0.0 && oPos.z < 16777215.0) oPos.z = floor(oPos.z);\n"
     "%s"
     "  gl_Position = vec4(ndc * w, (fl & %uu) != 0u ? 0.0 : zC, w);\n"
     "%s%s"
@@ -309,20 +351,26 @@ static const char k_vs_tail[] =
 /* the outputs (vsh.c tail) */
 static void vs_tail(Buf *b)
 {
-    put(b, k_vs_tail, HLE_UBER_V_SPECOFF, HLE_SUBPIXEL_GLSL("scr") HLE_TEXEL_EDGE_GLSL("scr"),
-        HLE_ZNORM_GLSL("oPos.z", "zN") HLE_ZRANGE_GLSL("zN") HLE_ZCLIP_GLSL("zN", "w", "zC"), HLE_UBER_V_WBUF | HLE_UBER_V_ZFREE,
+    put(b, k_vs_tail, HLE_UBER_V_SPECOFF, HLE_SUBPIXEL_GLSL("scr", "w") HLE_TEXEL_EDGE_GLSL("scr"),
+        HLE_UBER_ZSNAP,
+        g_hle_glsl_zinv ? HLE_ZNORM_GLSL("oPos.z", "zN") HLE_ZRANGE_GLSL("zN") HLE_ZCLIP_INV_GLSL("zN", "w", "zC")
+                        : HLE_ZNORM_GLSL("oPos.z", "zN") HLE_ZRANGE_GLSL("zN") HLE_ZCLIP_GLSL("zN", "w", "zC"),
+        HLE_UBER_V_ZFREE | HLE_UBER_V_WBUF,
         g_hle_glsl_fognan ? HLE_FOGNAN_VS_GLSL : "", g_hle_glsl_zw ? HLE_ZW_NUDGE_GLSL : "");
 }
 
 /* An attribute read from the arrays (uber.h pull) as the host's vertex fetch
- * gives it: missing components 0, 0, 1. The words may lie off a word's edge
- * (a 16-bit attribute's place in a vertex). */
+ * gives it: missing components 0, 0, 1. It may lie off a word's edge (a 16-bit
+ * attribute's place in a vertex, a stride of 6 or 3). */
 static const char k_vs_pull[] =
     "layout(set = %u, binding = 1) uniform usamplerBuffer uArr;\n"
     "vec4 pull(int i) {\n"
-    "  uint d = u[(%uu + uint(i)) >> 2][(%uu + uint(i)) & 3u], ty = d & 7u, n = ((d >> 3) & 3u) + 1u, b = 10u + ((d >> 5) & 15u);\n"
-    "  uint p = pc.mvp[b >> 2][b & 3u], at = d >> 9, sh = (at & 3u) * 8u;\n"
-    "  int w = int((p >> 7) + (p & 127u) * uint(gl_VertexIndex) + (at >> 2));\n"
+    "  uint d = u[(%uu + uint(i)) >> 2][(%uu + uint(i)) & 3u], ty = d & 7u, n = ((d >> 3) & 3u) + 1u;\n"
+    "  uint a = (d >> 5) & 15u, b = a < 6u ? 10u + a : a - 5u;\n"        /* (hle_uber_place) */
+    "  uint p = pc.mvp[b >> 2][b & 3u], st = p & 127u;\n"
+    "  st = st < 65u ? st * 4u : st < 97u ? st * 4u - 258u : st * 2u - 193u;\n"   /* (hle_uber_stride) */
+    "  uint at = (p >> 7) * %uu + st * uint(gl_VertexIndex) + (d >> 9), sh = (at & 3u) * 8u;\n"
+    "  int w = int(at >> 2);\n"
     "  uint nw = ty == 1u ? n : (ty == 2u || ty == 3u) ? 1u : (n + 1u) >> 1;\n"
     "  uvec4 r = uvec4(0u);\n"
     "  uint lo = texelFetch(uArr, w).r;\n"
@@ -358,15 +406,15 @@ static bool reword(Buf *b, const char *from, const char *to)
     return true;
 }
 
-static void vs_head(Buf *b, unsigned set, bool pull)
+static void vs_head(Buf *b, unsigned set, unsigned pull)
 {
     char in[2560];
     if (pull) {
-        snprintf(in, sizeof(in), k_vs_pull, set, (unsigned)HLE_UBER_LAYOUT_AT, (unsigned)HLE_UBER_LAYOUT_AT);
+        snprintf(in, sizeof(in), k_vs_pull, set, (unsigned)HLE_UBER_LAYOUT_AT, (unsigned)HLE_UBER_LAYOUT_AT, pull);
     } else {
         snprintf(in, sizeof(in), "layout(location = 0) in vec4 vin[16];\n#define VIN(i) vin[i]\n");
     }
-    put(b, k_vs_head, set, (unsigned)(HLE_UBER_WORDS / 4), in);
+    put(b, k_vs_head, set, (unsigned)(HLE_UBER_WORDS / 4), in, hle_mulz_glsl());
 }
 
 /* (pull) the push block's mvp as words, what the text reads of it as floats the
@@ -374,6 +422,7 @@ static void vs_head(Buf *b, unsigned set, bool pull)
 static bool vs_words(Buf *b)
 {
     return reword(b, "mat4 mvp;", "uvec4 mvp[4];") && reword(b, "pc.mvp[2]", "uintBitsToFloat(pc.mvp[2])") &&
+           (!g_hle_glsl_zinv || reword(b, "pc.mvp[1]", "uintBitsToFloat(pc.mvp[1])")) &&
            reword(b, "pc.mvp[m >> 2]", "uintBitsToFloat(pc.mvp[m >> 2])");
 }
 
@@ -516,7 +565,7 @@ static const char k_ff_body[] =
 /* The two in one text, by the config's step count (0: the fixed function's key):
  * a pipeline each was twice the pipelines to have ready, and what a driver
  * takes its time on is the pixel stage beside it. */
-size_t hle_uber_vs_glsl(char *buf, size_t cap, unsigned set, bool pull)
+size_t hle_uber_vs_glsl(char *buf, size_t cap, unsigned set, unsigned pull)
 {
     Buf b = { buf, cap, 0, false };
     put(&b, "#version 450\n#extension GL_EXT_control_flow_attributes : enable\n%s", hle_push_glsl());
@@ -530,7 +579,8 @@ size_t hle_uber_vs_glsl(char *buf, size_t cap, unsigned set, bool pull)
     put(&b, "%s  if (cw(5u) == 0u) {\n%s  } else {\n", k_vs_main, k_ff_body);
     put(&b, k_vs_prog, (unsigned)HLE_VSH_MAX_SLOTS, (unsigned)HLE_UBER_STEPS_AT, (unsigned)HLE_UBER_STEP_WORDS);
     /* a program writing no oFog: the fog its vertex finds left (vsh.c tail) */
-    put(&b, "  if (!fogw) { int m = gl_VertexIndex %% 6; O[5].x = pc.mvp[m >> 2][m & 3]; fogw = true; }\n  }\n");
+    put(&b, "  if (!fogw) { int m = (fl & %uu) != 0u ? 0 : gl_VertexIndex %% 6; O[5].x = pc.mvp[m >> 2][m & 3]; "
+        "fogw = true; }\n  }\n", HLE_UBER_V_MANY);
     vs_tail(&b);
     return b.overflow || (pull && !vs_words(&b)) ? 0 : b.len;
 }
@@ -587,7 +637,10 @@ static const char k_fs_head[] =
     HLE_NVPROJ_GLSL
     HLE_BORDER_WHITE_GLSL
     HLE_NVRECT_GLSL
-    HLE_UNSNAP1_GLSL
+    "#if UB_2D\n"
+    HLE_2D1_GLSL
+    "bool gQ;\n"                        /* the stage reads by its gX, gY */
+    "#endif\n"
     "uint gVb;\n"                       /* the key's vol (HLE_PSH_RECT, HLE_PSH_RECT4) */
     /* psh.c rect_code: a linear texture kept to its own size */
     "vec2 rect(uint s, vec2 uv) {\n"
@@ -603,15 +656,14 @@ static const char k_fs_head[] =
     "  return uv;\n"
     "}\n"
     /* A stage's texture read, one place in the text for each kind of image: 0 a 2D
-     * one as psh.c's samp reads it, 1 a 2D one as it comes, 2 a volume, 3 a cube
-     * map. psh.c's text has only the reads its key needs; here each place the
-     * drivers found one was all of its reads again, the filters and the 2D
-     * smoothing in it: 56 a call, five calls, 4 s of an RTX 4080's compiler and
-     * 17 of the Xbox Series X's. samp's: the texel coordinates of a linear
-     * texture, HLE_NEAREST_GLSL's nudge (nd), the convolution's taps (sconv: j)
-     * about each of the smoothing's places (HLE_SAMP4_GLSL: p, the four console
-     * pixels, then the two past an edge). The indices are the draw's: no
-     * nonuniformEXT, which AMD's compilers make a loop of. */
+     * one as psh.c's samp reads it (a 2D draw's as its samp2d does), 1 a 2D one as
+     * it comes, 2 a volume, 3 a cube map. psh.c's text has only the reads its key
+     * needs; here each place the drivers found one was all of its reads again, the
+     * filters and the 2D smoothing in it: 56 a call, five calls, 4 s of an RTX
+     * 4080's compiler and 17 of the Xbox Series X's. samp's: the texel coordinates
+     * of a linear texture, HLE_NEAREST_GLSL's nudge (nd), the convolution's taps
+     * (sconv: j). The indices are the draw's: no nonuniformEXT, which AMD's
+     * compilers make a loop of. */
     "vec4 fetch(uint s, uint kind, vec3 q, vec2 nd) {\n"
     "  uint tw = pc.tex[s], ti = tw & 0xFFFFu, si = (tw >> 16) & 0x0FFFu;\n"
     "  if (kind == 2u) return texture(sampler3D(uTex3D[ti], uSmp[si]), q);\n"
@@ -619,45 +671,36 @@ static const char k_fs_head[] =
     "    if (q == vec3(0.0)) return vec4(0.0, 0.0, 0.0, 1.0);\n"
     "    return texture(samplerCube(uTexCube[ti], uSmp[si]), q);\n"
     "  }\n"
-    "  bool raw = kind == 1u, four = !raw && gQ;\n"
-    "  bool bw = !raw && (tw & 0x60000000u) == 0x60000000u;\n"
-    "  uint cv = raw || bw ? 0u : tw >> 29 & 3u, nt = cv == 0u ? 1u : cv == 1u ? 3u : 4u, n = four ? 6u * nt : nt;\n"
-    "  vec2 sz = vec2(textureSize(sampler2D(uTex2D[ti], uSmp[0]), 0)), dv = vec2(1.0), nn = vec2(0.0), ea = vec2(0.0);\n"
-    "  if (!raw && (pc.flags & (1u << s)) != 0u) dv = sz / ((pc.flags & (256u << s)) != 0u ? float(pc.flags >> 24) : 1.0);\n"
-    "  if (!raw && (tw & 0x80000000u) != 0u) nn = nd * (1.0 / 256.0) / sz;\n"
+    "  bool bw = kind == 0u && (tw & 0x60000000u) == 0x60000000u;\n"
+    "  uint cv = kind == 1u || bw ? 0u : tw >> 29 & 3u, nt = cv == 0u ? 1u : cv == 1u ? 3u : 4u;\n"
+    "  vec2 sz = vec2(textureSize(sampler2D(uTex2D[ti], uSmp[0]), 0)), dv = vec2(1.0), uv = q.xy;\n"
+    "  if (kind == 0u) {\n"
+    "    if ((pc.flags & (1u << s)) != 0u) dv = sz / ((pc.flags & (256u << s)) != 0u ? float(pc.flags >> 24) : 1.0);\n"
+    "    uv = rect(s, uv) / dv;\n"
+    "    if ((tw & 0x80000000u) != 0u) uv += nd * (1.0 / 256.0) / sz;\n"
+    "  }\n"
     "  vec4 c = vec4(0.0);\n"
-    "  [[dont_unroll]] for (uint i = 0u; i < n; i++) {\n"
-    "    uint p = i / nt, j = i %% nt;\n"
-    "    vec2 uv = q.xy, o = vec2(0.0);\n"
-    "    float w = cv == 0u ? 1.0 : cv == 1u && j == 0u ? 0.5 : 0.25;\n"
-    "    if (four) {\n"
-    "      bool hx = (p & 1u) != 0u, hy = (p & 2u) != 0u;\n"
-    "      if (p < 4u) {\n"
-    "        uv += gSx * (hx ? gO.z : gO.x) + gSy * (hy ? gO.w : gO.y);\n"
-    "        w *= (hx ? gW.x : 1.0 - gW.x) * (hy ? gW.y : 1.0 - gW.y);\n"
-    "      } else {\n"
-    "        if ((hx ? gEw.y : gEw.x) <= 0.0) continue;\n"
-    "        uv += hx ? gSy * gEo.y : gSx * gEo.x;\n"
-    "      }\n"
-    "    }\n"
-    "    if (!raw) uv = rect(s, uv) / dv + nn;\n"
+    "  [[dont_unroll]] for (uint j = 0u; j < nt; j++) {\n"
+    "    vec2 o = vec2(0.0);\n"
     "    if (cv == 1u && j != 0u) o = vec2(j == 1u ? -1.0 : 1.0, 0.5);\n"
     "    if (cv >= 2u) o = vec2((j & 1u) != 0u ? 0.5 : -0.5, (j & 2u) != 0u ? 0.5 : -0.5);\n"
-    "    vec4 t = texture(sampler2D(uTex2D[ti], uSmp[si]), uv + o / sz);\n"
-    "    if (bw) t = bwhite(s, ti, uv, t);\n"
-    "    t *= w;\n"
-    "    if (p < 4u) c += t; else if (p == 4u) ea.x += t.a; else ea.y += t.a;\n"
-    "  }\n"
-    "  if (four) {\n"
-    "    if (gEw.x > 0.0 && ea.x < 0.002) c.a *= 1.0 - gEw.x;\n"
-    "    if (gEw.y > 0.0 && ea.y < 0.002) c.a *= 1.0 - gEw.y;\n"
+    "    o = uv + o / sz;\n"
+    "    float w = cv == 0u ? 1.0 : cv == 1u && j == 0u ? 0.5 : 0.25;\n"
+    "    vec4 t;\n"
+    "#if UB_2D\n"
+    "    if (gQ && gG) t = textureLod(sampler2D(uTex2D[ti], uSmp[si]), o, gL);\n"
+    "    else if (gQ) t = textureGrad(sampler2D(uTex2D[ti], uSmp[si]), o, gX / dv, gY / dv);\n"
+    "    else\n"
+    "#endif\n"
+    "    t = texture(sampler2D(uTex2D[ti], uSmp[si]), o);\n"
+    "    if (bw) t = bwhite(s, ti, o, t);\n"
+    "    c += t * w;\n"
     "  }\n"
     "  return c;\n"
     "}\n"
     /* HLE_NEAREST_DIR_GLSL's, the stage's own */
     "vec2 ndir(uint s, vec4 t) {\n"
-    "  vec2 q = nvproj(t).xy, g = dFdx(q) + dFdy(q);\n"
-    "  return vec2(g.x < 0.0 ? -1.0 : 1.0, g.y < 0.0 ? -1.0 : 1.0);\n"
+    HLE_NEAREST_WAY_GLSL
     "}\n"
     /* psh.c sfun: the signed channels converted, then filtered */
     "vec4 sgn4(vec4 c) {\n"
@@ -713,7 +756,8 @@ static const char k_fs_head[] =
     "  return vec2(d.z > 0.0 ? d.x : -d.x, d.y) / a.z;\n"
     "}\n"
     /* a shadow buffer (psh.c shadow_sample): the stored depth against r by the
-     * function, the four results weighted; shw: the key's shadow | shadow_fmt << 8 */
+     * function, the four results weighted; shw: the key's shadow | shadow_fmt << 8 |
+     * shadow_col << 16 */
     "vec4 shsamp(uint s, vec4 tc, bool p3, uint shw) {\n"
     "  uint fn = (shw >> 4) & 7u, fmt = (shw >> (8u + 2u * s)) & 3u;\n"
     "  if (fn == 0u || fn == 7u) return vec4(fn != 0u ? 1.0 : 0.0);\n"
@@ -726,6 +770,11 @@ static const char k_fs_head[] =
     "  float m = fmt == 1u ? 16777215.0 : fmt == 2u ? 65535.0 : fmt == 3u ? 511.9375 : 1.0;\n"
     "  float r = p3 ? clamp(pq.z, 0.0, m) : 0.0;\n"
     "  vec4 d = textureGather(sampler2D(uTex2D[ti], uSmp[si]), uv) * m;\n"
+    /* (a colour target holding D24S8 words: the depth its A, R and G bytes) */
+    "  if (((shw >> (16u + s)) & 1u) != 0u)\n"
+    "    d = floor(textureGather(sampler2D(uTex2D[ti], uSmp[si]), uv, 3) * 255.0 + 0.5) * 65536.0 +\n"
+    "        floor(textureGather(sampler2D(uTex2D[ti], uSmp[si]), uv, 0) * 255.0 + 0.5) * 256.0 +\n"
+    "        floor(textureGather(sampler2D(uTex2D[ti], uSmp[si]), uv, 1) * 255.0 + 0.5);\n"
     /* r at a 24 or 16-bit word's top, rounding only: just under it (psh.c
      * shadow_sample, #786); past that, beyond the range: the top itself */
     "  bool hi = (fmt == 1u || fmt == 2u) && r >= m && pq.z < m * 1.000003814697265625;\n"
@@ -825,9 +874,8 @@ static const char k_fs_head[] =
 
 static const char k_fs_main[] =
     "void main() {\n"
-    "  tri2d();\n"
     "  uint pf = cw(51u), cnt = cw(42u), tm = cw(43u), cmp = cw(46u), vb = pf >> 20, shw = cw(52u);\n"
-    "  uint dm = cw(44u), itx = cw(45u), tsg = dm >> 16, sgm = 0u;\n"
+    "  uint dm = cw(44u), itx = cw(45u), tsg = dm >> 16;\n"
     "  gVb = vb;\n"
     "  bool fl = (pf & 0x800u) != 0u;\n"
     "  vec4 v0 = fl ? vDiffuseF : vDiffuse, v1 = fl ? vSpecularF : vSpecular;\n"
@@ -850,12 +898,24 @@ static const char k_fs_main[] =
      * CLIPPLANE; the full form: shadow buffers, BUMPENVMAP, BUMPENVMAP_LUM, the dot-product
      * and dependent stages, signed channels), each mode's coordinates and kind of read
      * (fetch), then the read, its alpha kill and colour key after it. A pixel is
-     * discarded after the last stage: the others' derivatives need it till then */
+     * discarded after the last stage: the others' derivatives need it till then.
+     * A 2D draw's (ff.h HLE_2D_GLSL): all of it at the pixel's four places, the
+     * combiners too, and what they give mixed */
+    "  vec4 outc = vec4(0.0);\n"
     "  bool kill = false;\n"
+    "#if UB_2D\n"
+    "  quad2d();\n"
+    "  vec4 c0 = vec4(0.0), c1 = vec4(0.0), c2 = vec4(0.0), c3 = vec4(0.0);\n"
+    "  bvec4 x = bvec4(false);\n"
+    "  [[dont_unroll]] for (uint pl = 0u; pl < 4u; pl++) {\n"
+    "  if (((pl & 1u) != 0u && !gOn.x) || ((pl & 2u) != 0u && !gOn.y)) continue;\n"
+    "  kill = false;\n"
+    "#endif\n"
+    "  uint sgm = 0u;\n"
     "  float dt1 = 0.0, dt2 = 0.0, dt3 = 0.0;\n"
     "  [[dont_unroll]] for (uint s = 0u; s < 4u; s++) {\n"
     "    uint m = (tm >> (5u * s)) & 31u;\n"
-    "    vec4 tc = unsnap(s == 0u ? vTex0i : s == 1u ? vTex1i : s == 2u ? vTex2i : vTex3i), t = vec4(0.0, 0.0, 0.0, 1.0);\n"
+    "    vec4 tc = s == 0u ? vTex0i : s == 1u ? vTex1i : s == 2u ? vTex2i : vTex3i, t = vec4(0.0, 0.0, 0.0, 1.0);\n"
     /* a point sprite's stage 3 reads the point's own coordinates (psh.c; this
      * form only for point lists: Dozen makes every stage before a pixel stage
      * reading them write them) */
@@ -867,13 +927,17 @@ static const char k_fs_main[] =
     /* the way into a quad of a point-sampled stage's coordinates (ff.h
      * HLE_TEX_NEAREST) */
     "    vec2 nd = ndir(s, tc);\n"
-    /* a plain 2D stage over a 2D quad, read at the console pixel's centre
-     * (ff.h snap2d; uniform: the draw's words) */
-    "    gQ = false;\n"
-    "    if (m == 1u && !vol && !tk && !sh && (UB_PSPRITE == 0 || s != 3u)) tc = snap2d(s, tc);\n"
-    "    vec3 pj = nvproj(tc), q = pj, cd = tc.xyz;\n"
-    "    uint kind = 9u;\n"
-    "    bool cube = m == 3u;\n"                    /* (cd: a cube map's direction) */
+    /* (its read by the config's word: stage_read) */
+    "    uint rd = (cw(54u) >> (8u * s)) & 255u;\n"
+    "#if UB_2D\n"
+    "    gQ = m == 1u && !vol && !tk && !sh;\n"
+    "    if (gQ) flat2d(s, tc); else tc = unsnap(tc);\n"
+    "    vec3 pj = nvproj(tc);\n"
+    "    if (gQ) pj.xy = at2d(s, pl);\n"
+    "#else\n"
+    "    vec3 pj = nvproj(tc);\n"
+    "#endif\n"
+    "    vec3 q = vec3(pj.xy, 0.0);\n"
     "#if UB_FULL\n"
     "    uint ins = s == 3u ? (itx >> 20) & 3u : s == 2u ? (itx >> 16) & 1u : 0u;\n"
     "    vec4 tin = gTR(ins);\n"
@@ -890,44 +954,50 @@ static const char k_fs_main[] =
     "      dt3 = dot(t3, dmap((dm >> 8) & 7u, gTR((itx >> 20) & 3u)));\n"
     "    }\n"
     "#endif\n"
-    "    if (m == 1u) {\n"
-    "      kind = tk ? 3u : vol ? 2u : 0u;\n"
-    "      q = tk ? normalize(vec3(1.0, pj.y, -pj.x)) : vec3(pj.xy, 0.0);\n"
-    "    } else if (m == 2u) kind = 2u;\n"
-    "    else if (m == 4u) t = clamp(tc, 0.0, 1.0);\n"
-    "    else if (m == 5u) {\n"
+    "    if (m == 4u) t = clamp(tc, 0.0, 1.0);\n"
+    "    if (m == 17u) t = vec4(0.0);\n"
+    "    if (m == 5u) {\n"
     "      t = vec4(0.0);\n"
     "      bvec4 ge = notEqual(uvec4(cmp >> (4u * s)) & uvec4(1u, 2u, 4u, 8u), uvec4(0u));\n"
     "      if (any(equal(ge, greaterThanEqual(tc, vec4(0.0))))) kill = true;\n"
     "    }\n"
     "#if UB_FULL\n"
-    "    else if (m == 6u || m == 7u) {\n"
+    "    vec3 nv = vec3(dt1, dt2, dt3);\n"
+    "#endif\n"
+    "    switch (rd >> 4) {\n"
+    "    case 1u: q = pj; break;\n"
+    "    case 2u: q = tc.xyz; break;\n"
+    "    case 3u: q = normalize(vec3(1.0, pj.y, -pj.x)); break;\n"
+    "    case 4u: q = vec3(cube2d(tc.xyz), 0.0); break;\n"
+    "#if UB_FULL\n"
     /* bump-env (stages 1 - 3): the input stage's (b, g) as signed bytes, or as the
      * texture unit gives them signed (psh.c bump_in), through the matrix; LUM's scale
-     * by its r */
+     * by its r. (s, t) not divided by q: psh.c's offset texture */
+    "    case 5u: {\n"
     "      uint mi = ((sgm >> ins) & 1u) != 0u ? (tsg >> (4u * ins)) & 12u : 0u;\n"
     "      vec2 bi = mi == 12u ? gT(ins).bg : sgn8(tin.bg);\n"
     "      uvec2 mt = s == 1u ? pc.bump.xy : s == 2u ? pc.bump.zw : pc.bump3;\n"
-    /* ((s, t) not divided by q: psh.c's offset texture) */
     "      q = vec3(tc.xy + mat2(unpackHalf2x16(mt.x), unpackHalf2x16(mt.y)) * bi, tc.z);\n"
-    "      kind = vol ? 2u : 0u;\n"
-    "    } else if (m == 9u) { kind = 0u; q.xy = s == 2u ? vec2(dt1, dt2) : vec2(dt2, dt3); }\n"
-    "    else if (m == 11u || m == 14u || m == 12u || m == 18u) {\n"
-    "      vec3 nv = vec3(dt1, dt2, dt3), e = vec3(vTex1i.w, vTex2i.w, UB_PSPRITE == 0 ? vTex3i.w : 1.0);\n"
-    "      cube = true;\n"
-    "      cd = m == 11u || m == 14u ? nv : 2.0 * nv * dot(nv, e) / max(dot(nv, nv), 1e-8) - e;\n"
-    "    } else if (m == 13u) { kind = tk ? 1u : 2u; q = vec3(dt1, dt2, dt3); }\n"
-    "    else if (m == 15u || m == 16u) { kind = 1u; q.xy = m == 15u ? tin.ar : tin.gb; }\n"
-    "    else if (m == 17u) t = vec4(0.0);\n"
-    "    else if (m == 8u || m == 10u) kind = 0u;\n"
+    "      break; }\n"
+    "    case 6u: q.xy = s == 2u ? nv.xy : nv.yz; break;\n"
+    "    case 7u: q = nv; break;\n"
+    "    case 8u: q = vec3(cube2d(nv), 0.0); break;\n"
+    "    case 9u:\n"
+    "    case 10u: {\n"
+    "      vec3 e = vec3(vTex1i.w, vTex2i.w, UB_PSPRITE == 0 ? vTex3i.w : 1.0);\n"
+    "      q = 2.0 * nv * dot(nv, e) / max(dot(nv, nv), 1e-8) - e;\n"
+    "      if (rd >> 4 == 10u) q = vec3(cube2d(q), 0.0);\n"
+    "      break; }\n"
+    "    case 11u: q.xy = tin.ar; break;\n"
+    "    case 12u: q.xy = tin.gb; break;\n"
     "#endif\n"
-    "    if (cube) { kind = tk ? 1u : 3u; q = tk ? vec3(cube2d(cd), 0.0) : cd; }\n"
+    "    }\n"
     "#if UB_FULL\n"
     "    if (shp) t = shsamp(s, tc, m == 2u, shw); else\n"
     "#endif\n"
-    "    if (kind != 9u) t = fetch(s, kind, q, nd);\n"
+    "    if ((rd & 4u) != 0u) t = fetch(s, rd & 3u, q, nd);\n"
     "#if UB_FULL\n"
-    "    if (m == 7u) {\n"
+    "    if (m == 7u && s != 0u) {\n"
     "      vec2 l = unpackHalf2x16(pc.bumpl[s - 1u]);\n"
     "      t.rgb *= clamp(l.x * tin.r + l.y, 0.0, 1.0);\n"
     "    }\n"
@@ -963,7 +1033,9 @@ static const char k_fs_main[] =
     "    }\n"
     "    if (s == 0u) rT0 = t; else if (s == 1u) rT1 = t; else if (s == 2u) rT2 = t; else rT3 = t;\n"
     "  }\n"
+    "#if !UB_2D\n"
     "  if (kill) discard;\n"
+    "#endif\n"
     "  rFog = vec4(col(pc.fog_color).rgb, fogf); rV0 = v0; rV1 = v1;\n"
     "  rR0 = vec4(0.0, 0.0, 0.0, rT0.a); rR1 = vec4(0.0); rVR = vec4(0.0); rEF = vec4(0.0);\n"
     /* the bias's half: 0x80 / 0xFF where a MUX is on the MSB (psh.c) */
@@ -975,8 +1047,9 @@ static const char k_fs_main[] =
     "    uint ri = cw(8u + s), ro = cw(16u + s), ai = cw(24u + s), ao = cw(32u + s);\n"
     "    rC0 = col(pc.psc[(cnt & 0x1000u) != 0u ? s : 0u]);\n"
     "    rC1 = col(pc.psc[8u + ((cnt & 0x10000u) != 0u ? s : 0u)]);\n"
-    /* the four inputs, then the three results (and the blue of two to alpha), each
-     * by one place in the text */
+    /* the four inputs by one place in the text, then the three results (and the blue of two to
+     * alpha) one after another: in a loop the Xbox Series X's compiler lost them, and every
+     * picture was black */
     "    vec4 A, B, C, D;\n"
     "    [[dont_unroll]] for (uint j = 0u; j < 4u; j++) {\n"
     "      uint sh = 24u - 8u * j;\n"
@@ -988,22 +1061,16 @@ static const char k_fs_main[] =
     "    vec4 cd = vec4((ro & 0x1000u) != 0u ? vec3(dot(C.rgb, D.rgb)) : C.rgb * D.rgb, C.a * D.a);\n"
     "    vec4 ms = vec4((ro & 0x4000u) != 0u ? (mx ? cd.rgb : ab.rgb) : ab.rgb + cd.rgb,\n"
     "                   (ao & 0x4000u) != 0u ? (mx ? cd.a : ab.a) : ab.a + cd.a);\n"
-    "    [[dont_unroll]] for (uint j = 0u; j < 5u; j++) {\n"
-    "      uint d3 = 0u, d1 = 0u;\n"
-    "      vec4 v = j == 0u ? ab : j == 1u ? cd : ms;\n"
-    "      if (j < 3u) {\n"
-    "        uint sh = j == 0u ? 4u : j == 1u ? 0u : 8u;\n"
-    "        v = clamp(vec4(outm(ro, v.rgb), outm(ao, v.aaa).x), -1.0, 1.0);\n"
-    "        if (j == 0u) ab.b = v.b; else if (j == 1u) cd.b = v.b;\n"
-    "        d3 = ro >> sh; d1 = ao >> sh;\n"
-    "      } else if (j == 3u) { v.a = ab.b; d1 = (ro & 0x80000u) != 0u ? ro >> 4 : 0u; }\n"
-    "      else { v.a = cd.b; d1 = (ro & 0x40000u) != 0u ? ro : 0u; }\n"
-    "      wr3(d3, v.rgb);\n"
-    "      wr1(d1, v.a);\n"
-    "    }\n"
+    "    ab = clamp(vec4(outm(ro, ab.rgb), outm(ao, ab.aaa).x), -1.0, 1.0);\n"
+    "    cd = clamp(vec4(outm(ro, cd.rgb), outm(ao, cd.aaa).x), -1.0, 1.0);\n"
+    "    ms = clamp(vec4(outm(ro, ms.rgb), outm(ao, ms.aaa).x), -1.0, 1.0);\n"
+    "    wr3(ro >> 4, ab.rgb); wr1(ao >> 4, ab.a);\n"
+    "    wr3(ro, cd.rgb); wr1(ao, cd.a);\n"
+    "    wr3(ro >> 8, ms.rgb); wr1(ao >> 8, ms.a);\n"
+    "    if ((ro & 0x80000u) != 0u) wr1(ro >> 4, ab.b);\n"
+    "    if ((ro & 0x40000u) != 0u) wr1(ro, cd.b);\n"
     "  }\n"
     "  uint fa = cw(40u), fe = cw(41u);\n"
-    "  vec4 outc;\n"
     "  if (fa == 0u && fe == 0u) {\n"
     "    vec3 b = (pf & 0x400u) != 0u ? rV1.rgb + rR0.rgb : rR0.rgb;\n"
     "    outc = vec4(mix(rFog.rgb, clamp(b, 0.0, 1.0), fogf), clamp(rR0.a, 0.0, 1.0));\n"
@@ -1029,26 +1096,42 @@ static const char k_fs_main[] =
     "    float a = floor(outc.a * 255.0 + 0.5), r = floor(pc.alpha_ref * 255.0 + 0.5);\n"   /* bytes (psh.c) */
     "    bool ok = af == 1u ? a < r : af == 2u ? a == r : af == 3u ? a <= r : af == 4u ? a > r :\n"
     "              af == 5u ? a != r : af == 6u ? a >= r : af == 7u;\n"
-    "    if (!ok) discard;\n"
+    "    if (!ok) kill = true;\n"
     "  }\n"
+    "#if UB_2D\n"
+    "  if (pl == 0u) { c0 = c1 = c2 = c3 = outc; x = bvec4(kill); }\n"
+    "  else if (pl == 1u) { c1 = outc; x.y = kill; }\n"
+    "  else if (pl == 2u) { c2 = outc; x.z = kill; }\n"
+    "  else { c3 = outc; x.w = kill; }\n"
+    "  }\n"
+    "  outc = gOn.x || gOn.y ? mix2d(cw(53u) >> 16, c0, c1, c2, c3, x) : c0;\n"
+    "  kill = x.x;\n"
+    "#endif\n"
+    "  if (kill) discard;\n"
     "  oColor = (pf & 0x200u) != 0u ? outc.bgra : outc;\n"
-    "  uint dth = cw(53u);\n"
+    "  uint dth = cw(53u) & 255u, sbl = cw(53u) >> 8 & 255u;\n"
     "  if (dth != 0u) oColor.rgb = nvdither(oColor.rgb, vec3(1.0 / 31.0, dth == 1u ? 1.0 / 63.0 : 1.0 / 31.0, 1.0 / 31.0));\n"
+    /* one pass of a signed blend (psh.c: the positive part, 3, or the negative one's size, 4) */
+    "  if (sbl >= 5u) {\n"
+    HLE_FADE_GLSL("int(sbl)")
+    "  } else if (sbl >= 3u) {\n"
+    "    ivec4 sv = ivec4(floor(clamp(oColor, 0.0, 1.0) * 255.0 + 0.5));\n"
+    "    sv -= 256 * (sv >> 7);\n"
+    "    oColor = vec4(max(sbl == 3u ? sv : -sv, ivec4(0))) / 255.0;\n"
+    "  }\n"
     "%s"
     "}\n";
 
 size_t hle_uber_fs_glsl(char *buf, size_t cap, unsigned set, unsigned depth, unsigned form)
 {
-    /* the depth as psh.c stores it: the rasterizer's, cut to a D24 buffer's steps
-     * (1: HLE_PSH_ZCUT), or W-buffering's w (3); the others the rasterizer's here */
-    const bool wb = depth == 3;
+    const bool wb = depth == HLE_UBER_WBUF;
     Buf b = { buf, cap, 0, false };
-    put(&b, "#version 450\n#define UB_FULL %u\n#define UB_PSPRITE %u\n#define NOFOG %s\n", form & 1u, form >> 1 & 1u,
-        g_hle_glsl_fognan ? HLE_FOGNAN_PS_GLSL : "isnan(fogf)");
+    put(&b, "#version 450\n#define UB_FULL %u\n#define UB_PSPRITE %u\n#define UB_2D %u\n#define NOFOG %s\n", form & 1u,
+        form >> 1 & 1u, form >> 2 & 1u, g_hle_glsl_fognan ? HLE_FOGNAN_PS_GLSL : "isnan(fogf)");
     put(&b, k_fs_head, hle_push_glsl(), set, (unsigned)(HLE_UBER_WORDS / 4), wb ? HLE_WBUF_IN_GLSL : "");
     put(&b, k_fs_main, wb ? HLE_WBUF_CALC_GLSL : "",
         wb ? HLE_WBUF_STORE_GLSL :
-        depth == 1 ? "  { float zo = uintBitsToFloat(pc.psc[18]) + uintBitsToFloat(pc.psc[19]) *\n"
+        depth == HLE_UBER_ZCUT ? "  { float zo = uintBitsToFloat(pc.psc[18]) + uintBitsToFloat(pc.psc[19]) *\n"
         "        max(abs(dFdx(gl_FragCoord.z)), abs(dFdy(gl_FragCoord.z))) * 16777215.0;\n"
         "    float zd = clamp(floor(gl_FragCoord.z * 16777215.0 + zo), 0.0, 16777215.0);\n"
         HLE_D24_STEP_GLSL("zd", "gl_FragDepth") "  }\n" : "");
@@ -1057,7 +1140,7 @@ size_t hle_uber_fs_glsl(char *buf, size_t cap, unsigned set, unsigned depth, uns
 
 unsigned hle_uber_fs_form(const HlePshKey *k)
 {
-    return (hle_uber_fs_full(k) ? 1u : 0u) | (k->point_sprite ? 2u : 0u);
+    return (hle_uber_fs_full(k) ? HLE_UBER_FULL : 0u) | (k->point_sprite ? HLE_UBER_PSPRITE : k->two_d ? HLE_UBER_2D : 0u);
 }
 
 bool hle_uber_fs_full(const HlePshKey *k)
@@ -1077,7 +1160,7 @@ bool hle_uber_fs_full(const HlePshKey *k)
 
 unsigned hle_uber_fs_depth(const HlePshKey *k)
 {
-    return k->wbuf ? 3u : (k->vol & HLE_PSH_ZCUT) ? 1u : 0u;
+    return k->wbuf ? HLE_UBER_WBUF : (k->vol & HLE_PSH_ZCUT) ? HLE_UBER_ZCUT : HLE_UBER_Z;
 }
 
 /* ---- what the interpreters draw ----------------------------------------------- */
@@ -1096,14 +1179,15 @@ bool hle_uber_vs_ok(const HleVshKey *k, const uint32_t *tokens, unsigned nslots)
 
 bool hle_uber_ps_ok(const HlePshKey *k)
 {
-    /* psh.c's text past this subset: the target's pixel, signed blending, debug
-     * views */
+    /* psh.c's text past this subset: the target's pixel (the signed blending that
+     * reads it too), debug views */
     if (k->compare & ~0x1FFFFFFu) {     /* (bits 20-24: HLE_PSH_YUV, done here too) */
         return false;
     }
-    /* (nor a cylinder wrap's coordinates: psh.c nvcyl, vk/draw.c cylwrap_text) */
-    if (k->fbfetch || k->sblend || k->wbuf > 1 || k->debug || k->fog > 4 ||
-        (k->alpha_test && k->alpha_func >= 8) || (k->input_tex & HLE_PSH_CYLWRAP)) {
+    /* (a cylinder wrap's coordinates, psh.c nvcyl, are drawn without it: a moment's
+     * seam at the wrap, where the draw left out was all of Yager's water) */
+    if (k->fbfetch || k->sblend == 1 || k->sblend == 2 || k->wbuf > 1 || k->debug || k->fog > 4 ||
+        (k->alpha_test && k->alpha_func >= 8)) {
         return false;
     }
     for (unsigned s = 0; s < 4; s++) {

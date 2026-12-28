@@ -233,7 +233,7 @@ uint64_t nc_cpu_host_cycles(void)
 #endif
 }
 
-static uint64_t host_hz(void)
+uint64_t nc_cpu_host_hz(void)
 {
 #if defined(__aarch64__)
     uint64_t v;
@@ -246,12 +246,17 @@ static uint64_t host_hz(void)
 
 uint64_t nc_tsc_ratio_q32(void)
 {
-    return (uint64_t)(((unsigned __int128)733333333u << 32) / host_hz());
+    return (uint64_t)(((unsigned __int128)733333333u << 32) / nc_cpu_host_hz());
+}
+
+static uint64_t tsc_at(const NcFrame *f, uint64_t at)
+{
+    return (uint64_t)(((unsigned __int128)(at - f->cycle_offset) * f->tsc_ratio) >> 32);
 }
 
 uint64_t nc_frame_rdtsc(const NcFrame *f)
 {
-    return (uint64_t)(((unsigned __int128)(nc_cpu_host_cycles() - f->cycle_offset) * f->tsc_ratio) >> 32);
+    return tsc_at(f, nc_cpu_host_cycles());
 }
 
 void nc_cpu_cycle_offset_add(NcCpu *cpu, uint64_t ticks)
@@ -259,14 +264,24 @@ void nc_cpu_cycle_offset_add(NcCpu *cpu, uint64_t ticks)
     nc_cpu_frame(cpu)->cycle_offset += ticks;
 }
 
-uint64_t nc_cpu_guest_cycles(NcCpu *cpu)
+uint64_t nc_cpu_guest_tsc(NcCpu *cpu, uint64_t at)
 {
-    return nc_cpu_host_cycles() - nc_cpu_frame(cpu)->cycle_offset;
+    return tsc_at(nc_cpu_frame(cpu), at);
 }
 
-void nc_cpu_guest_cycles_set(NcCpu *cpu, uint64_t ticks)
+/* The host's ticks rounded up: the count never goes on from below it */
+void nc_cpu_guest_tsc_set(NcCpu *cpu, uint64_t count)
 {
-    nc_cpu_frame(cpu)->cycle_offset = nc_cpu_host_cycles() - ticks;
+    NcFrame *f = nc_cpu_frame(cpu);
+    f->cycle_offset = nc_cpu_host_cycles() -
+                      (uint64_t)((((unsigned __int128)count << 32) + f->tsc_ratio - 1) / f->tsc_ratio);
+}
+
+void nc_cpu_tsc_rate(NcCpu *cpu, uint64_t rate)
+{
+    const uint64_t c = nc_cpu_guest_tsc(cpu, nc_cpu_host_cycles());
+    nc_cpu_frame(cpu)->tsc_ratio = (uint64_t)(((unsigned __int128)nc_tsc_ratio_q32() * rate) >> 32);
+    nc_cpu_guest_tsc_set(cpu, c);
 }
 
 /* ----------------------------------------------------- interrupts, hooks */
@@ -346,9 +361,9 @@ uint64_t *nc_frame_rip(NcFrame *f)
     return &f->rip;
 }
 
-#ifndef __aarch64__
+#if !defined(__aarch64__) || defined(_WIN32)
 /* The faulting access's direction: the platform's fault handler notes it
- * before the core looks (AArch64's: core/fault_a64.c). */
+ * before the core looks (AArch64's signals: core/fault_a64.c). */
 static __thread int t_fault_write;
 
 void nc_cpu_fault_note_write(int write)

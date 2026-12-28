@@ -333,6 +333,17 @@ int main(void)
         check_table(&d, "media/Sound", 2, 0);
         check_table(&d, "maps", 3, 0);
         check_table(&d, "many", MANY, 0);
+        /* whose a byte of the image is: the file's own sectors, no other's */
+        for (unsigned i = 0; i < NFILES; i++) {
+            CHECK(nc_disc_find(&d, k_files[i].rel, &f));
+            const uint64_t at = (uint64_t)f.sector * 2048, end = at + (f.size + 2047ull) / 2048 * 2048;
+            uint64_t from = 0, to = 0;
+            CHECK(!f.size || (nc_fold_file_at(fd, at, &from, &to) && from == at && to == end));
+            CHECK(!f.size || (nc_fold_file_at(fd, end - 1, &from, &to) && from == at && to == end));
+            CHECK(!f.size || !nc_fold_file_at(fd, end, &from, &to) || from == end);
+        }
+        uint64_t x, y;
+        CHECK(!nc_fold_file_at(fd, 32ull * 2048, &x, &y) && !nc_fold_file_at(fd, 1ull << 40, &x, &y));
         /* the image past its files: zeros, not an error */
         uint8_t z[64];
         memset(z, 0xAA, sizeof(z));

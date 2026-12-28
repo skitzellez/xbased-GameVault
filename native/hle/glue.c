@@ -303,7 +303,7 @@ static bool smp_sample(uint32_t *pc)
         memset(&ctx, 0, sizeof(ctx));
         ctx.ContextFlags = CONTEXT_CONTROL;
         if (GetThreadContext(g_smp_handle, &ctx)) {
-            *pc = smp_value((uintptr_t)ctx.Rip);
+            *pc = smp_value(nc_cpu_context_pc(&ctx));
             ok = true;
         }
         ResumeThread(g_smp_handle);

@@ -6,6 +6,7 @@
 #define _GNU_SOURCE     /* (dl_iterate_phdr) */
 #endif
 #include "native/app/leakcheck.h"
+#include "native/core/core.h"
 #include "native/core/devenv.h"
 
 #include <stdint.h>
@@ -113,6 +114,7 @@ void nc_leak_run_end(const char *data_dir, const char *title)
     if (!g_lk.on) {
         return;
     }
+    nc_core_left_wait();    /* (the run's last, let go behind its end) */
     g_lk.runs++;
     char path[1200];
     snprintf(path, sizeof(path), "%sleaks.txt", data_dir);

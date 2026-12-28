@@ -7,6 +7,7 @@
  * call into guest code).
  */
 #include "native/kernel/kernel.h"
+#include "native/kernel/present_params.h"
 #include "native/arcade/chihiro.h"
 #include "native/arcade/jvs.h"
 #include "native/core/devenv.h"
@@ -14,6 +15,7 @@
 #include "native/core/xdvdfs.h"
 #include "native/dev/dev.h"
 #include "native/kernel/save_mac.h"
+#include "native/kernel/save_sig.h"
 #include "native/kernel/xc_crypto.h"
 #include "native/net/net.h"
 
@@ -42,7 +44,10 @@ static uint32_t pool_alloc(NcKernel *k, uint32_t size)
     }
     if (size + POOL_HDR > NC_PAGE) {
         const uint32_t len = nc_align_up(size + POOL_HDR, NC_PAGE);
-        const uint32_t pa = nc_vm_alloc_phys_block(k->vm, len);
+        uint32_t pa = nc_vm_alloc_phys_block(k->vm, len);
+        if (pa == UINT32_MAX && nc_mm_make_room(k, len)) {
+            pa = nc_vm_alloc_phys_block(k->vm, len);
+        }
         if (pa != UINT32_MAX) {
             const uint32_t p = NC_CONTIG_WINDOW | pa;
             nc_vm_kpool(k->vm, pa, len);
@@ -554,6 +559,16 @@ static bool title_no_widescreen(uint32_t title_id)
     return title_id == 0x56550041u;     /* Crash Tag Team Racing */
 }
 
+/* Titles whose disc, for North America and Europe both, has German and
+ * Italian on a PAL console only: they choose the languages by the video's
+ * standard and not by the region, and played in English (#892). Both take
+ * the PAL-60 flag, so they run at 60 Hz there too. */
+static bool title_pal_language(uint32_t title_id, uint32_t lang)
+{
+    return (lang == 3 || lang == 6) && (title_id == 0x55530019u ||  /* Splinter Cell: Pandora Tomorrow */
+                                        title_id == 0x5553003Bu);   /* Prince of Persia: Warrior Within */
+}
+
 static uint8_t *eeprom(NcKernel *k)
 {
     if (!g_eeprom_ready) {
@@ -607,7 +622,8 @@ static uint8_t *eeprom(NcKernel *k)
          *   elsewhere only, so French played in English (#788). PAL video
          *   as well, as a European console's, had the games without a
          *   60 Hz mode of their own at 50 (TOCA Race Driver 3), where they
-         *   ran at 60 before. */
+         *   ran at 60 before, and hides 480p and 720p from all of them:
+         *   only for the two that need it (title_pal_language). */
         const uint32_t lang = g_language ? (uint32_t)g_language : nc_rd32(g_eeprom + 0x90);
         bool video_stays = false;
         if (k->game_region == 1 && (k->game_regions & 2) && (lang == 2 || lang == 7 || lang == 8)) {
@@ -616,7 +632,7 @@ static uint8_t *eeprom(NcKernel *k)
             nc_log("xbased-native", "ex: a disc for several regions, the language %u's: Japan", lang);
         } else if (k->game_region == 1 && (k->game_regions & 4) && ((lang >= 3 && lang <= 6) || lang == 9)) {
             k->game_region = 4;
-            video_stays = true;
+            video_stays = !title_pal_language(k->title_id, lang);
             nc_log("xbased-native", "ex: a disc for several regions, the language %u's: Europe", lang);
         }
         const bool pal = k->game_region == 4 && !video_stays;
@@ -687,6 +703,22 @@ static uint8_t *eeprom(NcKernel *k)
                g_sec_plain ? " (an image from before: its section in the clear)" : "");
     }
     return g_eeprom;
+}
+
+uint32_t nc_kernel_audio_flags(NcKernel *k)
+{
+    return nc_rd32(eeprom(k) + 0x98);
+}
+
+void nc_kernel_audio_flags_set(NcKernel *k, uint32_t flags)
+{
+    if (flags == nc_kernel_audio_flags(k)) {
+        return;
+    }
+    nc_wr32(g_eeprom + 0x98, flags);
+    eeprom_seal();
+    nc_log("xbased-native", "ex: the console's audio setting is the savestate's, %08x (%s)", flags,
+           flags & 0x00010000u ? "5.1" : "stereo");
 }
 
 static int g_nv_no_sections = -1;       /* debug: NC_NV_NO_SECTIONS=1, XC_MAX_OS / FACTORY unknown (A/B) */
@@ -795,13 +827,13 @@ static uint64_t XeLoadSection(NcKernel *k, NcFrame *f, const uint32_t *a)
     memset(dst, 0, vsize);
     const uint32_t n = rsize < vsize ? rsize : vsize;
     uint8_t *to = dst;
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (g_nc_grp > 1 && n && !(to = malloc(n))) {
         return NC_STATUS_NO_MEMORY;     /* (large host pages: read here, copied in, xbe_load.c xbe_read) */
     }
 #endif
     const bool ok = k->xbe_fd >= 0 ? nc_xbe_host_read(k->xbe_fd, raw, to, n) : nc_disc_read(k->disc, k->xbe_file, raw, to, n);
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (to != dst) {
         if (ok) {
             memcpy(dst, to, n);
@@ -1080,33 +1112,25 @@ static uint64_t AvSendTVEncoderOption(NcKernel *k, NcFrame *f, const uint32_t *a
 /* The title's own shape, 16:9 or 4:3: D3DPRESENT_PARAMETERS.Flags'
  * D3DPRESENTFLAG_WIDESCREEN (0x10), which a title that draws anamorphic 16:9
  * sets (the XDK: "set this flag if the title is supporting widescreen mode").
- * The AV mode tells it only on a standard-definition output (its WSS flag,
- * which D3D sets from it); a 480p or HD mode is the same for both shapes (the
- * XDK's mode table: AV_MODE_640x480_TO_480P with and without
- * AV_FLAGS_WIDESCREEN), and D3D sets the mode from no frame that still holds
- * the parameters. A title keeps them for its Reset (a global in its data, or
- * on its heap): the structure is found in RAM by its shape, a display mode's
- * size, a back buffer count of 0 - 3, Windowed and EnableAutoDepthStencil 0
- * or 1, a format, no flag but D3D's own (0x3F1), a refresh of 0, 50 or 60.
- * Of several, the one whose PROGRESSIVE and 10X11PIXELASPECTRATIO flags fit
- * the AV mode (0: none). Hitman Blood Money at 480p (0x150: widescreen,
- * progressive, 10x11), Hitman 2 on a standard-definition output (0x130, the
- * mode's WSS set), Vice City (0x20, no WSS). */
-static bool present_params(const uint8_t *p)
-{
-    const uint32_t w = nc_rd32(p), h = nc_rd32(p + 4), fmt = nc_rd32(p + 8), count = nc_rd32(p + 12);
-    const uint32_t windowed = nc_rd32(p + 28), autods = nc_rd32(p + 32), flags = nc_rd32(p + 40);
-    const uint32_t hz = nc_rd32(p + 44);
-    return (w == 640 || w == 720 || w == 1280 || w == 1920) && (h == 480 || h == 576 || h == 720 || h == 1080) &&
-           fmt && fmt < 0x80 && count <= 3 && windowed <= 1 && autods <= 1 && !(flags & ~0x3F1u) &&
-           (hz == 0 || hz == 50 || hz == 60);
-}
+ * A standard-definition AV mode carries it (bit 28, the WSS signal the TV
+ * takes its shape from), which D3D sets from the flag; a 480p or HD mode is
+ * the same for both shapes (the XDK's mode table: AV_MODE_640x480_TO_480P
+ * with and without AV_FLAGS_WIDESCREEN), and D3D sets the mode from no frame
+ * that still holds the parameters. A title keeps them for its Reset (a global
+ * in its data, or on its heap): the structure is found by its look
+ * (present_params.h), on the frames above the call or in RAM. Of several in
+ * RAM, a sure one before one that only starts the same, then the one whose
+ * PROGRESSIVE and 10X11PIXELASPECTRATIO flags fit the AV mode (0: none).
+ * Hitman Blood Money at 480p (0x150: widescreen, progressive, 10x11), Hitman
+ * 2 on a standard-definition output (0x130, the mode's WSS set), Vice City
+ * (0x20, no WSS). */
 
-/* ... or on the frames above the call (their first 4 KiB: the structure, or a
+/* On the frames above the call (their first 4 KiB: the structure, or a
  * pointer to it), as D3D sets the mode from a title's CreateDevice or Reset
- * with the parameters a local (XIII: 0x101) */
-static uint32_t stack_present_flags(NcKernel *k, NcFrame *f)
+ * with the parameters a local (XIII: 0x101). */
+static enum NcPresentLook stack_present_flags(NcKernel *k, NcFrame *f, uint32_t *flags)
 {
+    enum NcPresentLook best = NC_PP_NO;
     const uint32_t esp = nc_frame_gpr(f, NC_ESP);
     for (uint32_t i = 0; i < 1024; i++) {
         const uint32_t s = esp + 4 * i;
@@ -1117,48 +1141,87 @@ static uint32_t stack_present_flags(NcKernel *k, NcFrame *f)
         for (int j = 0; j < 2; j++) {
             const uint32_t at = j ? s : v;
             const uint32_t pa = (at & 3) ? UINT32_MAX : nc_vm_phys(k->vm, at);
-            if (pa != UINT32_MAX && nc_vm_phys(k->vm, at + 0x30) == pa + 0x30 && present_params(k->vm->ram + pa)) {
-                return nc_rd32(k->vm->ram + pa + 40);
+            if (pa == UINT32_MAX || nc_vm_phys(k->vm, at + 0x30) != pa + 0x30) {
+                continue;
+            }
+            const enum NcPresentLook look = nc_present_look(k->vm->ram + pa);
+            if (look > best) {
+                best = look;
+                *flags = nc_rd32(k->vm->ram + pa + 40);
+            }
+            if (best == NC_PP_SURE) {
+                return best;
             }
         }
     }
-    return UINT32_MAX;
+    return best;
 }
 
-void nc_kernel_av_title_scan(NcKernel *k, NcFrame *f)
+static enum NcPresentLook ram_present_flags(NcKernel *k, uint32_t mode, uint32_t *flags)
 {
-    const uint32_t sf = f ? stack_present_flags(k, f) : UINT32_MAX;
-    if (sf != UINT32_MAX) {
-        nc_dev_nv2a_av_title_set(sf & 0x10u ? 2 : 1);
-        nc_log("xbased-native", "av: the title's presentation flags %08x (its call): %s", sf,
-               sf & 0x10u ? "16:9" : "4:3");
-        return;
-    }
     const uint8_t *ram = k->vm->ram;
-    const uint32_t m = nc_dev_nv2a_av_mode(), reg = (m >> 16) & 0xFFu;
-    const bool hd = (m & 0x80000000u) != 0, fpar = reg >= 0x0F && reg <= 0x12;
-    uint32_t best = UINT32_MAX;
+    const uint32_t reg = (mode >> 16) & 0xFFu;
+    const bool hd = (mode & 0x80000000u) != 0, fpar = reg >= 0x0F && reg <= 0x12;
+    enum NcPresentLook best = NC_PP_NO;
     int best_score = -1;
     for (uint32_t pa = 0; pa + 0x34 <= k->vm->ram_size; pa += 4) {
         const uint32_t w = nc_rd32(ram + pa);
-        if ((w != 640 && w != 720 && w != 1280 && w != 1920) || !present_params(ram + pa)) {
+        if (w != 640 && w != 720 && w != 1280 && w != 1920) {
+            continue;
+        }
+        const enum NcPresentLook look = nc_present_look(ram + pa);
+        if (look == NC_PP_NO || look < best) {
             continue;
         }
         const uint32_t fl = nc_rd32(ram + pa + 40);
-        const int score = !m ? 0 : (hd == ((fl & 0x40u) != 0)) * 2 + (fpar == ((fl & 0x100u) != 0));
-        if (score > best_score) {
+        const int score = !mode ? 0 : (hd == ((fl & 0x40u) != 0)) * 2 + (fpar == ((fl & 0x100u) != 0));
+        if (look > best || score > best_score) {
+            best = look;
             best_score = score;
-            best = fl;
+            *flags = fl;
         }
     }
-    if (best == UINT32_MAX) {
-        /* (the shape the title gave at an earlier mode stays: XIII and Conker
-         * set the mode again later with no parameters left in reach) */
-        nc_log("xbased-native", "av: the title's presentation parameters not found");
-    } else {
-        nc_dev_nv2a_av_title_set(best & 0x10u ? 2 : 1);
-        nc_log("xbased-native", "av: the title's presentation flags %08x: %s", best, best & 0x10u ? "16:9" : "4:3");
+    return best;
+}
+
+/* At a mode set (f: the call's frame), or as a state is loaded (NULL). */
+void nc_kernel_av_title_scan(NcKernel *k, NcFrame *f)
+{
+    const uint32_t m = nc_dev_nv2a_av_mode();
+    if (m && !(m & 0x80000000u)) {
+        const bool wide = (m & 0x10000000u) != 0;
+        nc_dev_nv2a_av_title_set(wide ? 2 : 1);
+        nc_log("xbased-native", "av: the title's shape, by its mode's signal: %s", wide ? "16:9" : "4:3");
+        return;
     }
+    uint32_t sf = 0, rf = 0;
+    const enum NcPresentLook s = f ? stack_present_flags(k, f, &sf) : NC_PP_NO;
+    const enum NcPresentLook r = s == NC_PP_SURE ? NC_PP_NO : ram_present_flags(k, m, &rf);
+    if (s != NC_PP_SURE && r != NC_PP_SURE) {
+        /* No sure one: the shape the title gave at an earlier mode stays
+         * (XIII and Conker set the mode again later with no parameters left
+         * in reach), or, for a state that has none, the one it had when last
+         * seen. One that only looks like the parameters comes last. */
+        if (nc_dev_nv2a_av_title()) {
+            nc_log("xbased-native", "av: the title's presentation parameters not found: its shape stays");
+            return;
+        }
+        const uint32_t seen = f ? 0 : nc_dev_nv2a_av_title_remembered();
+        if (seen) {
+            nc_dev_nv2a_av_title_set(seen);
+            nc_log("xbased-native", "av: the title's shape as last seen: %s", seen == 2 ? "16:9" : "4:3");
+            return;
+        }
+        if (s == NC_PP_NO && r == NC_PP_NO) {
+            nc_log("xbased-native", "av: the title's presentation parameters not found");
+            return;
+        }
+    }
+    const bool call = s == NC_PP_SURE || (r != NC_PP_SURE && s != NC_PP_NO);
+    const uint32_t fl = call ? sf : rf;
+    nc_dev_nv2a_av_title_set(fl & 0x10u ? 2 : 1);
+    nc_log("xbased-native", "av: the title's presentation flags %08x%s%s: %s", fl, call ? " (its call)" : "",
+           s == NC_PP_SURE || r == NC_PP_SURE ? "" : " (not sure)", fl & 0x10u ? "16:9" : "4:3");
 }
 
 /* AvSetDisplayMode(RegisterBase, Step, Mode, Format, Pitch, FrameBuffer) */
@@ -1286,6 +1349,23 @@ bool nc_kernel_launch_xbe(const uint8_t page[NC_LAUNCH_PAGE], char *out, size_t 
     return m > dev + 1;
 }
 
+/* The console's kernel makes D: of the launch path up to its ';' before the
+ * title starts, whose own D: (the disc's root, XAPI's start code) then finds the
+ * name taken. A disc with several games starts each of them so in its own folder
+ * ("\Device\CdRom0\TW;default.xbe"): with D: the disc's root they found none of
+ * their files, and stopped at a black screen or an error (#472, #885). */
+bool nc_kernel_launch_dir(const uint8_t page[NC_LAUNCH_PAGE], char *out, size_t n)
+{
+    char xbe[LAUNCH_PATH_LEN];
+    const char *p = (const char *)page + LAUNCH_PATH_OFF, *end = memchr(p, ';', LAUNCH_PATH_LEN);
+    if (!end || (size_t)(end - p) >= n || !nc_kernel_launch_xbe(page, xbe, sizeof(xbe))) {
+        return false;
+    }
+    memcpy(out, p, (size_t)(end - p));
+    out[end - p] = 0;
+    return true;
+}
+
 /* LaunchDataType LDT_LAUNCH_DASHBOARD: LaunchData (+0x400) is LD_LAUNCH_DASHBOARD
  * { dwReason, dwContext, dwParameter1, dwParameter2 }; reason 0 is the main menu. */
 #define LDT_LAUNCH_DASHBOARD 1
@@ -1338,13 +1418,18 @@ static bool back_to_dashboard(NcKernel *k, uint8_t *page, char *xbe, size_t n)
  * from one of its games, reads Z:\mat3savesoft.dat (not there on a first
  * boot) and copies from a null pointer: an unhandled access violation on its
  * Loading screen (#476; xemu, on the console's kernel, hangs there now and
- * then). For them a boot from the disc gets the dashboard's page
- * (LDT_FROM_DASHBOARD, context 0), which they take as the plain boot it is. */
+ * then). Ed, Edd n Eddy: The Mis-Edventures takes it for a demo disc's
+ * launcher starting it, a 0 too: it looks for its files in the folder that
+ * launcher would have named ("engine.ini", no drive), finds none and leaves
+ * for the dashboard (#539). For them a boot from the disc gets the
+ * dashboard's page (LDT_FROM_DASHBOARD, context 0), which they take as the
+ * plain boot it is. */
 #define LDT_FROM_DASHBOARD 2
 
 static bool title_disc_boot_page(uint32_t title_id)
 {
-    return title_id == 0x4D57002Du;     /* Midway Arcade Treasures 3 */
+    return title_id == 0x4D57002Du      /* Midway Arcade Treasures 3 */
+        || title_id == 0x4D570032u;     /* Ed, Edd n Eddy: The Mis-Edventures */
 }
 
 void nc_kernel_disc_boot_page(NcKernel *k)
@@ -1681,6 +1766,16 @@ static uint32_t data_va(NcKernel *k, const char *name)
     return 0;
 }
 
+/* n bytes (whole words) of the certificate, zeros where it isn't in the
+ * headers that were loaded (an early one is shorter). */
+static void cert_read(NcKernel *k, uint32_t va, void *out, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i += 4) {
+        const uint32_t w = nc_vm_phys(k->vm, va + i + 3) != UINT32_MAX ? nc_vm_rd32(k->vm, va + i) : 0;
+        memcpy((uint8_t *)out + i, &w, 4);
+    }
+}
+
 void nc_kernel_title_loaded(NcKernel *k, const NcDisc *disc, const NcDiscFile *xbe, int xbe_fd, uint32_t xbe_base,
                             uint32_t image_size)
 {
@@ -1709,10 +1804,7 @@ void nc_kernel_title_loaded(NcKernel *k, const NcDisc *disc, const NcDiscFile *x
     const uint32_t lan_va = data_va(k, "XboxLANKey");
     if (lan_va && cert_ok && nc_vm_phys(k->vm, cert + 0xBF) != UINT32_MAX) {
         uint8_t lan[16], d[20];
-        for (unsigned i = 0; i < sizeof(lan); i += 4) {
-            const uint32_t w = nc_vm_rd32(k->vm, cert + 0xB0 + i);
-            memcpy(lan + i, &w, 4);
-        }
+        cert_read(k, cert + 0xB0, lan, sizeof(lan));
         mid_hmac(k_cert_key, lan, sizeof(lan), d);
         memcpy(nc_vm_host(k->vm, lan_va), d, 16);
     }
@@ -1730,8 +1822,9 @@ void nc_kernel_title_loaded(NcKernel *k, const NcDisc *disc, const NcDiscFile *x
     }
     /* An XBE on the hard disk: D: is the folder it was launched from, as the
      * launch path's directory part becomes D: on the Xbox (the dashboard's:
-     * C:'s root). A disc's stays the disc's root, and so does a title
-     * update's (E:\TDATA\<title>\$u, booted for the disc's XBE). */
+     * C:'s root; a relaunch's launch page tells it, core.c). A disc's stays
+     * the disc's root, and so does a title update's (E:\TDATA\<title>\$u,
+     * booted for the disc's XBE). */
     if (xbe_fd >= 0 && !strstr(path, "\\$u\\")) {
         char dir[sizeof(k->image_path)];
         snprintf(dir, sizeof(dir), "%s", path);
@@ -1742,6 +1835,18 @@ void nc_kernel_title_loaded(NcKernel *k, const NcDisc *disc, const NcDiscFile *x
         }
     }
     nc_kernel_set_hd_key(k);
+
+    /* its saves of another console: the certificate's signature key at 0xC0
+     * and the alternate titles' IDs at 0x5C and keys at 0xD0 */
+    const uint32_t hd_va = data_va(k, "XboxHDKey");
+    if (hd_va && cert_ok) {
+        uint32_t alt_ids[16];
+        uint8_t sig_key[16], alt_keys[16][16];
+        cert_read(k, cert + 0xC0, sig_key, sizeof(sig_key));
+        cert_read(k, cert + 0x5C, alt_ids, sizeof(alt_ids));
+        cert_read(k, cert + 0xD0, alt_keys, sizeof(alt_keys));
+        nc_save_sig_title(nc_io_hdd_root(), k->title_id, sig_key, alt_ids, alt_keys, nc_vm_host(k->vm, hd_va));
+    }
 }
 
 static uint8_t g_cert_key[16];

@@ -273,6 +273,38 @@ static uint32_t contig_slack_give_back(NcKernel *k, uint32_t want)
     return given;
 }
 
+/* want bytes of RAM free, the pages only the emulation spends given back for
+ * them when they make up what's missing: the pool's empty chunks, the slack
+ * over aligned blocks (contig_slack_give_back), then the pages over the
+ * threads' stacks (ps.c nc_ps_over_give_back). Crimson Skies commits 20 KiB
+ * after a mission's review with 12 free (more over its threads' stacks):
+ * refused, its allocator wrote to 0 and the game stopped on that screen
+ * (#578). NFL 2K3 leaves its kernel 44 KiB, and DirectSound asks the pool
+ * for 64: refused, a null pointer read at boot, with 448 KiB over 28
+ * threads' stacks (#507). Only then: a title sizing its heap by failures
+ * (64 MiB, then half...) would take them for requests refused anyway, the
+ * pool's to its heap and the reads past a stack's top they're there for
+ * (#316) faulting. */
+bool nc_mm_make_room(NcKernel *k, uint32_t want)
+{
+    const uint32_t free0 = nc_vm_free_bytes(k->vm);
+    if (want <= free0) {
+        return true;
+    }
+    if ((uint64_t)free0 + nc_pool_spare_bytes(k) + contig_slack_bytes() + nc_ps_over_bytes(k) < want) {
+        return false;
+    }
+    nc_pool_give_back(k);
+    if (want > nc_vm_free_bytes(k->vm)) {
+        contig_slack_give_back(k, want - nc_vm_free_bytes(k->vm));
+    }
+    const uint32_t free1 = nc_vm_free_bytes(k->vm);
+    if (want > free1) {
+        nc_ps_over_give_back(k, want - free1);
+    }
+    return want <= nc_vm_free_bytes(k->vm);
+}
+
 /* All of it or none: a commit that runs out of physical memory gives back the
  * pages it got. BloodRayne 2 asks for 64 MiB, then half of it, and so on until
  * one fits: the first one's 54 MiB stayed committed, every smaller one failed
@@ -283,32 +315,8 @@ static bool commit(NcKernel *k, uint32_t va, uint32_t size, bool zero)
     for (uint32_t p = va; p < va + size; p += NC_PAGE) {
         want += nc_vm_phys(k->vm, p) == UINT32_MAX ? NC_PAGE : 0;
     }
-    if (want > nc_vm_free_bytes(k->vm)) {
-        /* the pages only the emulation spends, when they make up what's
-         * missing: the pool's empty chunks, the slack over aligned blocks
-         * (contig_slack_give_back), then the pages over the threads' stacks
-         * (ps.c nc_ps_over_give_back). Crimson Skies commits 20 KiB
-         * after a mission's review with 12 free (more over its threads'
-         * stacks): refused, its allocator wrote to 0 and the game stopped on
-         * that screen (#578). Only then: a title sizing its heap by failures
-         * (64 MiB, then half...) would take them for commits refused anyway,
-         * the pool's to its heap and the reads past a stack's top they're
-         * there for (#316) faulting. */
-        const uint32_t free0 = nc_vm_free_bytes(k->vm);
-        if ((uint64_t)free0 + nc_pool_spare_bytes(k) + contig_slack_bytes() + nc_ps_over_bytes(k) < want) {
-            return false;
-        }
-        nc_pool_give_back(k);
-        if (want > nc_vm_free_bytes(k->vm)) {
-            contig_slack_give_back(k, want - nc_vm_free_bytes(k->vm));
-        }
-        const uint32_t free1 = nc_vm_free_bytes(k->vm);
-        if (want > free1) {
-            nc_ps_over_give_back(k, want - free1);
-        }
-        if (want > nc_vm_free_bytes(k->vm)) {
-            return false;
-        }
+    if (!nc_mm_make_room(k, want)) {
+        return false;
     }
     struct { uint32_t va, len; } *got = NULL;
     unsigned ngot = 0, cap = 0;
@@ -324,7 +332,7 @@ static bool commit(NcKernel *k, uint32_t va, uint32_t size, bool zero)
         }
         /* Largest contiguous physical piece we can get for this run. */
         uint32_t piece = run, pa = UINT32_MAX;
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
         if (g_nc_grp > 1) {
             /* (host pages larger than the guest's: placed to keep them whole, vm.c) */
             pa = nc_vm_alloc_phys_va(k->vm, p, run, &piece);
@@ -736,6 +744,12 @@ static void log_phys_map(NcKernel *k)
     nc_log("xbased-native", "%s", line);
 }
 
+void nc_mm_log_use(NcKernel *k, const char *why)
+{
+    log_phys_map(k);
+    log_holders(k, why);
+}
+
 /* The last title's RAM after a quick reboot (a relaunch into another XBE).
  * The console keeps RAM as it is over one, and a contiguous block isn't
  * cleared: it holds what the last title left there. Test Drive's race
@@ -1074,6 +1088,7 @@ static void contig_free(NcKernel *k, uint32_t va, uint32_t ra)
 {
     Contig *c = contig_at(va);
     if (c) {
+        nc_mm_keep_drop(va);            /* freed, its pages are kept no more */
         code_gone(k, va, c->size + c->slack);
         /* a block in the slack of the one below it: its pages back in that
          * slack (still claimed, slack_window), else free */
@@ -1244,7 +1259,16 @@ static uint64_t MmNothing(NcKernel *k, NcFrame *f, const uint32_t *a)
  * afresh for the next XBE: at the reboot the kept ranges are copied out (the
  * HLE GPU's images over them written back first) and handed to the next
  * boot (g_kept_hand), which puts them back, allocated, before the title
- * loads: where they were, but for the saved display (kept_low). */
+ * loads: where they were, but for the saved display (kept_low).
+ *
+ * A block that is freed is kept no more (contig_free): the console's mark is
+ * a bit in the page's own entry, which the free list writes over. A title
+ * that leaves by itself calls PersistDisplay and then XLaunchNewImage, which
+ * calls it again: the first block freed, a second one kept. Where that one
+ * got another place, the first one's mark went on, and its 1204 KiB came
+ * back allocated at every relaunch from then on, no one's: Splinter Cell
+ * Pandora Tomorrow, played on from level to level, ran out of RAM in
+ * Jerusalem (#631). */
 #define MAX_KEPT   8
 
 typedef struct KeptRange {

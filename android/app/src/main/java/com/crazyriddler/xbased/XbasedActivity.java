@@ -1,6 +1,7 @@
 package com.crazyriddler.xbased;
 
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -58,7 +59,9 @@ public class XbasedActivity extends SDLActivity {
         /* started straight from Recents after an update: XbasedSetup's copy
          * here (the new version's mods and cheats) */
         XbasedSetup.copyAssets(this);
-        /* the display's mode before SDL's surface reads its rate */
+        /* the way the screen is held and the display's mode, before SDL's
+         * surface and its reading of the rate */
+        setOrientationBis(0, 0, false, "");
         displayPrefs();
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -103,6 +106,40 @@ public class XbasedActivity extends SDLActivity {
             multicast.release();
         }
         super.onDestroy();
+    }
+
+    /** SDL's, at its window's start too: always sideways, as the setting
+     *  android.orientation says (xbased.ini's) */
+    @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        turnScreen(XbasedPaths.setting(this, "android.orientation", "auto"));
+    }
+
+    private String mWay = "";
+
+    /** native (dash_settings.c), when the setting changes: auto (either way
+     *  up, turned with the phone while its auto-rotate is on), landscape or
+     *  reversed (always that way up, #915) */
+    public boolean turnScreen(String way) {
+        final boolean back = "reversed".equals(mWay) && "auto".equals(way);
+        mWay = way;
+        ask(back);
+        if (back) {
+            /* with its auto-rotate off a phone leaves the screen as it is,
+             * either way up being landscape to it: the usual way first */
+            getWindow().getDecorView().postDelayed(() -> ask(false), 1000);
+        }
+        return true;
+    }
+
+    private void ask(boolean usual) {
+        try {
+            setRequestedOrientation("reversed".equals(mWay) ? ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                    : usual || "landscape".equals(mWay) ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    : ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE);
+        } catch (RuntimeException e) {
+            /* (as the phone has it) */
+        }
     }
 
     /** Before SDL reads the display (its refresh, for the frames' pace): the
@@ -383,8 +420,8 @@ public class XbasedActivity extends SDLActivity {
     }
 
     /** native (dash_browse.c): the SD cards and USB drives mounted, a line each with its
-     *  folder, its name and xbased's own folder on it, tabs between (most phones don't let
-     *  /storage be listed) */
+     *  folder (none: it can't be opened), its name and xbased's own folder on it, tabs between
+     *  (most phones don't let /storage be listed), then what Android told of it, for the log */
     public String xbasedVolumes() {
         final StringBuilder sb = new StringBuilder();
         try {
@@ -392,7 +429,13 @@ public class XbasedActivity extends SDLActivity {
             final File[] own = getExternalFilesDirs(null);
             for (StorageVolume v : sm.getStorageVolumes()) {
                 final String st = v.getState();
-                if (v.isPrimary() || !(Environment.MEDIA_MOUNTED.equals(st) || Environment.MEDIA_MOUNTED_READ_ONLY.equals(st))) {
+                if (v.isPrimary()) {
+                    continue;
+                }
+                final String told = " (" + st + ", id " + v.getUuid() + (XbasedPaths.allFiles(this) ? "" : ", no access to all files")
+                    + (XbasedPaths.usbOpen() ? "" : ", USB drives not open to this process") + ")";
+                if (!(Environment.MEDIA_MOUNTED.equals(st) || Environment.MEDIA_MOUNTED_READ_ONLY.equals(st))) {
+                    sb.append('\t').append(v.getDescription(this)).append("\t\t").append(told).append('\n');
                     continue;
                 }
                 String dir = Build.VERSION.SDK_INT >= 30 && v.getDirectory() != null ? v.getDirectory().getAbsolutePath() : null;
@@ -415,9 +458,8 @@ public class XbasedActivity extends SDLActivity {
                         dir = usb.getPath();
                     }
                 }
-                if (dir != null) {
-                    sb.append(dir).append('\t').append(v.getDescription(this)).append('\t').append(mine).append('\n');
-                }
+                sb.append(dir != null ? dir : "").append('\t').append(v.getDescription(this)).append('\t').append(mine)
+                    .append('\t').append(told).append('\n');
             }
         } catch (RuntimeException e) {
             /* (none told: /storage's listing is still tried) */
@@ -514,5 +556,11 @@ public class XbasedActivity extends SDLActivity {
     /** native: xbased closes; this process ends right after */
     public void exitApp() {
         onUi(this::finishAndRemoveTask);
+    }
+
+    /** native: xbased closes and starts again, at its menu; this process ends right after */
+    public void restartApp() {
+        onUi(() -> startActivity(new Intent(this, XbasedSetup.class)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK)));
     }
 }

@@ -30,6 +30,8 @@
 #include "native/app/ui/dash.h"
 #include "native/app/ui/i18n.h"
 #include "native/app/ui/input_map.h"
+#include "native/app/ui/rawpad.h"
+#include "native/app/ui/library.h"
 #include "native/app/ui/pointer.h"
 #include "native/app/ui/ui.h"
 #include "hw/xbox/hle/calib.h"
@@ -43,6 +45,7 @@
 #include "native/app/win_aslr.h"
 #include "native/core/nbd_image.h"
 #include "native/core/gdox_image.h"
+#include "native/core/memfs.h"
 #include "native/core/ram_image.h"
 #include "native/net/net.h"
 #include "native/core/fold_image.h"
@@ -96,6 +99,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <ctype.h>
 #include <string.h>
@@ -103,10 +107,15 @@
 #include "native/core/props.h"
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include "native/app/mac/mac_box.h"
+#include "native/app/mac/og_pad.h"
+#endif
 #include "native/app/desk.h"   /* windows.h, or its few calls over POSIX */
 #ifdef _WIN32
 #include <shellapi.h>
 #endif
+#include "native/net/share.h"
 
 /* native/dev/apu/out.c */
 #ifdef __ANDROID__
@@ -145,7 +154,8 @@ static int g_drive_fd = -1;
 #ifndef XBASED_UWP
 static bool g_loadram;          /* the game's image read into memory before it boots (#696) */
 #endif
-static char g_drive_title[128];     /* its game's (the window's title) */
+static char g_game_name[128];       /* the game's name, as the library shows it */
+static char g_disc_name[128];       /* ... and as its disc gives it */
 static SDL_AtomicInt g_core_state; /* 0 booting, 1 running, -1 failed or stopped */
 static HleWindow g_nw;
 static char g_exe_dir[MAX_PATH];
@@ -184,6 +194,23 @@ static void exe_dir(void)
 #endif
     snprintf(g_data_dir, sizeof(g_data_dir), "%s", cfg_data_dir());
     cfg_room_dir();
+}
+
+/* the network folders' logins (net/share.h): beside the settings; on
+ * Android, where any app with the access to all files reads those, in the
+ * app's own storage */
+static void net_logins(void)
+{
+#ifdef NC_HAVE_SMB
+    char p[MAX_PATH + 32];
+#ifdef __ANDROID__
+    const char *own = SDL_GetAndroidInternalStoragePath();
+    snprintf(p, sizeof(p), "%s/network_logins", own ? own : g_data_dir);
+#else
+    snprintf(p, sizeof(p), "%snetwork_logins", g_data_dir);
+#endif
+    nc_share_logins(p);
+#endif
 }
 
 static void add_arg(const char *a)
@@ -333,12 +360,14 @@ static void game_options(const char *disc)
     }
     snprintf(g_key, sizeof(g_key), "%s", g.key);
     g_title_id = g.title_id;
-    if (g_real_drive) {
-        snprintf(g_drive_title, sizeof(g_drive_title), "%s", g.title);
-    }
+    snprintf(g_disc_name, sizeof(g_disc_name), "%s", g.title);
+    lib_name_for(&g, g_game_name, sizeof(g_game_name));
     Config global;
     snprintf(path, sizeof(path), "%s", cfg_global_path());
     cfg_load(&global, path);
+    if (cfg_int(&c, "shaders.reset", 0) < 7) {
+        im_keys_migrate(&c, &global);   /* (not opened in the dashboard since) */
+    }
     im_resolve(&g_map, &global, &c);
 #ifdef __ANDROID__
     touch_reload(&global);
@@ -394,13 +423,36 @@ static void game_options(const char *disc)
     }
 }
 
+/* The folders versions before 1.4.10 had the cache drives in (hundreds of
+ * megabytes), gone: they're in memory now, and what's kept in one file. */
+static int SDLCALL old_cache(void *hdd)
+{
+    const int n = cfg_old_game_cache(hdd);
+    if (n > 0) {
+        nc_log("xbased-app", "the cache drives' old files on the disk removed: %d", n);
+    }
+    SDL_free(hdd);
+    return 0;
+}
+
 static void make_hdd(const char *root)
 {
     char p[1024];
     mkdir(root, 0775);
-    for (int i = 0; i <= 5; i++) {
+    for (int i = 0; i <= 2; i++) {
         snprintf(p, sizeof(p), "%s/Partition%d", root, i);
         mkdir(p, 0775);
+    }
+    static bool s_old;
+    if (!s_old && nc_mem_path(nc_io_part_root(3))) {
+        s_old = true;
+        char *hdd = SDL_strdup(root);
+        SDL_Thread *t = hdd ? SDL_CreateThread(old_cache, "old cache", hdd) : NULL;
+        if (t) {
+            SDL_DetachThread(t);
+        } else {
+            SDL_free(hdd);
+        }
     }
 }
 
@@ -867,6 +919,34 @@ static bool SDLCALL gv_lifecycle(void *data, SDL_Event *e)
 static bool g_uwp_closed;       /* the console closes the app: nothing opened after the game */
 #endif
 
+static bool g_again;    /* xbased starts again as it closes (gpu_lost_exit) */
+
+/* What the last game left on its cache drives, on the disk before the
+ * process ends: once for a title that comes back to it (Halo's 700 MB, a
+ * second or two; ten times that on a slow drive), next to nothing after. The
+ * window goes first, and the wait has a limit: without the rest of it the
+ * game copies its files again next time. Another xbased started meanwhile
+ * isn't kept waiting. */
+static void drives_wait(void)
+{
+#ifdef XBASED_SOLE_APP
+    const uint64_t most = 5000;
+#else
+    const uint64_t most = 30000;
+#endif
+    const uint64_t t0 = SDL_GetTicks();
+    bool shown = SDL_IsMainThread();
+    while (!nc_io_cache_drives_wait(100) && SDL_GetTicks() - t0 < most && !xs_raise_asked()) {
+        int n = 0;
+        SDL_Window **w = shown ? SDL_GetWindows(&n) : NULL;
+        for (int i = 0; w && i < n; i++) {
+            SDL_HideWindow(w[i]);
+        }
+        SDL_free(w);
+        shown = false;
+    }
+}
+
 /* xbased closes: the shaders built since their last write written, then
  * the process ends at once. On Windows ExitProcess would first run every
  * DLL's detach (the GPU driver's, the gamepads', the audio's) with the
@@ -879,19 +959,58 @@ static _Noreturn void app_exit(int code)
     gpu_early_wait();
 #endif
     nc_hle_save_caches();
+    nc_io_closes_wait(3000);    /* the last game's files, on the disk */
+    if (!code && !g_again) {
+        drives_wait();
+    }
 #ifdef XBASED_UWP
     gv_run_state("closed");
     dash_save_wait();       /* the settings the in-game menu saved: written */
 #endif
+#ifdef __APPLE__
+    og_pad_stop();
+#endif
     xs_wl_settle();
     fflush(NULL);
 #ifdef XBASED_SOLE_APP
-    uwp_exit();
+    if (!g_again || !uwp_restart()) {
+        uwp_exit();
+    }
+#else
+    if (g_again) {
+        /* (it waits for this one's lock on the data folder: win_session.h) */
+        const char *image = SDL_getenv("APPIMAGE");
+        char exe[MAX_PATH] = "";
+        GetModuleFileNameA(NULL, exe, sizeof(exe));
+        const char *args[] = {image && *image ? image : exe, NULL};
+        SDL_DestroyProcess(SDL_CreateProcess(args, false));     /* (it runs on) */
+    }
 #endif
 #ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), (UINT)code);
 #endif
     _exit(code);
+}
+
+/* The GPU's device lost (its driver updated or started again by the system,
+ * the console's screen changing its mode): for good in this process, and
+ * nothing more is drawn (host_native.c). xbased closes and starts again, at
+ * its library. Lost within a minute of the start it only closes: a driver
+ * that fails at once would start it for ever. */
+static bool gpu_lost_again(void)
+{
+    static int again = -1;
+    if (again < 0) {
+        again = SDL_GetTicks() >= 60000;
+    }
+    return again;
+}
+
+static _Noreturn void gpu_lost_exit(void)
+{
+    g_again = gpu_lost_again();
+    nc_log("xbased-app", "the GPU's device was lost: xbased closes%s", g_again ? " and starts again" : "");
+    app_exit(0);
 }
 
 static void fatal_box(const char *title, const char *msg)
@@ -936,7 +1055,8 @@ static void *core_thread(void *arg)
     (void)arg;
     nc_win_thread_name("vcpu");
     nc_win_thread_priority(1);
-#if defined(__aarch64__)
+    nc_disc_run_thread();
+#if defined(__aarch64__) && !defined(_WIN32)
     nc_win_thread_fastest();    /* (big.LITTLE: off the slowest cores, with every thread it starts) */
 #endif
     if (!nc_core_boot(&g_core, g_disc_fd)) {
@@ -1087,7 +1207,7 @@ static void wheels_changed(void)
 
 static void pad_added(SDL_JoystickID id)
 {
-    if (wh_is_wheel(id)) {
+    if (wh_is_wheel(id) || rp_waits(id)) {
         return;     /* a wheel SDL has a gamepad mapping for: read as a wheel (wheels_changed) */
     }
     for (unsigned i = 0; i < 4; i++) {
@@ -1107,70 +1227,13 @@ static void pad_added(SDL_JoystickID id)
     }
 }
 
-/* A joystick SDL has no gamepad mapping for (the generic DirectInput pads):
- * the usual layout of those (buttons 0-3 the face buttons, 4-5 the
- * shoulders, 6-7 the triggers, 8-9 Back and Start, 10-11 the sticks'
- * clicks, the hat the d-pad, axes 0-1 and 2-3 the sticks), so it becomes a
- * gamepad. gamecontrollerdb.txt beside the executable, if there, has the
- * right one for many more. */
-/* Not a controller though it comes up as a joystick: a keyboard's or mouse's
- * extra interfaces (System Control, Consumer Control, a knob), touchpads,
- * pen tablets; or a device with too few buttons for a pad. Given the generic
- * layout, a Keychron keyboard's System Control took player 2, its resting
- * axis held a direction, and the Tony Hawk games, which read every port,
- * turned their menus by themselves (#581). */
-static bool not_a_controller(SDL_JoystickID id, const char *name)
-{
-    static const char *const words[] = {"keyboard", "mouse", "system control", "consumer control",
-                                        "touchpad", "trackpad", "wacom", "stylus"};
-    char low[128];
-    size_t n = 0;
-    for (; name && name[n] && n + 1 < sizeof(low); n++) {
-        low[n] = (char)tolower((unsigned char)name[n]);
-    }
-    low[n] = 0;
-    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
-        if (strstr(low, words[i])) {
-            return true;
-        }
-    }
-    SDL_Joystick *j = SDL_OpenJoystick(id);
-    if (!j) {
-        return true;
-    }
-    const int buttons = SDL_GetNumJoystickButtons(j);
-    const int axes = SDL_GetNumJoystickAxes(j);
-    const int hats = SDL_GetNumJoystickHats(j);
-    SDL_CloseJoystick(j);
-    /* (a dance mat or an arcade panel: its directions buttons too, 8 and more) */
-    return buttons < 4 || (axes < 2 && hats < 1 && buttons < 8);
-}
-
 static void joystick_added(SDL_JoystickID id)
 {
     if (wh_is_wheel(id)) {
         wheels_changed();   /* a wheel: read raw, never the generic gamepad layout (#556) */
         return;
     }
-    if (SDL_IsGamepad(id)) {
-        return;
-    }
-    char guid[64];
-    SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof(guid));
-    const char *name = SDL_GetJoystickNameForID(id);
-    if (not_a_controller(id, name)) {
-        nc_log("xbased-app", "joystick \"%s\" (%s) left out: not a controller", name ? name : "?", guid);
-        return;
-    }
-    char map[512];
-    snprintf(map, sizeof(map),
-             "%s,%s,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,"
-             "back:b8,start:b9,leftstick:b10,rightstick:b11,dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,"
-             "leftx:a0,lefty:a1,rightx:a2,righty:a3,",
-             guid, name ? name : "Joystick");
-    nc_log("xbased-app", "joystick without a gamepad mapping: \"%s\" (%s); the generic layout given", name ? name : "?",
-           guid);
-    SDL_AddGamepadMapping(map); /* a gamepad now: SDL_EVENT_GAMEPAD_ADDED follows */
+    rp_look();              /* one without a gamepad mapping: a gamepad once it's used (rawpad.h) */
 }
 
 static void pad_removed(SDL_JoystickID id)
@@ -1209,6 +1272,7 @@ static void pads_resync(void)
     }
     SDL_free(ids);
     wh_sync();
+    rp_look();
     pads_changed();
 }
 
@@ -1403,34 +1467,40 @@ static struct {
 } g_dev_gun;
 #endif
 
-/* the pointer's spot on the whole frame, -1..1 each way (y down), past
- * that over the bars beside it: false none (not over the window) */
-static bool gun_mouse_xy(float *x, float *y)
+/* the pointer's spot on the whole frame, -1..1 each way (y down); *seen: over
+ * the part of it in sight, not the bars beside it nor what a crop or overscan
+ * hides. False none (not over the window) */
+static bool gun_mouse_xy(float *x, float *y, bool *seen)
 {
-    float w = 0, h = 0;
+    float w = 0, h = 0, top = 0;
     if (g_play_win) {
         int iw = 0, ih = 0;
         SDL_GetWindowSize(g_play_win, &iw, &ih);
+        top = (float)nc_win_top() / fmaxf(SDL_GetWindowPixelDensity(g_play_win), 0.1f);
         w = (float)iw;
-        h = (float)ih;
+        h = (float)ih - top;
     }
     if (g_gun.mx < 0 || w <= 0 || h <= 0) {
         return false;
     }
-    float r[4];
+    float r[4], s[4];
     hle_present_frame_rect(r);
+    hle_present_frame_sight(s);
     if (r[2] <= r[0] || r[3] <= r[1]) {
         return false;
     }
-    *x = ((g_gun.mx + 0.5f) / w * 2.0f - 1.0f - r[0]) / (r[2] - r[0]) * 2.0f - 1.0f;
-    *y = ((g_gun.my + 0.5f) / h * 2.0f - 1.0f - r[1]) / (r[3] - r[1]) * 2.0f - 1.0f;
+    const float wx = (g_gun.mx + 0.5f) / w * 2.0f - 1.0f, wy = (g_gun.my - top + 0.5f) / h * 2.0f - 1.0f;
+    *x = (wx - r[0]) / (r[2] - r[0]) * 2.0f - 1.0f;
+    *y = (wy - r[1]) / (r[3] - r[1]) * 2.0f - 1.0f;
+    *seen = wx >= s[0] && wx <= s[2] && wy >= s[1] && wy <= s[3] && fabsf(*x) <= 1.0f && fabsf(*y) <= 1.0f;
     return true;
 }
 
-/* ... on the frame: false off it */
+/* ... on what is seen of the frame: false off it */
 static bool gun_mouse_at(float *x, float *y)
 {
-    return gun_mouse_xy(x, y) && *x >= -1.0f && *x <= 1.0f && *y >= -1.0f && *y <= 1.0f;
+    bool seen;
+    return gun_mouse_xy(x, y, &seen) && seen;
 }
 
 /* No pointer while the mouse aims, its sight instead (the run's own
@@ -1610,10 +1680,11 @@ static bool gun_sights(bool draw)
         float x = g_gun.sx[p], y = g_gun.sy[p];
         bool off = g_gun.off[p];
         if (!g_gun.stick[p]) {
-            if (!g_gun.mouse || g_gun.mp != p || !gun_mouse_xy(&x, &y)) {
+            bool seen;
+            if (!g_gun.mouse || g_gun.mp != p || !gun_mouse_xy(&x, &y, &seen)) {
                 continue;
             }
-            off |= x < -1.0f || x > 1.0f || y < -1.0f || y > 1.0f;  /* (over the bars beside the frame) */
+            off |= !seen;   /* (over the bars beside the frame) */
         }
         any = true;
         if (!draw) {
@@ -2185,8 +2256,8 @@ static void screenshot_end(void)
 static bool g_fx = true;        /* ui.fx: the transitions */
 static UiTex *g_hold;           /* the picture the run before this one left (run_end) */
 /* where the window had it, and the part of it in sight (hle_present_frame_rect,
- * _clip): over the whole window a 4:3 game's came out stretched for a moment (#860) */
-static float g_hold_at[4], g_hold_clip[2], g_hold_next_at[4], g_hold_next_clip[2];
+ * _sight): over the whole window a 4:3 game's came out stretched for a moment (#860) */
+static float g_hold_at[4], g_hold_in[4], g_hold_next_at[4], g_hold_next_in[4];
 static int g_boot;              /* 0 before the first frame, 1 coming in, 2 done */
 static double g_boot_t0;
 static bool g_ov_up;            /* an overlay of the window loop's is set */
@@ -2206,15 +2277,41 @@ static void ov_present(void)
     }
 }
 
+/* The window's size now, in pixels: what is drawn in it goes under the rows
+ * a Mac's camera takes at the top of its screen, which full screen covers
+ * too (#887) */
+static void win_size(void)
+{
+    int pw = 0, ph = 0, top = 0;
+    if (!g_nw.sdl_window || !SDL_GetWindowSizeInPixels(g_nw.sdl_window, &pw, &ph) || pw <= 0 || ph <= 0) {
+        return;
+    }
+#ifdef XBASED_UWP
+    uwp_tv_size(&pw, &ph);
+#endif
+#ifdef __APPLE__
+    SDL_Rect r;
+    if ((SDL_GetWindowFlags(g_nw.sdl_window) & SDL_WINDOW_FULLSCREEN) && SDL_GetWindowSafeArea(g_nw.sdl_window, &r)) {
+        top = (int)ceilf((float)r.y * SDL_GetWindowPixelDensity(g_nw.sdl_window));
+    }
+#endif
+    const char *e = nc_devenv("XBASED_WINTOP");     /* debug: that many rows, on any system */
+    top = e ? atoi(e) : top;
+    top = top > 0 && top < ph / 2 ? top : 0;
+    g_nw.width = pw;
+    g_nw.height = ph - top;
+    g_nw.top = top;
+}
+
+int nc_win_top(void)
+{
+    return g_nw.top;
+}
+
 static void ov_size(int *w, int *h)
 {
-    /* the window's size now: the dashboard's own loop never sees the game
-     * loop's resize events, and a stale size stretched its picture */
-    int pw = 0, ph = 0;
-    if (g_nw.sdl_window && SDL_GetWindowSizeInPixels(g_nw.sdl_window, &pw, &ph) && pw > 0 && ph > 0) {
-        g_nw.width = pw;
-        g_nw.height = ph;
-    }
+    win_size();     /* (the dashboard's own loop never sees the game loop's resize events, and a
+                     * stale size stretched its picture) */
     *w = g_nw.width;
     *h = g_nw.height;
 }
@@ -2325,7 +2422,7 @@ static void fx_out(void)
     }
     const double t0 = ui_time();
     for (;;) {
-        const float k = g_fx ? (float)((ui_time() - t0) / 0.5) : 1.0f;
+        const float k = g_fx ? (float)((ui_time() - t0) / 0.25) : 1.0f;
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
         }
@@ -2405,7 +2502,7 @@ static void overlay_tick(void)
         /* the game's image read into memory before it boots (#696): how far */
         ui_begin();
         if (g_hold) {
-            ui_fill(g_hold, UI_WHITE);
+            ui_fill_at(g_hold, g_hold_at, g_hold_in, UI_WHITE);
             ui_rect(0, 0, ui_w(), ui_h(), (UiColor){0, 0, 0, 150});
         }
         const float w = 420, x = (ui_w() - w) / 2, y = ui_h() - 120;
@@ -2423,7 +2520,7 @@ static void overlay_tick(void)
         if (!shown && (g_hold || g_fx)) {
             ui_begin();
             if (g_hold) {
-                ui_fill_at(g_hold, g_hold_at, g_hold_clip[0], g_hold_clip[1], UI_WHITE);
+                ui_fill_at(g_hold, g_hold_at, g_hold_in, UI_WHITE);
                 /* a while on: darker, and the console's ring turning */
                 const float d = (float)(now - 0.8);
                 if (d > 0) {
@@ -2445,13 +2542,13 @@ static void overlay_tick(void)
             g_boot = 1;
             g_boot_t0 = now;
         }
-        const double len = g_hold ? 0.3 : 0.42;
+        const double len = g_hold ? 0.3 : 0.21;
         if (g_boot == 1 && now - g_boot_t0 < len && (g_hold || g_fx)) {
             const float k = (float)((now - g_boot_t0) / len);
             ui_begin();
             if (g_hold) {
                 ui_fill(ui_scene(false), UI_WHITE);
-                ui_fill_at(g_hold, g_hold_at, g_hold_clip[0], g_hold_clip[1], ui_alpha(UI_WHITE, 1 - k));
+                ui_fill_at(g_hold, g_hold_at, g_hold_in, ui_alpha(UI_WHITE, 1 - k));
             } else {
                 ui_fx_flash_in(ui_scene(false), k, (UiColor){255, 255, 255, 230});
             }
@@ -3048,13 +3145,11 @@ static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
 #endif
     memset(g_gun.shot, 0, sizeof(g_gun.shot));
     int slot = 0;
-    const char *title = strrchr(g_disc, '\\');
     dash_pad_hint(g_pad_last < 0 ? SDL_HasGamepad() : g_pad_last == 1);
     ui_overlay_off();
     g_ov_up = false;
     g_notice[0] = 0;
-    const int act = dash_ingame(win, g_key, g_drive_title[0] ? g_drive_title : title ? title + 1 : g_disc, &slot,
-                                live_cfg);
+    const int act = dash_ingame(win, g_key, g_game_name, g_disc_name, &slot, live_cfg);
 #ifdef __ANDROID__
     touch_in_menus(false, true);    /* the touch controller the game's again */
 #endif
@@ -3091,11 +3186,17 @@ static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
     cfg_load(&global, path);
     cfg_game_path(g_key, path, sizeof(path));
     cfg_load(&game, path);
+    if (cfg_int(&game, "shaders.reset", 0) < 7) {
+        im_keys_migrate(&game, &global);
+    }
     im_resolve(&g_map, &global, &game);
 #ifdef __ANDROID__
     touch_reload(&global);
 #endif
     pads_changed();
+    if (nc_speed() > 1) {
+        ff_apply();     /* (fast forward's own speed, changed with it on) */
+    }
     apply_cfg(&global, &game, true);
     if (act == DASH_INGAME_SAVE) {
         save_state(slot);
@@ -3142,10 +3243,20 @@ static void state_request_poll(void)
 
 /* ------------------------------------------------------------- main */
 
-/* xbased.log in the data folder: emptied as xbased starts, every game's
- * run after in it (each run's start a ---- line) */
-static void log_empty(const char *path)
+/* xbased.log in the data folder: a new one as xbased starts, every game's
+ * run after in it (each run's start a ---- line). The one before is kept
+ * beside it (xbased.old.log): a game that fell took xbased with it, and
+ * opened again to look for the log, xbased had emptied it. An xbased that
+ * starts another as it closes (gpu_lost_exit) may hold it a few ms more, and
+ * Windows gives an open file no other name: again till it lets go. */
+static void log_new(const char *path)
 {
+    char old[MAX_PATH + 16];
+    snprintf(old, sizeof(old), "%sxbased.old.log", g_data_dir);
+    remove(old);
+    for (int i = 0; i < 100 && rename(path, old) && errno != ENOENT; i++) {
+        SDL_Delay(10);
+    }
     FILE *t = fopen(path, "w");
     if (t) {
         fclose(t);
@@ -3191,12 +3302,12 @@ static void log_setup(bool console)
         freopen("CONOUT$", "w", stdout);
         freopen("CONOUT$", "w", stderr);
     } else {
-        log_empty(path);
-        freopen(path, "a", stderr);
+        log_new(path);
+        freopen(path, "aN", stderr);    /* (N: another xbased started from here doesn't hold it too) */
     }
 #elif defined(XBASED_UWP)
     (void)console;
-    log_empty(path);
+    log_new(path);
     FILE *f = fopen(path, "a");
     if (f) {
         setvbuf(f, NULL, _IONBF, 0);
@@ -3223,19 +3334,13 @@ static void log_setup(bool console)
     }
 #else
     (void)console;
-#ifdef __ANDROID__
-    {
-        /* the app's start before kept (a game that fell took the app
-         * with it): shared with this one (Settings, Share the log) */
-        char old[MAX_PATH + 16];
-        snprintf(old, sizeof(old), "%sxbased.old.log", g_data_dir);
-        rename(path, old);
-    }
-#endif
-    log_empty(path);
+    log_new(path);
     freopen(path, "a", stderr);
 #endif
     setvbuf(stderr, NULL, _IONBF, 0);
+#ifndef _WIN32
+    nc_crash_install();
+#endif
 }
 
 /* The file dialog's answer (SDL calls back on a thread of its own). */
@@ -3393,20 +3498,40 @@ static SDL_Keymod mods_held(SDL_Keymod m)
 }
 
 /* Fast forward: its shortcut held, or the toggle's on (#404), never in
- * online mode (the console's pace only): frames as fast as they come, its
- * sign in the picture's corner; off, the run's frame rate setting again */
+ * online mode or a network game (the others' consoles go at theirs): the
+ * console ff.speed times as fast (#910), whatever it is at (nc_speed_set,
+ * #871: the frame rate lifted alone, before, sped up only the games that go
+ * by their frames), its sign in the picture's corner. The frame rate's limit
+ * goes meanwhile. */
 static bool g_ff_hold, g_ff_on;
 
 static void ff_apply(void)
 {
-    const bool on = (g_ff_hold || g_ff_on) && !g_online;
+    const bool on = (g_ff_hold || g_ff_on) && !g_online && !nc_net_in_play();
     if (!g_online) {
-        nc_prop_set("debug.xbased.uncap", on || g_uncap ? "1" : "0");
         char cap[16];
         snprintf(cap, sizeof(cap), "%d", on ? 0 : g_fps_cap);
         nc_prop_set("debug.xbased.fpscap", cap);
     }
+    nc_speed_set(on ? g_map.ff_speed : 1);
     hle_present_set_ff(on);
+}
+
+/* Each pass of the window's loop: off once a network game begins */
+static void ff_tick(void)
+{
+    if (nc_speed() > 1 && nc_net_in_play()) {
+        nc_log("xbased-app", "fast forward off: a network game");
+        g_ff_hold = g_ff_on = false;
+        ff_apply();
+    }
+}
+
+void nc_win_ff_toggle(void)
+{
+    g_ff_on = !g_ff_on && !g_online;
+    nc_log("xbased-app", "fast forward %s", g_ff_on ? "on" : "off");
+    ff_apply();
 }
 
 /* The frame rate's counter by its shortcut (#468): each press its next
@@ -3478,9 +3603,7 @@ static void hotkey_do(SDL_Window *win, int h, bool down, int slot, bool *paused,
         ff_apply();
         break;
     case IM_HK_TURBO_TOGGLE:
-        g_ff_on = !g_ff_on && !g_online;
-        nc_log("xbased-app", "fast forward %s", g_ff_on ? "on" : "off");
-        ff_apply();
+        nc_win_ff_toggle();
         break;
     case IM_HK_SHOT:
 #ifndef XBASED_UWP
@@ -3622,17 +3745,15 @@ static void run_args(void)
     }
 }
 
-/* The command line's options for the next run: one run's own dropped
- * (relaunch, loadstate=), and an earlier one of extra's name; extra added */
-static void cmdline_next(const char *extra)
+/* One more option for the next run, an earlier one of its name dropped */
+static void cmdline_add(const char *opt)
 {
-    const char *eq = extra ? strchr(extra, '=') : NULL;
-    const size_t name_len = !extra ? 0 : eq ? (size_t)(eq - extra) : strlen(extra);
+    const char *eq = strchr(opt, '=');
+    const size_t name_len = eq ? (size_t)(eq - opt) : strlen(opt);
     int k = 0;
     for (int i = 0; i < g_ncmdline; i++) {
         char *a = g_cmdline[i];
-        if (!a[0] || !strcmp(a, "relaunch") || !strncmp(a, "loadstate=", 10) ||
-            (name_len && !strncmp(a, extra, name_len) && (a[name_len] == '=' || !a[name_len]))) {
+        if (!strncmp(a, opt, name_len) && (a[name_len] == '=' || !a[name_len])) {
             free(a);
             continue;
         }
@@ -3640,7 +3761,26 @@ static void cmdline_next(const char *extra)
     }
     g_ncmdline = k;
     if (name_len && g_ncmdline < MAX_ARGS) {
-        g_cmdline[g_ncmdline++] = strdup(extra);
+        g_cmdline[g_ncmdline++] = strdup(opt);
+    }
+}
+
+/* The command line's options for the run after this one: one run's own
+ * dropped (relaunch, loadstate=), extra added */
+static void cmdline_next(const char *extra)
+{
+    int k = 0;
+    for (int i = 0; i < g_ncmdline; i++) {
+        char *a = g_cmdline[i];
+        if (!a[0] || !strcmp(a, "relaunch") || !strncmp(a, "loadstate=", 10)) {
+            free(a);
+            continue;
+        }
+        g_cmdline[k++] = a;
+    }
+    g_ncmdline = k;
+    if (extra) {
+        cmdline_add(extra);
     }
 }
 
@@ -3683,7 +3823,7 @@ static void run_reset(void)
 #ifndef XBASED_UWP
     g_loadram = false;
 #endif
-    g_drive_title[0] = 0;
+    g_game_name[0] = g_disc_name[0] = 0;
     SDL_SetAtomicInt(&g_core_state, 0);
     g_disc[0] = 0;
     g_key[0] = 0;
@@ -3711,6 +3851,7 @@ static void run_reset(void)
     g_notice[0] = g_notice_file[0] = 0;
     g_notice_held = false;
     g_ff_hold = g_ff_on = false;
+    nc_speed_set(1);
     g_dc_player = 0;
     g_front = true;
     g_pad_held_hk = -1;
@@ -3728,7 +3869,7 @@ static void run_reset(void)
     ui_texture_free(g_hold);    /* (a run that ended before its core started kept it) */
     g_hold = g_hold_next;   /* the run before's last picture (run_end), under this one's start */
     memcpy(g_hold_at, g_hold_next_at, sizeof(g_hold_at));
-    memcpy(g_hold_clip, g_hold_next_clip, sizeof(g_hold_clip));
+    memcpy(g_hold_in, g_hold_next_in, sizeof(g_hold_in));
     g_hold_next = NULL;
     nc_present_run_reset();     /* the picture's settings: each game's own */
     hle_present_set_vsync(1);
@@ -3753,6 +3894,18 @@ static void end_stuck_back(void)
     TerminateProcess(GetCurrentProcess(), 1);
 }
 #endif
+
+/* fatal_box off the window's thread, which is the one that doesn't answer */
+static void watch_box(const char *title, const char *msg)
+{
+#ifdef XBASED_UWP
+    uwp_message(title, msg, 60);
+#elif defined(__APPLE__)
+    mac_box(title, msg, 60);
+#else
+    fatal_box(title, msg);
+#endif
+}
 
 static int SDLCALL end_watch(void *arg)
 {
@@ -3782,7 +3935,7 @@ static int SDLCALL end_watch(void *arg)
             SDL_Delay(8000);        /* (the app's thread stuck somewhere else: closed all the same) */
             TerminateProcess(GetCurrentProcess(), 1);
 #endif
-            fatal_box("xbased", "The game didn't stop in time, so xbased has to close. The log says where it stopped.");
+            watch_box("xbased", "The game didn't stop in time, so xbased has to close. The log says where it stopped.");
             app_exit(1);
         }
     }
@@ -3822,7 +3975,7 @@ static void run_end(void)
     if (g_next.kind == NEXT_AGAIN && ui_is_overlay()) {
         g_hold_next = ui_texture_screen();  /* (NULL: none) */
         hle_present_frame_rect(g_hold_next_at);
-        hle_present_frame_clip(&g_hold_next_clip[0], &g_hold_next_clip[1]);
+        hle_present_frame_sight(g_hold_next_in);
     }
     if (g_hold) {
         ui_texture_free(g_hold);
@@ -3836,6 +3989,9 @@ static void run_end(void)
                           : g_next.kind == NEXT_DASH ? "back to the dashboard" : "xbased closes");
     pthread_join(g_core_thread, NULL);
     nc_core_end(&g_core, relaunch);
+    if (g_next.kind != NEXT_AGAIN) {
+        nc_io_cache_drives_end();
+    }
     nc_present_run_end();   /* no frame of its to wait for: the overlay's changes shown as they come */
     end_watch_arm(false);
     g_session_paused_ms += paused_total();
@@ -3952,6 +4108,8 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
 #ifdef XBASED_DEVCTL
     nc_leak_run_start();    /* (before the first run's options: as xbased started) */
 #endif
+    nc_io_closes_wait(-1);  /* (the last run's files, closed) */
+    nc_core_left_wait();    /* (and its memory, let go) */
     run_reset();
     run_args();
     if (again) {
@@ -3979,7 +4137,10 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
         disc = nbd_marker;
     }
     if (!xbox_dash && !anim) {
-        snprintf(g_disc, sizeof(g_disc), "%s", disc);
+        /* (a network folder's, typed: as the library has it) */
+        if (!nc_share_path(disc) || !nc_share_tidy(disc, g_disc, sizeof(g_disc))) {
+            snprintf(g_disc, sizeof(g_disc), "%s", disc);
+        }
         {
             /* a folder with an ISO attacher's default.xbe beside the game's
              * image, as a modded Xbox keeps them: the image (#367) */
@@ -4016,12 +4177,14 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
         nc_fold_note_disc(g_disc);  /* Game Vault: a Chihiro GD-ROM's path, where its handle's can't be read */
         g_disc_fd = open(nc_fold_xbe_path(g_disc, xbe, sizeof(xbe)) ? xbe : g_disc, O_RDONLY | O_BINARY);
         if (g_disc_fd < 0) {
-            nc_log("xbased-app", "can't open the disc %s", g_disc);
+            nc_log("xbased-app", "can't open the disc %s (%s)", g_disc, strerror(errno));
         }
     } else {
         /* the controls as a game's (game_options), xbased.ini's alone: left
          * unresolved, the Xbox dashboard got no controller until the in-game
          * menu resolved them on Resume (#124) */
+        xd_clean_name(xbox_dash ? "Xbox Dashboard" : disc, g_game_name, sizeof(g_game_name));
+        snprintf(g_disc_name, sizeof(g_disc_name), "%s", g_game_name);
         char path[MAX_PATH + 16];
         snprintf(path, sizeof(path), "%s", cfg_global_path());
         Config global, none;
@@ -4061,24 +4224,29 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
     }
 #endif
     {
-        /* cache.clear=1: the cache partitions emptied before each game, as
-         * a console's cache cleared (the game's files from the disc again,
-         * not an older copy; #308). Not on the title's own relaunch: the
-         * game is the same one, and what it copied to its cache before it
-         * is what it reads after (Splinter Cell Chaos Theory's 33 mission
-         * files copied after the briefing, its mission hung without them,
-         * #675) */
+        /* The cache partitions as the last session left them, or empty with
+         * cache.clear=1, and at a restart too then (the game's files from
+         * the disc again, not an older copy; #308). Not on the title's own
+         * relaunch: the game is the same one, and what it copied to its
+         * cache before it is what it reads after (Splinter Cell Chaos
+         * Theory's 33 mission files copied after the briefing, its mission
+         * hung without them, #675) */
         const char *cc = opt_value("cache.clear");
-        if (cc && strcmp(cc, "0") && !opt_flag("relaunch") && !anim) {
-            const int n = cfg_clear_game_cache(hdd);
-            nc_log("xbased-app", "game cache (partitions 3 to 5) cleared: %d file(s) removed", n < 0 ? 0 : n);
+        const bool clear = cc && strcmp(cc, "0");
+        if (!again || (clear && !opt_flag("relaunch") && !anim)) {
+            nc_io_cache_drives_begin(hdd, clear);
         }
     }
-    if (g_title_id) {
-        /* downloaded content and title updates copied in by hand: signed for this console */
+    if (!anim) {
+        /* downloaded content and title updates copied in by hand: signed for
+         * this console. With no title of its own (the console's dashboard),
+         * every title's: it lists them, and starts any game (ToeJam & Earl III
+         * leaves a mark in the ones it once refused and never looks at them
+         * again, #633) */
         const int resigned = xi_resign_downloads(hdd, g_title_id);
         if (resigned) {
-            nc_log("xbased-app", "%d downloaded content file(s) of %08x re-signed for this console", resigned, g_title_id);
+            nc_log("xbased-app", "%d downloaded content file(s) (title %08x, 0: all) re-signed for this console", resigned,
+                   g_title_id);
         }
     }
     nc_io_set_hdd_root(hdd);
@@ -4134,7 +4302,8 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
         }
         if (nc_debug_set(a)) {
             /* a debug option of the ini files (#794): in the log for any report made with it */
-            nc_log("xbased-app", "debug option %s", a);
+            nc_log("xbased-app", "debug option %s%s", a, !strncmp(a, "debug.caps=", 11) || !strncmp(a, "debug.gpu=", 10) ?
+                   " (only as xbased.ini had it when xbased started)" : "");
             continue;
         }
         if (!strncmp(a, "aspect=", 7)) {
@@ -4248,7 +4417,7 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
     title = title2 > title ? title2 : title;
     char wtitle[512];
     snprintf(wtitle, sizeof(wtitle), "xbased - %s",
-             xbox_dash ? "Xbox Dashboard" : g_drive_title[0] ? g_drive_title : title ? title + 1 : shown);
+             xbox_dash ? "Xbox Dashboard" : g_real_drive ? g_game_name : title ? title + 1 : shown);
     SDL_SetWindowTitle(win, wtitle);
     window_fullscreen(win);
 #ifdef __ANDROID__
@@ -4471,6 +4640,7 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
                 break;
             case SDL_EVENT_JOYSTICK_REMOVED:
                 wheels_changed();
+                rp_look();
                 break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
 #ifdef XBASED_UWP
@@ -4478,7 +4648,19 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
 #endif
                 g_nw.width = ev.window.data1;
                 g_nw.height = ev.window.data2;
+                win_size();
                 break;
+            case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED:
+                win_size();
+                break;
+#if defined(_WIN32) && !defined(XBASED_UWP)
+            case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+            case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+            case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+            case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+                nc_vsync_look();
+                break;
+#endif
             case SDL_EVENT_WINDOW_MINIMIZED:
             case SDL_EVENT_WINDOW_RESTORED:
                 minimized = ev.type == SDL_EVENT_WINDOW_MINIMIZED;
@@ -4531,8 +4713,10 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
                 break;
             }
         }
+        rp_tick();
         play_pointer_tick();
         nc_auto_tick();
+        ff_tick();
 #ifdef XBASED_DEVCTL
         nc_devctl_tick(&paused, minimized);
 #endif
@@ -4660,6 +4844,20 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
             pause_core(true);           /* (its sound went on under the box, #378) */
             audio_pause(true);
             fatal_box("xbased", nc_hle_fatal());
+            run_next(run_over(), NULL);
+            break;
+        }
+        /* the GPU's device lost: the game ran on, with its sound and the
+         * controllers, behind the last picture, and not even the in-game
+         * menu was drawn. Started from the dashboard, xbased starts again
+         * there; on its own (a launcher's), it closes */
+        if (!told && nc_hle_gpu_lost_why()) {
+            told = true;
+            pause_core(true);
+            audio_pause(true);
+            fatal_box("xbased", run_over() == NEXT_DASH && gpu_lost_again() ?
+                      "The graphics driver stopped responding, so xbased has to start again. The log says more." :
+                      "The graphics driver stopped responding, so xbased has to close. The log says more.");
             run_next(run_over(), NULL);
             break;
         }
@@ -4817,6 +5015,21 @@ static void pad_mappings(void)
  * in-game menu, the transitions, the notices) as its overlay. */
 static SDL_Window *window_up(bool game)
 {
+    char fonts[MAX_PATH + 16];
+    snprintf(fonts, sizeof(fonts), "%sfonts/", g_exe_dir);
+#if !defined(XBASED_UWP) && !defined(__ANDROID__)
+    {
+        /* the program without the rest of its download (opened inside the
+         * zip, or copied by itself): it couldn't write a word */
+        char font[MAX_PATH + 40];
+        snprintf(font, sizeof(font), "%sPlay-Regular.ttf", fonts);
+        if (!SDL_GetPathInfo(font, NULL)) {
+            fatal_box("xbased", "The files that come with xbased aren't next to it (its \"fonts\" folder is missing).\n\n"
+                      "Unpack the whole download into a folder and open xbased from there.");
+            return NULL;
+        }
+    }
+#endif
 #ifdef _WIN32
     const SDL_WindowFlags vk_flag = 0;            /* the presenter makes its own Win32 surface */
 #else
@@ -4868,13 +5081,7 @@ static SDL_Window *window_up(bool game)
 #endif
     g_nw.hinstance = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER, NULL);
     g_nw.sdl_window = win;
-    int pw = 0, ph = 0;
-    SDL_GetWindowSizeInPixels(win, &pw, &ph);
-#ifdef XBASED_UWP
-    uwp_tv_size(&pw, &ph);
-#endif
-    g_nw.width = pw;
-    g_nw.height = ph;
+    win_size();
     gpu_base();
 #ifdef __ANDROID__
     {
@@ -4887,8 +5094,7 @@ static SDL_Window *window_up(bool game)
 #endif
     /* the GPU's device and the presenter, once: the dashboard and every game
      * draw through them */
-    char fonts[MAX_PATH + 16], why[512] = "";
-    snprintf(fonts, sizeof(fonts), "%sfonts/", g_exe_dir);
+    char why[512] = "";
     bool gpu;
 #if defined(_WIN32) && !defined(XBASED_UWP)
     if (g_gpu_early.on) {
@@ -5065,6 +5271,11 @@ int main(int argc, char *argv[])
 #endif
     log_setup(opt_flag("console"));
     nc_log("xbased-app", "xbased " XBASED_VERSION " (an original Xbox emulator by crazyriddler), " NC_PLATFORM_NAME);
+    /* xbased.ini's debug options before the GPU's device is made, once for every game: caps= and gpu= act there, and
+     * quirks= on what the dashboard sets up ahead of the first one (#794) */
+    for (int i = 0; i < g_nargs; i++) {
+        nc_debug_set(g_args[i]);
+    }
 #ifdef __ANDROID__
     {
         char modes[1024];
@@ -5073,6 +5284,7 @@ int main(int argc, char *argv[])
         }
     }
 #endif
+    net_logins();
     nc_win_mods_cleanup(g_exe_dir);     /* what an update took away (win_mods.h) */
     xb_game_register();                 /* Windows' Game Mode for xbased (win_game.h, #737) */
 #if defined(_WIN32) && !defined(XBASED_UWP)
@@ -5115,9 +5327,9 @@ int main(int argc, char *argv[])
     SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "pulseaudio,pipewire,alsa");
 #endif
 #ifdef __ANDROID__
-    /* the screen held sideways (either way); Android's back a key of the
-     * app's (the dashboard's Back, the game's menu), not the activity's end */
-    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    /* Android's back a key of the app's (the dashboard's Back, the game's
+     * menu), not the activity's end (the screen's orientation: the
+     * activity's, XbasedActivity.setOrientationBis) */
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
     /* a mouse (DeX, a Chromebook) only a mouse: SDL makes fingers of it too
      * on phones, and each click counted twice */
@@ -5161,6 +5373,9 @@ int main(int argc, char *argv[])
 #if !defined(_WIN32) || defined(XBASED_UWP)
     pad_mappings();
 #endif
+#ifdef __APPLE__
+    og_pad_start();
+#endif
     bool app_type = false;
 #ifdef XBASED_UWP
     bool gv_dash = false;
@@ -5194,7 +5409,7 @@ int main(int argc, char *argv[])
     if (!win) {
         app_exit(1);
     }
-    nc_vsync_start();
+    nc_vsync_start(g_nw.hwnd);
     nc_auto_init(g_data_dir, save_state, load_state);
     nc_auto_set_dash(quit_to_dash);
 #ifdef XBASED_DEVCTL
@@ -5222,6 +5437,9 @@ int main(int argc, char *argv[])
                 continue;
             }
 #endif
+            if (nc_hle_gpu_lost_why()) {
+                gpu_lost_exit();
+            }
             const char *extra = NULL;
             if (!dash_go(&disc, &extra)) {
                 break;      /* xbased's Exit */
@@ -5234,7 +5452,7 @@ int main(int argc, char *argv[])
                 char one[MAX_PATH * 2 + 16];
                 const size_t len = nl ? (size_t)(nl - o) : strlen(o);
                 snprintf(one, sizeof(one), "%.*s", (int)(len < sizeof(one) ? len : sizeof(one) - 1), o);
-                cmdline_next(one);
+                cmdline_add(one);
                 o = nl ? nl + 1 : NULL;
             }
             xbox_dash = opt_cmdline("dash") && (!disc || !strcmp(disc, "none"));
@@ -5276,10 +5494,7 @@ int main(int argc, char *argv[])
             break;
         }
         if (nc_hle_gpu_lost_why()) {
-            /* the GPU's device lost (for good in this process: the game's
-             * box said why), the dashboard couldn't draw */
-            nc_log("xbased-app", "the GPU's device was lost: xbased closes");
-            break;
+            gpu_lost_exit();    /* (the game's box said why) */
         }
         hle_disp_blank();   /* (the game's last picture off the screen, the dashboard over black) */
         disc = NULL;

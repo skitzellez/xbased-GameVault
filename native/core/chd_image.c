@@ -56,6 +56,8 @@ void nc_chd_reader_close(void *r)
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "native/net/share.h"
+
 #define MAX_CHDS 4
 
 typedef struct Chd {

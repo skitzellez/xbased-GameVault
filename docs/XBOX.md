@@ -2,7 +2,8 @@
 
 xbased runs on an Xbox Series X or Series S in Developer Mode, as an app you
 install from a PC. It is the same emulator as on Windows and Linux, with the
-same dashboard and settings. Games load from a USB drive.
+same dashboard and settings. Games load from a USB drive or from a shared
+folder on your PC.
 
 ## What you need
 
@@ -35,6 +36,12 @@ The USB drive is only for your games. Put them anywhere on it, as disc
 images (`.iso`, `.xiso`, `.chd`, `.cci`) or extracted folders. In xbased,
 open Settings, then Interface, then Add games, and choose the drive and the
 folder.
+
+Games can also load from a folder shared on a PC of your home network. In Add
+games choose Network folder and type its address, `\\PC\folder`, with the PC's
+name or its IP address. Share the folder in Windows with read permission for
+Everyone and for the Guest account. If yours needs a user and a password, give
+them to the console in the Device Portal, under Manage network credentials.
 
 xbased keeps its settings, saves, savestates and the console's hard disk in
 its own storage on the console, which is much faster than a USB drive. They

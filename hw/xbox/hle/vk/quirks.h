@@ -169,6 +169,22 @@ enum {
      * an interpreter's two stages are 180 KB of SPIR-V, and the dozen of
      * them held up the game's own shaders. */
     HLE_QUIRK_NO_INTERP = 1u << 21,
+    /* The vertex programs' product by the smaller factor (shader/ff.h
+     * hle_mulz_glsl). Mesa's own instruction for the usual text, joined to a
+     * sum with one factor negated, reached the last step of a Turnip's
+     * compiler, which knows no such thing and crashed. */
+    HLE_QUIRK_MULZ_MIN = 1u << 22,
+    /* The depth and stencil tests set before a pass began don't reach the
+     * low-resolution depth the GPU leaves blocks of 8x8 pixels out by: a
+     * pass whose first draws go on with the tests of the one before (so the
+     * back end does not record them again) is held against older depths, and
+     * loses blocks. They are recorded again in each pass (back.c open_pass). */
+    HLE_QUIRK_DEPTH_AFTER_PASS = 1u << 23,
+    /* A barrier's "any write" and "any read" don't make a draw see what the
+     * pass before rendered into the texture it samples: it reads what the
+     * texture held before that. The barriers between any two uses name each
+     * kind of access as well (hle_any_write, hle_any_read below). */
+    HLE_QUIRK_NAME_ACCESSES = 1u << 24,
 };
 
 extern uint32_t g_hle_quirks;
@@ -176,6 +192,24 @@ extern uint32_t g_hle_quirks;
 static inline bool hle_quirk(uint32_t q)
 {
     return (g_hle_quirks & q) != 0;
+}
+
+/* The accesses of a barrier between any two uses, as this driver takes them */
+static inline VkAccessFlags2 hle_any_write(void)
+{
+    const VkAccessFlags2 named = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    return VK_ACCESS_2_MEMORY_WRITE_BIT | (hle_quirk(HLE_QUIRK_NAME_ACCESSES) ? named : 0);
+}
+
+static inline VkAccessFlags2 hle_any_read(void)
+{
+    const VkAccessFlags2 named = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |
+                                 VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |
+                                 VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |
+                                 VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+    return VK_ACCESS_2_MEMORY_READ_BIT | (hle_quirk(HLE_QUIRK_NAME_ACCESSES) ? named : 0);
 }
 
 /* The driver's quirks (the device is created; legacy_vattr: it has

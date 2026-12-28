@@ -1,3 +1,4 @@
+#include "hw/xbox/hle/shader/ff.h"
 #include "hw/xbox/hle/shader/vsh.h"
 #include "hle_test.h"
 #include <stdio.h>
@@ -52,17 +53,32 @@ static void test_program(void)
     HT_CHECK(strstr(buf, "mulz(oPos.xyzz, c[58].xyzz)") != NULL);   /* R12 reads oPos */
     HT_CHECK(strstr(buf, "oFog.x = i.w;") != NULL);     /* the top masked component */
     HT_CHECK(strstr(buf, "vFog = oFog.x;") != NULL);
-    HT_CHECK(strstr(buf, "A0 = int(floor(m.x + 1.0 / 1024.0));") != NULL);
+    HT_CHECK(strstr(buf, "A0 = int(floor(m.x + " HLE_ARL_OVER "));") != NULL);
     HT_CHECK(strstr(buf, "c[clamp(A0 + 121, 0, 191)].zwww") != NULL);
     HT_CHECK(strstr(buf, "-c[clamp(A0 + 121, 0, 191)].xyyy") != NULL);
     HT_CHECK(strstr(buf, "oD1.xyzw = ") != NULL);
     HT_CHECK(strstr(buf, "(mulz(oPos.xyzw, R1.xxxx) + c[59].xyzw)") != NULL);
     HT_CHECK(strstr(buf, "gl_Position") != NULL);
     HT_CHECK(strstr(buf, "flat out vec4 vDiffuse") == NULL);
-    HT_CHECK(strstr(buf, "layout(location = 22) noperspective out vec4 vSnap;") != NULL);   /* the 2D places (ff.h) */
+    HT_CHECK(strstr(buf, "layout(location = 22) noperspective out vec2 vSnap;") != NULL);   /* the 2D places (ff.h) */
     k.flat = 1;
     HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
     HT_CHECK(strstr(buf, "layout(location = 0) flat out vec4 vDiffuse;") != NULL);
+}
+
+/* the product by the smaller factor (HLE_QUIRK_MULZ_MIN): the sum picked whole, none of the usual text left */
+static void test_mulz_min(void)
+{
+    HleVshKey k = { .in_mask = (1u << 0) | (1u << 3) | (1u << 4) };
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
+    HT_CHECK(strstr(buf, "madz") == NULL && strstr(buf, "greaterThan(z, vec4(0.0))") != NULL);
+    g_hle_glsl_mulz_min = true;
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
+    dump("vsh_mulz_min");
+    HT_CHECK(strstr(buf, "(madz(oPos.xyzw, R1.xxxx, c[59].xyzw))") != NULL);
+    HT_CHECK(strstr(buf, "mulz(oPos.xyzz, c[58].xyzz)") != NULL);
+    HT_CHECK(strstr(buf, "greaterThan(z, vec4(0.0))") == NULL && strstr(buf, "equal(a, vec4(0.0))") == NULL);
+    g_hle_glsl_mulz_min = false;
 }
 
 /* what a program reads of the constant block (pb/pbdraw.c copies only that) */
@@ -154,6 +170,28 @@ static void test_unwritten_fog(void)
     HT_CHECK(strstr(buf, "vFog = oFog.x;") != NULL && strstr(buf, carry) == NULL);
 }
 
+/* the depths upside down where the draw's word has it (ff.h HLE_ZCLIP_INV_GLSL) */
+static void test_depth_range(void)
+{
+    HleVshKey k = { .in_mask = 0x9 };
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
+    HT_CHECK(strstr(buf, "pc.mvp[1]") == NULL);
+    g_hle_glsl_zinv = true;
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
+    dump("vsh_zinv");
+    HT_CHECK(strstr(buf, "zC = (1.0 - zN) * w;") != NULL);
+    k.wbuf = 1;                                         /* the pixel stage's depth */
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
+    HT_CHECK(strstr(buf, "pc.mvp[1]") == NULL);
+    /* ... and nothing cut but behind the eye: the range's start is the pixel stage's */
+    HT_CHECK(strstr(buf, "vec4(ndc * w, 0.0, w)") != NULL && strstr(buf, "pc.mvp[2]") == NULL);
+    k.wbuf = 0;
+    k.zfree = 1;
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
+    HT_CHECK(strstr(buf, "vec4(ndc * w, 0.0, w)") != NULL && strstr(buf, "pc.mvp[2]") == NULL);
+    g_hle_glsl_zinv = false;
+}
+
 /* a buffer too small fails instead of truncating */
 static void test_overflow(void)
 {
@@ -161,14 +199,34 @@ static void test_overflow(void)
     HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, 512) == 0);
 }
 
+/* The screen place of a vertex (ff.h): a whole number of a title's own program
+ * for the screen stays, a full-screen pass then reads each pixel's own texel
+ * (Urban Chaos: Riot Response's fog, #865); the rest go back 1/32, D3D's
+ * 0.53125 to a pixel's centre. */
+static void test_screen_place(void)
+{
+    HT_CHECK(hle_scr_place(0.0f, 1.0f) == 0.0f);
+    HT_CHECK(hle_scr_place(640.0f, 1.0f) == 640.0f);
+    HT_CHECK(hle_scr_place(-8.0f, 1.0f) == -8.0f);
+    HT_CHECK(hle_scr_place(0.53125f, 1.0f) == 0.5f);
+    HT_CHECK(hle_scr_place(100.5f, 1.0f) == 100.46875f);    /* only whole ones */
+    HT_CHECK(hle_scr_place(640.0f, 2.0f) == 639.96875f);    /* a vertex of the 3D scene */
+    HleVshKey k = { 0 };
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
+    HT_CHECK(strstr(buf, "vec2 scr = oPos.xy;\n" HLE_SUBPIXEL_GLSL("scr", "w")) != NULL);
+}
+
 int main(void)
 {
     HT_RUN(test_program);
+    HT_RUN(test_mulz_min);
     HT_RUN(test_uses);
     HT_RUN(test_attr_kinds);
     HT_RUN(test_no_final);
     HT_RUN(test_stops_at_final);
     HT_RUN(test_unwritten_fog);
+    HT_RUN(test_depth_range);
     HT_RUN(test_overflow);
+    HT_RUN(test_screen_place);
     HT_DONE();
 }

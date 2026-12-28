@@ -51,7 +51,6 @@ static struct {
     uint32_t r[KV_REGS];
     uint32_t w[KV_REGS / 32];           /* written (bit per register) */
     uint32_t sgen;                      /* bumped when one hle_kelvin_state reads may change */
-    bool volumes_dark;                  /* the title's shadow volumes write no colour (hle_kelvin_title) */
     bool swz_no_z;                      /* no depth test into swizzled targets (hle_kelvin_title) */
 } g_kv;
 
@@ -153,6 +152,8 @@ static bool refused(uint32_t m, uint32_t v)
         return v != 0x404u && v != 0x405u && v != 0x408u;
     case 0x03A0:                                    /* front face */
         return v - 0x900u > 1u;
+    case 0x17C0:                                    /* logic operation */
+        return v - 0x1500u > 15u;
     default:
         return false;
     }
@@ -164,7 +165,7 @@ void hle_kelvin_method(uint32_t m, uint32_t v)
         return;
     }
     if (__builtin_expect(refused(m, v), 0)) {
-        HLE_RUN_STATIC(uint32_t, s_told, 0) /* once a method: (m - 0x33C) / 4 < 32 */
+        HLE_RUN_STATIC(uint32_t, s_told, 0) /* once a method: a bit each of refused's */
         const uint32_t bit = 1u << (((m - 0x033Cu) >> 2) & 31);
         if (!(s_told & bit)) {
             s_told |= bit;
@@ -287,6 +288,23 @@ void hle_kelvin_state(HleCmdState *st)
         }
         rs[HLE_RS_NV_YUV] = yuv;
     }
+    /* SET_LOGIC_OP (D3DRS_LOGICOP): the draw's colour and the target's
+     * combined bit by bit, in the blending's place, the depth and the stencil
+     * as ever. NOOP keeps the target's: Sonic Riders' cutscenes draw each
+     * character's shadow volume so, lit grey with every channel written, for
+     * its stencil alone, and a screen quad darkens what that counted. Without
+     * it a grey disc lay under every character (#591); the console shows
+     * none. */
+    rs[HLE_RS_NV_LOGICOP] = 0;
+    if (R(0x17BC)) {
+        const uint32_t op = 0x1500 | (R(0x17C0) & 15);
+        rs[RS_ALPHABLENDENABLE] = 0;
+        if (op == 0x1505) {
+            rs[RS_COLORWRITEENABLE] = 0;
+        } else if (op != 0x1503) {      /* (COPY: the draw's colour) */
+            rs[HLE_RS_NV_LOGICOP] = op;
+        }
+    }
     if (W(0x0308) || W(0x039C) || W(0x03A0)) {
         /* CULLMODE is the winding culled: the front one for GL_FRONT */
         uint32_t ff = W(0x03A0) && R(0x03A0) ? R(0x03A0) : 0x900;
@@ -366,19 +384,6 @@ void hle_kelvin_state(HleCmdState *st)
     if (W(0x1D78)) {                    /* SET_ZMIN_MAX_CONTROL: ZCLAMP_EN (bits 4..7) CLAMP */
         st->zclamp = ((R(0x1D78) >> 4) & 0xF) == 1;
     }
-    /* Sonic Riders' cutscenes (#591): a character's shadow volume is drawn
-     * twice, a stencil test NOT_EQUAL 0xFF counting the faces in front of
-     * the ground (INCR_WRAP, then DECR_WRAP), and a screen quad darkens
-     * what is left at 0xFF by 30 %. The volumes' own colour is lit grey at
-     * alpha 1 with blending and every channel written, as the methods say
-     * (xemu and the Xbox 360's emulator draw the same opaque grey disc):
-     * the GameCube version shows the darkened ground only, and so do the
-     * races' volumes (blend ZERO, ONE). The volumes write the stencil
-     * alone here. */
-    if (g_kv.volumes_dark && rs[RS_STENCILENABLE] && rs[RS_STENCILFUNC] == 0x205 &&
-        (rs[RS_STENCILPASS] == 0x8507 || rs[RS_STENCILPASS] == 0x8508)) {
-        rs[RS_COLORWRITEENABLE] = 0;
-    }
     /* Silent Scope 2 draws its scope's zoomed view into a 256 x 256
      * swizzled texture over a linear depth surface of its own, tested
      * LESSEQUAL and written, and clears that depth surface nowhere (no
@@ -413,7 +418,6 @@ void hle_kelvin_title(uint32_t title_id, const char *name)
     for (unsigned i = 0; name && name[i] && i < sizeof(low) - 1; i++) {
         low[i] = (char)(name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
     }
-    g_kv.volumes_dark = title_id == 0x53450087u || strstr(low, "sonic riders") != NULL;
     /* Silent Scope Complete's ss2.xbe (its launcher and the other two
      * share the id 4B4E001A, each with its own name) */
     g_kv.swz_no_z = title_id == 0x4B4E001Au && strcmp(low, "silent scope 2") == 0;

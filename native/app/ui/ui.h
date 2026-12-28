@@ -106,6 +106,8 @@ void ui_ring(float cx, float cy, float rx, float ry, float rot, float t, UiColor
 /* An image (texture) fitted into the box, keeping its shape. */
 void ui_image(UiTex *t, float x, float y, float w, float h, float alpha);
 UiTex *ui_texture_rgba(const uint8_t *rgba, int w, int h);
+/* The memory they are in, in bytes: the graphics card's (0: not known). */
+uint64_t ui_texture_memory(void);
 UiTex *ui_texture_surface(SDL_Surface *s);
 /* The picture the window shows now, kept as a texture of its own (overlay
  * only: a game's last frame under the next run's start); NULL: none. */
@@ -115,10 +117,10 @@ void ui_texture_size(const UiTex *t, float *w, float *h);
 /* A texture over the whole window (the 4:3 area's sides too), its colour
  * modulated by c; ui_fill_grad: a gradient over it. */
 void ui_fill(UiTex *t, UiColor c);
-/* A picture where the window had it: r its corners and cx, cy the half of the
- * window it is seen in, as hle_present_frame_rect and _clip give them; the
+/* A picture where the window had it: r its corners and in the part of the
+ * window it is seen in, as hle_present_frame_rect and _sight give them; the
  * rest of the window black, both as opaque as c. */
-void ui_fill_at(UiTex *t, const float r[4], float cx, float cy, UiColor c);
+void ui_fill_at(UiTex *t, const float r[4], const float in[4], UiColor c);
 void ui_fill_grad(UiColor top, UiColor bottom);
 /* The game's picture under the overlay, as the window would show it, or
  * that blurred (overlay only, while covering: NULL otherwise). */

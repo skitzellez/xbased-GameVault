@@ -95,9 +95,10 @@ typedef struct HlePshKey {
                                            input attachment (set 2) */
     uint8_t specular;                   /* SPECULARENABLE: D3D's own final combiner adds
                                            v1 (a shader without one) */
-    uint8_t sblend;                     /* the NV2A's signed blend equations (ff.h
-                                           HleFfPsKey.sblend) */
-    uint8_t two_d;                      /* a 2D draw at a resolution scale (ff.h HleFfPsKey.two_d) */
+    uint8_t sblend;                     /* the NV2A's signed blend equations, or a fade
+                                           in a 16-bit target (ff.h HleFfPsKey.sblend) */
+    uint8_t two_d;                      /* a 2D draw at a resolution scale (vk/draw.c): 1, with
+                                           what its blend makes of its colours (HLE_2D_MIX) */
     uint8_t dither;                     /* SET_DITHER_ENABLE into a 16-bit target: the colour
                                            dithered to its channels' steps as it is written,
                                            1 R5G6B5, 2 X1R5G5B5 / A1R5G5B5 (vk/draw.c
@@ -112,6 +113,12 @@ typedef struct HlePshKey {
                                            oB1: the faces turned away read those for v0 /
                                            v1 (vk/draw.c). In the last padding byte */
 } HlePshKey;
+/* HlePshKey.two_d's bits over 1, by the draw's blend (hle_psh_2d_mix), for
+ * ff.h's mix2d: what the source's factor multiplies the colour by, 1 its
+ * alpha, 2 one minus it (0 neither); and the colour that leaves the target as
+ * it is, 0 none, 1 an alpha of 0, 2 black, 3 both, 4 an alpha of 1, 5 black
+ * with it, 6 white, 7 a half */
+#define HLE_2D_MIX(weight, nul) ((weight) << 1 | (nul) << 3)
 /* The NV2A's dither into a 16-bit target, a 4x4 ordered pattern added below
  * the channels' step before the colour is rounded to it: m the step's
  * fraction of 1 per channel (1/31, 1/63 or 1/31). Above 1x the pattern is the
@@ -168,6 +175,9 @@ typedef struct HlePshKey {
  * formulas); the XDK's text puts Cr in red and Y in green, which made that fog
  * green. From the render state HLE_RS_NV_YUV (pb/kelvin.c), not D3D's. */
 #define HLE_RS_NV_YUV 163
+/* The chip's logic operation between a draw's colour and the target's
+ * (SET_LOGIC_OP, GL's 0x1500..0x150F), else 0 (pb/kelvin.c), not D3D's */
+#define HLE_RS_NV_LOGICOP 164
 #define HLE_PSH_YUV(k) (((k)->compare >> 20) & 0x1Fu)
 #define HLE_YUV_GLSL \
     "const vec3 kYuvOff = vec3(16.0, 128.0, 128.0) / 255.0;\n" \
@@ -190,6 +200,13 @@ typedef struct HlePshKey {
 
 /* Key from the render-state array (rs[0..56] = the pixel-shader block). */
 void hle_psh_key(const uint32_t *rs, HlePshKey *k);
+
+/* The bits over 1 of a 2D draw's two_d by its blend, on: its factors and
+ * operation (OpenGL's numbers, D3D's on the Xbox) */
+uint8_t hle_psh_2d_mix(uint32_t src, uint32_t dst, uint32_t op);
+/* The stages (bits 0-3) whose texel or coordinates decide what the program
+ * draws; a texture left bound on another is read for nothing. */
+uint8_t hle_psh_tex_used(const HlePshKey *k);
 
 /* GLSL into buf; returns its length, 0 when it does not fit. Unsupported
  * texture modes sample as PROJECT2D and set *unsupported (may be NULL). */

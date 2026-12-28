@@ -82,6 +82,7 @@ add_library(xbased_hle STATIC
   ${NC_HLE}/vk/batch.c
   ${NC_HLE}/vk/compat.c
   ${NC_HLE}/vk/draw.c
+  ${NC_HLE}/vk/fit.c
   ${NC_HLE}/vk/drvcrash.c
   ${NC_HLE}/vk/gpl.c
   ${NC_HLE}/vk/quirks.c
@@ -93,6 +94,7 @@ add_library(xbased_hle STATIC
   ${NC_HLE}/vk/surf.c
   ${NC_HLE}/vk/timeline.c
   ${NC_HLE}/vk/vkdev.c
+  ${NC_HLE}/vk/zcheck.c
   ${NC_HLE}/vk/zread.c
   ${NC_VSH}/nv2a_vsh_disassembler.c
   ${NC_VSH}/nv2a_vsh_cpu.c

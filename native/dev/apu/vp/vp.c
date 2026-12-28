@@ -118,12 +118,14 @@ void vp_silent_stats_log_and_reset(void) {}
 #endif /* PERF_LOG */
 static void vp_silent_stats_end(void);
 
+enum { VOICE_LIST_2D, VOICE_LIST_3D, VOICE_LIST_MP };
+
 static const struct {
     uint64_t top, current, next;
 } voice_list_regs[] = {
-    { NV_PAPU_TVL2D, NV_PAPU_CVL2D, NV_PAPU_NVL2D }, // 2D
-    { NV_PAPU_TVL3D, NV_PAPU_CVL3D, NV_PAPU_NVL3D }, // 3D
-    { NV_PAPU_TVLMP, NV_PAPU_CVLMP, NV_PAPU_NVLMP }, // MP
+    [VOICE_LIST_2D] = { NV_PAPU_TVL2D, NV_PAPU_CVL2D, NV_PAPU_NVL2D },
+    [VOICE_LIST_3D] = { NV_PAPU_TVL3D, NV_PAPU_CVL3D, NV_PAPU_NVL3D },
+    [VOICE_LIST_MP] = { NV_PAPU_TVLMP, NV_PAPU_CVLMP, NV_PAPU_NVLMP },
 };
 
 static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
@@ -1211,6 +1213,19 @@ static uint64_t get_data_ptr(MCPXAPUState *d, uint64_t sge_base,
     return prd_address + addr % APU_PAGE_SIZE;
 }
 
+/* A voice's offsets and its buffers' addresses are 24 bits, and its counter
+ * goes round them: an offset past the end in their top half is a few samples
+ * before the buffer's start, played on the way to it. Deadly Skies (Europe,
+ * Japan) sets the loop's start to -1 for its missile alert and its radio
+ * voices (#233): taken for past the end, they were silence, and before that
+ * a hang. */
+#define VOICE_OFFSETS 0x1000000u
+
+static inline bool voice_past_end(uint32_t cbo, uint32_t ebo, bool stream)
+{
+    return cbo > ebo && (stream || cbo < VOICE_OFFSETS / 2);
+}
+
 static float envelope_level(MCPXAPUState *d, uint8_t *c, uint16_t v,
                             uint32_t lvl_reg, uint32_t lvl_mask, double units)
 {
@@ -1436,7 +1451,7 @@ static int voice_get_samples(MCPXAPUState *d, uint8_t *c, uint32_t v,
     uint32_t segment_length = 0;
     size_t block_size;
 
-    int adpcm_block_index = -1;
+    int adpcm_block_index = INT32_MIN;      /* (-1: the block before the buffer) */
     uint32_t adpcm_block[36*2/4];
     MCPXAPUVoiceFilter *const vf = &d->vp.filters[v];
     const int16_t *adpcm_decoded = vf->adpcm_pcm;
@@ -1559,8 +1574,8 @@ static int voice_get_samples(MCPXAPUState *d, uint8_t *c, uint32_t v,
 
     // FIXME: Restructure this loop
     int sample_count = 0;
-    for (; (sample_count < num_samples_requested) && (cbo <= ebo);
-         sample_count++, cbo++) {
+    for (; sample_count < num_samples_requested && !voice_past_end(cbo, ebo, stream);
+         sample_count++, cbo = cbo > ebo ? (cbo + 1) % VOICE_OFFSETS : cbo + 1) {
 #if XBASED_AUDIO_SKIP_MUTED
         /* Muted voice: skip the per-sample int->float DECODE (adpcm_decode /
          * ldXX / host-RAM reads) and write silence instead. `continue` jumps to
@@ -1576,6 +1591,9 @@ static int voice_get_samples(MCPXAPUState *d, uint8_t *c, uint32_t v,
 #endif
         if (adpcm) {
             unsigned int block_index = cbo / ADPCM_SAMPLES_PER_BLOCK;
+            if (cbo > ebo) {
+                block_index -= VOICE_OFFSETS / ADPCM_SAMPLES_PER_BLOCK; /* before the start: below 0 */
+            }
             unsigned int block_position = cbo % ADPCM_SAMPLES_PER_BLOCK;
             if (adpcm_block_index != block_index) {
                 uint32_t linear_addr = block_index * block_size;
@@ -1587,7 +1605,7 @@ static int voice_get_samples(MCPXAPUState *d, uint8_t *c, uint32_t v,
                            &d->ram_ptr[vp_ram_addr(d, addr, block_size)],
                            block_size); // FIXME: Use idiomatic DMA function
                 } else {
-                    linear_addr += ba;
+                    linear_addr = (linear_addr + ba) % VOICE_OFFSETS;
                     for (unsigned int word_index = 0;
                          word_index < (9 * samples_per_block); word_index++) {
                         uint64_t addr = get_data_ptr(d, d->regs[NV_PAPU_VPSGEADDR],
@@ -1623,7 +1641,7 @@ static int voice_get_samples(MCPXAPUState *d, uint8_t *c, uint32_t v,
             } else {
                 /* the buffer's page looked up once per page, not per sample
                  * (a read of the guest's page table each) */
-                uint32_t linear_addr = ba + cbo * block_size;
+                uint32_t linear_addr = (ba + cbo * block_size) % VOICE_OFFSETS;
                 if (linear_addr / APU_PAGE_SIZE != pcm_page) {
                     pcm_page = linear_addr / APU_PAGE_SIZE;
                     pcm_page_base = get_data_ptr(d, d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF,
@@ -1665,7 +1683,11 @@ static int voice_get_samples(MCPXAPUState *d, uint8_t *c, uint32_t v,
         }
     }
 
-    if (cbo >= ebo) {
+    /* Past the end only: EBO is the last sample played (DirectSound sets it to
+     * the length less one), and a block read may stop right before it. Taken
+     * for the end there, a loop lost its last sample, one pass in 32 or every
+     * one by its length: a tick in the sound. */
+    if (voice_past_end(cbo, ebo, stream)) {
         if (stream) {
             d->vp.ssl[v].ssl_seg += 1;
             cbo = 0;
@@ -1701,6 +1723,7 @@ static void voice_fill_block(MCPXAPUState *d, uint8_t *c, uint16_t v,
                              MCPXAPUVoiceFilter *vf)
 {
     int sample_count = 0;
+    bool none = false;
     while (sample_count < NUM_SAMPLES_PER_FRAME) {
         int active = voice_get_mask_nolock(d, c, v, NV_PAVS_VOICE_PAR_STATE,
                                     NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
@@ -1710,9 +1733,12 @@ static void voice_fill_block(MCPXAPUState *d, uint8_t *c, uint16_t v,
         int count = voice_get_samples(
             d, c, v, (float(*)[2]) & vf->resample_buf[2 * sample_count],
             NUM_SAMPLES_PER_FRAME - sample_count);
-        if (count < 0) {
+        /* none twice running: a loop that starts past its end (one of none is
+         * a play offset past it, taken back to the loop's start) */
+        if (count < 0 || (!count && none)) {
             break;
         }
+        none = !count;
         sample_count += count;
     }
 
@@ -1863,6 +1889,24 @@ static inline void route_gain_ramp(float g[NUM_SAMPLES_PER_FRAME], float from,
  * frame's (the shares' added in, voice_work_share) */
 static float g_vp_sample6[NUM_SAMPLES_PER_FRAME][6];
 
+/* A voice placed by its HRTF entry, its first four routes the two ears': one
+ * of the 64 that can be, on the 3D list, or on the multipass one with an
+ * entry of its own. The 64 play 2D sounds too, on the 2D list as any other
+ * voice, each route in the bin it names: DirectSound hands them out for
+ * those as well. By their number alone they were all 3D, and without an
+ * entry those four routes were silent: Knockout Kings 2002 mixes its sound
+ * itself into a voice a speaker, voices 2Eh-33h, and only the left one, on
+ * its fifth route, was heard (#142). */
+static bool voice_is_3d(MCPXAPUState *d, uint8_t *c, uint16_t v, int list)
+{
+    if (v >= MCPX_HW_MAX_3D_VOICES || list == VOICE_LIST_2D) {
+        return false;
+    }
+    return list == VOICE_LIST_3D ||
+           voice_get_mask_nolock(d, c, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
+                                 NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE) != HRTF_NULL_HANDLE;
+}
+
 static void voice_process(MCPXAPUState *d, uint8_t *c,
                           float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
                           float sample_buf[NUM_SAMPLES_PER_FRAME][2],
@@ -1871,7 +1915,7 @@ static void voice_process(MCPXAPUState *d, uint8_t *c,
 {
     assert(v < MCPX_HW_MAX_VOICES);
     MCPXAPUVoiceFilter *vf = &d->vp.filters[v];
-    const bool three_d = v < MCPX_HW_MAX_3D_VOICES;
+    const bool three_d = voice_is_3d(d, c, v, voice_list);
     bool stereo = voice_get_mask_nolock(d, c, v, NV_PAVS_VOICE_CFG_FMT,
                                  NV_PAVS_VOICE_CFG_FMT_STEREO);
     unsigned int channels = stereo ? 2 : 1;
@@ -2451,7 +2495,7 @@ static void voice_process(MCPXAPUState *d, uint8_t *c,
     }
 }
 
-static void get_voice_bin_src_dst(MCPXAPUState *d, uint8_t *c, int v,
+static void get_voice_bin_src_dst(MCPXAPUState *d, uint8_t *c, int v, int list,
                                   uint32_t *src, uint32_t *dst, uint32_t *clr)
 {
     uint32_t src_v = 0;
@@ -2472,7 +2516,7 @@ static void get_voice_bin_src_dst(MCPXAPUState *d, uint8_t *c, int v,
     }
 
     int bin[8];
-    if (v < MCPX_HW_MAX_3D_VOICES) {
+    if (voice_is_3d(d, c, v, list)) {
         bin[0] = d->vp.hrtf_submix[0];
         bin[1] = d->vp.hrtf_submix[1];
         bin[2] = d->vp.hrtf_submix[2];
@@ -2739,7 +2783,7 @@ static void voice_work_schedule(MCPXAPUState *d, uint8_t *c)
     uint32_t mp_bins = 0;
     for (int i = 0; i < vwd->queue_len; i++) {
         uint32_t src, dst, clr;
-        get_voice_bin_src_dst(d, c, vwd->queue[i].voice, &src, &dst, &clr);
+        get_voice_bin_src_dst(d, c, vwd->queue[i].voice, vwd->queue[i].list, &src, &dst, &clr);
         if ((src && (src != MULTIPASS_BIN_MASK || clr != MULTIPASS_BIN_MASK)) ||
             (!src && !(dst & MULTIPASS_BIN_MASK) &&
              (dirty & MULTIPASS_BIN_MASK))) {
@@ -2753,7 +2797,7 @@ static void voice_work_schedule(MCPXAPUState *d, uint8_t *c)
 
     for (int i = 0; i < vwd->queue_len; i++) {
         uint32_t src, dst, clr;
-        get_voice_bin_src_dst(d, c, vwd->queue[i].voice, &src, &dst, &clr);
+        get_voice_bin_src_dst(d, c, vwd->queue[i].voice, vwd->queue[i].list, &src, &dst, &clr);
 
         if (serial) {
             group = true;

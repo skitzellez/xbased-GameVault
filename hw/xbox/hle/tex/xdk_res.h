@@ -52,9 +52,9 @@ typedef struct HleResDesc {
     uint32_t levels;        /* 0 = full chain */
     uint32_t length;        /* VB/IB/push/fixup bytes; palette entries */
     uint32_t pitch;         /* linear formats: row pitch in bytes, 0 = XDK
-                               minimum (align64(w * bpp / 8)); otherwise a
-                               multiple of 64 in [minimum, 16384]. Ignored
-                               for non-linear formats. */
+                               minimum (align64(w * bpp / 8)). A header's is a
+                               multiple of 64, the texture unit's register any
+                               number of bytes. Ignored for non-linear formats. */
     bool border;            /* texels stored with the NV2A's texture border
                                (Format BORDER_SOURCE_TEXTURE, bit 3 clear):
                                swizzled 2D and cube textures, hle_res_level */
@@ -63,7 +63,7 @@ typedef struct HleResDesc {
 typedef struct HleResInfo {
     uint32_t common;        /* refcount 1 | type | D3DCREATED */
     uint32_t format;
-    uint32_t size;
+    uint32_t size;          /* (its pitch in 64 bytes: rounded down where it isn't a multiple) */
     uint32_t levels;
     uint32_t bytes;         /* data allocation */
     uint32_t hdr_bytes;     /* header allocation */
@@ -85,8 +85,7 @@ void hle_res_level(const HleResDesc *d, uint32_t level, uint32_t *sw, uint32_t *
 uint32_t hle_res_subresource(const HleResDesc *d, uint32_t face, uint32_t level,
                              uint32_t *pitch);
 /* Decodes a header back into a description (adopted / XPR resources). A
- * linear header keeps its Size pitch; one whose pitch is below the row's
- * minimum is rejected. */
+ * linear header keeps its Size pitch. */
 bool hle_res_from_header(uint32_t common, uint32_t format, uint32_t size,
                          HleResDesc *out);
 

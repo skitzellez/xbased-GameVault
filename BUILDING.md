@@ -1,7 +1,7 @@
 # Building xbased
 
-xbased builds with clang and CMake on Windows (MSYS2), Linux and macOS, and for
-Android with the NDK. The third-party
+xbased builds with clang (16 or newer for ARM64) and CMake on Windows (MSYS2),
+Linux and macOS, and for Android with the NDK. The third-party
 sources are fetched at pinned versions by `tools/fetch_deps.sh` into a `deps`
 folder beside the repository:
 
@@ -14,22 +14,23 @@ folder beside the repository:
 
 The shader presets (the CRT filter's and the video signal's, `shaders/`) run
 through librashader, a library loaded at run time from beside the executable;
-the build copies it there from `deps/librashader`. On Windows
-`tools/fetch_deps.sh` downloads its release's DLL. No Linux or macOS build of it
-is published: `tools/fetch_deps.sh` builds it from source when Rust's `cargo` is
-installed (https://rustup.rs), and without it the build simply has no presets.
+the build copies it there from `deps/librashader`. `tools/fetch_deps.sh` builds
+it from source when Rust's `cargo` is installed (https://rustup.rs; on Windows
+its MSVC toolchain, with Visual Studio's build tools). Without it, Windows x64
+gets the DLL of librashader's own release, which needs the DirectX 9 and Visual
+C++ runtimes on the PC, and the other systems' builds simply have no presets.
 Android's is built separately (see Android below).
 
 The executable is built from the `xbased` target and named `xbased`.
 
-## Windows (x64)
+## Windows (x64 and ARM64)
 
-1. Install [MSYS2](https://www.msys2.org/) and open the **MSYS2 CLANG64** shell.
+1. Install [MSYS2](https://www.msys2.org/) and open the **MSYS2 CLANG64** shell,
+   or the **MSYS2 CLANGARM64** one on a PC with an ARM64 processor.
 2. Install the toolchain:
 
    ```bash
-   pacman -S --needed git mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld \
-     mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-python
+   pacman -S --needed git unzip $MINGW_PACKAGE_PREFIX-{clang,lld,cmake,ninja,python,zlib}
    ```
 
 3. Get the source, fetch the dependencies and build:
@@ -44,13 +45,27 @@ The executable is built from the `xbased` target and named `xbased`.
    ```
 
 `../build/win/xbased.exe` runs from the build folder (its fonts and mods are copied
-beside it). It imports only system DLLs, so it runs on any Windows 10/11 x64 with a
-Vulkan 1.1 driver.
+beside it). It imports only system DLLs, so it runs on any Windows 10/11 for its
+processor with a Vulkan 1.1 driver. On ARM64 the Xbox's code runs through the ARM
+translator (`native/cpu/a64`), as on Linux ARM64.
 
 To make the release folder and zip in `../dist` (PowerShell):
 
 ```powershell
 tools\release\package_windows.ps1
+```
+
+An x64 PC can build the ARM64 version too, from the CLANG64 shell. It needs a
+folder with two things: `root/`, where MSYS2's packages `headers`, `crt`,
+`winpthreads`, `libwinpthread`, `libc++`, `libunwind`, `zlib` and
+`windows-default-manifest` of `mingw-w64-clang-aarch64` are unpacked, and `res/`,
+the `lib/clang/<version>` folder of clang with the libraries of the package
+`compiler-rt` for ARM64 in it.
+
+```bash
+cmake -S native -B ../build/win-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE=native/cmake/aarch64-windows.cmake -DXBASED_WIN_A64=/path/to/folder
+cmake --build ../build/win-arm64 --target xbased
 ```
 
 ## Linux (x86-64)
@@ -231,6 +246,15 @@ tools\release\package_xbox.ps1 -Cert <your .pfx>
 ```
 
 `docs/XBOX.md` explains how to install it on the console.
+
+## The release packages
+
+`.github/workflows/packages.yml` builds every package but the Xbox's on GitHub's
+own machines, each on its system, with the commands above: by pushing a branch
+named `release-<version>`, or by hand from the Actions tab once it's in the
+default branch. The packages end up in the run's artifacts. The APK gets the release's key in
+a job of its own, which only runs in this repository's `release-*` branches. Anywhere else it
+stays with the debug key (see Android above).
 
 ## Options
 

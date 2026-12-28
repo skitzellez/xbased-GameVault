@@ -76,6 +76,10 @@ static const NcStateSection k_sections[] = {
     {NC_TAG('C', 'A', 'C', 'H'), "CACHE", NC_STATE_V_CACHE, NC_STATE_MIN_CACHE, nc_cache_state_save, nc_cache_state_load,
      true},
     {NC_TAG('F', 'I', 'L', 'E'), "FILE", NC_STATE_V_FILE, NC_STATE_MIN_FILE, nc_file_state_save, nc_file_state_load},
+    /* the I/O completion ports: only in a state of a title that has one
+     * (a state from before it: they're made again from its handles) */
+    {NC_TAG('P', 'O', 'R', 'T'), "PORT", NC_STATE_V_PORT, NC_STATE_MIN_PORT, nc_port_state_save, nc_port_state_load,
+     true, nc_port_state_absent, nc_port_state_wanted},
     {NC_TAG('N', 'V', '2', 'A'), "NV2A", NC_STATE_V_NV2A, NC_STATE_MIN_NV2A, nc_nv2a_state_save, nc_nv2a_state_load},
     {NC_TAG('M', 'I', 'S', 'C'), "MISC", NC_STATE_V_MISC, NC_STATE_MIN_MISC, nc_misc_state_save, nc_misc_state_load},
     {NC_TAG('P', 'B', 'D', ' '), "PBD", NC_STATE_V_PBD, NC_STATE_MIN_PBD, nc_pbd_state_save, nc_pbd_state_load},
@@ -339,9 +343,12 @@ const char *nc_state_save_begin(const char *path)
 static const char *identity_check(const NcStateInfo *info, const NcStateInfo *want)
 {
     static char why[256];
-    if (info->title_id != want->title_id || memcmp(info->xbe_sha1, want->xbe_sha1, sizeof(want->xbe_sha1)) != 0) {
+    if (info->title_id != want->title_id) {
         snprintf(why, sizeof(why), "the state is of another game (%08x, this is %08x)", info->title_id, want->title_id);
         return why;
+    }
+    if (memcmp(info->xbe_sha1, want->xbe_sha1, sizeof(want->xbe_sha1)) != 0) {
+        return "the state was made with another version of this game";
     }
     if (!disc_is(info, want)) {
         return "the state was made with another copy of this game's disc";

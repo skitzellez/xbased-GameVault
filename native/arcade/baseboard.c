@@ -14,6 +14,7 @@
 #include "native/arcade/arcstate.h"
 #include "native/arcade/card.h"
 #include "native/arcade/chihiro.h"
+#include "native/arcade/iccard.h"
 #include "native/arcade/jvs.h"
 #include "native/arcade/profiles.h"
 #include "native/core/nc.h"
@@ -583,6 +584,24 @@ static void wheel_poll(Board *b)
     b->wheel_on = on;
 }
 
+/* the n bytes in buf, received by a serial port, for the game to read on an
+ * endpoint, and their count in the request's answer */
+static void uart_received(Board *b, int ep, const uint8_t *buf, int n, uint8_t *data, int len)
+{
+    if (len > 5) {
+        data[1] = 0;
+        data[4] = (uint8_t)n, data[5] = (uint8_t)(n >> 8);
+    }
+    ep_in(&b->in[ep], buf, n);
+}
+
+/* how much of a buffer of size bytes a request for index of them (0: all
+ * there is) fills */
+static int uart_room(int index, size_t size)
+{
+    return index == 0 || index > (int)size ? (int)size : index;
+}
+
 static int serial_control(NcUsbDev *d, const uint8_t *setup, uint8_t *data, int len)
 {
     Board *b = d->opaque;
@@ -598,20 +617,17 @@ static int serial_control(NcUsbDev *d, const uint8_t *setup, uint8_t *data, int 
         ep_in(&b->in[1], b->nv + NV_EEPROM1 + (value & 0x1FFF),
               (index & 255) <= 0x2000 - (value & 0x1FFF) ? index & 255 : 0);
         break;
-    case 0x1A: {                                /* what uart 0 received (the card reader), on endpoint 2 */
-        const int cap = index == 0 || index > (int)sizeof(b->uart0_buf) ? (int)sizeof(b->uart0_buf) : index;
-        const int n = nc_card_tx(b->uart0_buf, cap);
-        if (len > 5) {
-            data[1] = 0;
-            data[4] = (uint8_t)n, data[5] = (uint8_t)(n >> 8);
-        }
-        ep_in(&b->in[2], b->uart0_buf, n);
+    case 0x1A:                                  /* what uart 0 received (the card reader), on endpoint 2 */
+        uart_received(b, 2, b->uart0_buf, nc_card_tx(b->uart0_buf, uart_room(index, sizeof(b->uart0_buf))), data, len);
         break;
-    }
     case 0x22:                                  /* bytes for uart 0 to send, on endpoint 2 */
         ep_out(&b->out[2], NULL, index);
         break;
     case 0x1B: {                                /* what uart 1 received, on endpoint 3 */
+        if (nc_iccard_present()) {
+            uart_received(b, 3, b->uart_buf, nc_iccard_tx(b->uart_buf, uart_room(index, sizeof(b->uart_buf))), data, len);
+            break;
+        }
         wheel_poll(b);
         int n = index == 0 || index > b->reply_len ? b->reply_len : index;
         if (b->mode == SERIAL_RS232 && n > 0) {
@@ -630,14 +646,10 @@ static int serial_control(NcUsbDev *d, const uint8_t *setup, uint8_t *data, int 
                 b->wheel_h = h, b->wheel_frame = f, b->wheel_ns = now;
             }
         }
-        if (len > 5) {
-            data[1] = 0;
-            data[4] = (uint8_t)n, data[5] = (uint8_t)(n >> 8);
-        }
         memcpy(b->uart_buf, b->reply, (size_t)n);
         memmove(b->reply, b->reply + n, (size_t)(b->reply_len - n));
         b->reply_len -= n;
-        ep_in(&b->in[3], b->uart_buf, n);
+        uart_received(b, 3, b->uart_buf, n, data, len);
         break;
     }
     case 0x23:                                  /* bytes for uart 1 to send, on endpoint 3 */
@@ -717,6 +729,9 @@ static int board_data(NcUsbDev *d, bool in, int ep, uint8_t *buf, int len)
     } else if (d->dev_desc == k_serial_dev && ep == 2) {
         nc_card_rx(buf, n);                     /* uart 0: the card reader */
         e->remain -= n;
+    } else if (d->dev_desc == k_serial_dev && ep == 3 && nc_iccard_present()) {
+        nc_iccard_rx(buf, n);                   /* uart 1: Gundam's */
+        e->remain -= n;
     } else if (d->dev_desc == k_serial_dev && ep == 3 && b->mode == SERIAL_RS232) {
         e->remain -= n;                         /* the wheel's force: taken, */
         wheel_packet(buf, n);
@@ -754,6 +769,7 @@ static void board_reset(NcUsbDev *d)
     b->wheel_on = false;
     if (d->dev_desc == k_serial_dev) {
         nc_card_reset();
+        nc_iccard_reset();
         g_drive_spring = g_drive_center = 0;
         nc_wheel_force_off();
     }
@@ -837,7 +853,10 @@ NcUsbDev *nc_baseboard_serial_new(void)
 {
     NcUsbDev *d = board_new("baseboard-serial", k_serial_dev, k_serial_cfg, sizeof(k_serial_cfg), serial_control);
     if (d) {
+        const NcChihiroBootId *id = nc_chihiro_game();
+        const NcArcGame *g = id ? nc_arc_game_boot(id->game_id) : NULL;
         g_serial_board = d->opaque;
+        nc_iccard_start(g && g->kind == NC_ARC_TWIN && g->card);
     }
     return d;
 }

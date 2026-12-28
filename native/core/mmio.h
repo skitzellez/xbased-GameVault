@@ -50,13 +50,15 @@ bool nc_ram_fault_reads(const siginfo_t *info, void *ucontext);
  * lets the access run on its own). */
 bool nc_ram_emulate(NcVm *vm, const siginfo_t *info, void *ucontext,
                     void (*stored)(uint32_t pa, uint32_t n));
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
 /* Host pages larger than the guest's (vm.c): a fault a neighbouring guest
  * page's protection made, the access made by the host. 1 made; 2 the fault
- * is the guest page at *real's own, handled as if there; 0 neither. And how
- * many so far. */
+ * is the guest page at *real's own, handled as if there; 0 neither. stored:
+ * a store made, told before it; beside: a page of the same host page, not
+ * stored to, counted written so that the host page opens
+ * (nc_vm_grp_stored). And how many so far. */
 int nc_vm_grp_fault(NcVm *vm, const siginfo_t *info, void *ucontext, void (*stored)(uint32_t pa, uint32_t n),
-                    uint32_t *real);
+                    void (*beside)(uint32_t pa, uint32_t n), uint32_t *real);
 extern uint64_t g_nc_grp_faults;
 #endif
 

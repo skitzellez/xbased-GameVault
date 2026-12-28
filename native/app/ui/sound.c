@@ -52,7 +52,7 @@ static float *make(int which, int *frames)
 {
     /* a launch's as long as its picture breaking (GO_OUT, dash.c): all of it
      * heard before the game starts; the way back's as long, the same backwards */
-    static const float k_len[SND_COUNT] = {0.16f, 0.42f, 0.30f, 0.20f, 0.36f, 1.1f, 1.1f};
+    static const float k_len[SND_COUNT] = {0.16f, 0.42f, 0.30f, 0.20f, 0.36f, 0.55f, 0.55f};
     const int n = (int)(k_len[which] * RATE);
     float *o = calloc((size_t)n * 2, sizeof(float));
     switch (which) {
@@ -94,11 +94,11 @@ static float *make(int which, int *frames)
             o[i * 2] += lp * env;
             o[i * 2 + 1] += lp * env;
         }
-        tone(o, n, 0.25f, 440, 880, 0.08f, 3);
-        tone(o, n, 0.35f, 660, 1320, 0.07f, 3);
-        echo(o, n, 0.11f, 0.35f);
-        /* faded out over its last 60 ms: nothing cut off as the game starts */
-        const int fade = (int)(0.06f * RATE);
+        tone(o, n, 0.125f, 440, 880, 0.08f, 6);
+        tone(o, n, 0.175f, 660, 1320, 0.07f, 6);
+        echo(o, n, 0.055f, 0.35f);
+        /* faded out over its last 30 ms: nothing cut off as the game starts */
+        const int fade = (int)(0.03f * RATE);
         for (int i = n - fade; i < n; i++) {
             const float g = (float)(n - i) / fade;
             o[i * 2] *= g;

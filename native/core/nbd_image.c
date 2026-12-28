@@ -6,6 +6,7 @@
  */
 #include "native/core/nbd_image.h"
 #include "native/core/nc.h"
+#include "native/net/share.h"
 
 #include <errno.h>
 #include <pthread.h>

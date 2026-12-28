@@ -21,11 +21,13 @@ typedef struct HleDispSlot {
     bool held;
     bool written;               /* its copy submitted (hle_disp_end_write) */
     uint32_t swap_id;
+    uint32_t pa;                /* the guest memory it is a frame of (HleCmdSwap) */
     uint64_t value;
     uint64_t due_ns;            /* when it is due on screen (hle_disp_present_at; 0: as it comes) */
     int64_t front_ns;           /* when it was made front (0: not yet), */
     bool timed;                 /* ... and its GPU's end counted against that (gpu_ended) */
     bool early;                 /* the presenter's before its flip (hle_disp_end_write) */
+    bool movie;                 /* a movie's frame (HleCmdSwap) */
 } HleDispSlot;
 
 static struct {
@@ -39,7 +41,8 @@ static struct {
     bool present_late;          /* hle_disp_present_late */
     uint32_t want;              /* ... the latest swap presented before it was written */
     uint64_t want_due;          /* ... and when it is due */
-    uint32_t fronts;            /* frames made front so far (hle_disp_wait_front) */
+    uint32_t fronts;            /* frames made front so far (hle_disp_wait_front), */
+    int64_t fronts_ns;          /* the last when */
     unsigned behind;            /* frames in a row the GPU ended after their flip (gpu_ended), */
     int64_t behind_ns;          /* ... at least this long after it (0: not looked at) */
 } g_disp;
@@ -121,17 +124,7 @@ static bool slot_create(HleDispSlot *s, uint32_t w, uint32_t h)
     if (T.vkCreateImage(g_hvk.dev, &ici, NULL, &s->img) != VK_SUCCESS) {
         return false;
     }
-    VkMemoryRequirements mr;
-    T.vkGetImageMemoryRequirements(g_hvk.dev, s->img, &mr);
-    int mt = hle_vk_memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
-    if (mt < 0) {
-        mt = hle_vk_memtype(mr.memoryTypeBits, 0, 0);
-    }
-    VkMemoryAllocateInfo mai = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt };
-    if (mt < 0 || T.vkAllocateMemory(g_hvk.dev, &mai, NULL, &s->mem) != VK_SUCCESS ||
-        T.vkBindImageMemory(g_hvk.dev, s->img, s->mem, 0) != VK_SUCCESS) {
+    if (!hle_vk_image_memory(s->img, &s->mem, "memory (display)")) {
         return false;
     }
     VkImageViewCreateInfo vci = {
@@ -158,12 +151,15 @@ int hle_disp_init(uint32_t w, uint32_t h)
     if (g_disp.w == w && g_disp.h == h && g_disp.s[0].img) {
         return 0;
     }
-    /* the presenter's reads of the old images submitted (use), then done */
+    /* the presenter's reads of the old images submitted (use), then done.
+     * use is given back now and then: the window's thread waits for it, and
+     * one of those reads may wait for that thread (hle_vk_idle) */
     hle_mutex_lock(&g_disp.use);
-    hle_vk_queue_lock();
-    const VkResult r = T.vkDeviceWaitIdle(g_hvk.dev);
-    hle_vk_queue_unlock();
-    hle_vk_check(r, "vkDeviceWaitIdle (display)");
+    while (hle_vk_idle(50000000ull, "the queue's end (display)") == VK_TIMEOUT) {
+        hle_mutex_unlock(&g_disp.use);
+        g_usleep(2000);
+        hle_mutex_lock(&g_disp.use);
+    }
     hle_mutex_lock(&g_disp.lock);
     for (int i = 0; i < HLE_DISP_SLOTS; i++) {
         slot_free_vk(&g_disp.s[i]);
@@ -280,6 +276,14 @@ VkImage hle_disp_image(int slot)
     return g_disp.s[slot].img;
 }
 
+/* A frame for the presenter, which may be waiting for it (hle_disp_wait_front) */
+static void one_more_front(void)
+{
+    g_disp.fronts++;
+    g_disp.fronts_ns = hle_now_ns();
+    hle_cond_broadcast(&g_disp.cond);
+}
+
 /* Slot i (holding swap_id) becomes the front image; the front one before
  * and older frames not shown are let go. Under the lock. The presenter
  * takes it once its copy is submitted (hle_disp_end_write), so a front
@@ -300,15 +304,32 @@ static void to_front(int i, uint32_t swap_id)
     g_disp.s[i].front_ns = hle_now_ns();
     g_disp.st.presented++;
     if (g_disp.s[i].written && !g_disp.s[i].early) {
-        g_disp.fronts++;
-        hle_cond_broadcast(&g_disp.cond);   /* a presenter waiting for it (hle_disp_wait_front) */
+        one_more_front();
     }
     hle_hitch_frame(swap_id, HLE_FR_FRONT);
 }
 
-int hle_disp_begin_write(uint32_t swap_id, uint64_t value)
+/* The oldest frame waiting for its flip, not in the presenter's hands nor on
+ * screen before it (early); of those drawn over by a frame at pa, when given.
+ * -1: none. Under the lock. */
+static int slot_waiting(uint32_t pa)
+{
+    const HleDispSlot *shown = pa ? shown_slot() : NULL;
+    int pick = -1;
+    for (int i = 0; i < HLE_DISP_SLOTS; i++) {
+        const HleDispSlot *s = &g_disp.s[i];
+        if ((s->state == SLOT_PENDING || s->state == SLOT_READY) && !s->held && (!pa || (s->pa == pa && s != shown)) &&
+            (pick < 0 || s->swap_id < g_disp.s[pick].swap_id)) {
+            pick = i;
+        }
+    }
+    return pick;
+}
+
+int hle_disp_begin_write(uint32_t swap_id, uint64_t value, uint32_t pa, bool movie)
 {
     HLE_RUN_STATIC(unsigned, s_none, 0)
+    HLE_RUN_STATIC(unsigned, s_let_go, 0)
     hle_mutex_lock(&g_disp.lock);
     int pick = -1;
     bool any = false;
@@ -335,6 +356,14 @@ int hle_disp_begin_write(uint32_t swap_id, uint64_t value)
                 pick = i;
             }
         }
+        /* none: a frame waiting that the console never shows now, this one
+         * drawn over it in its memory, or flipped to already. Its flip waited
+         * for instead may not come: the title's D3D lost it, or its CPU is
+         * waiting for the GPU's work behind this very swap (#782) */
+        const bool flipped = g_disp.present_late && swap_id <= g_disp.want;
+        if (pick < 0 && (pa || flipped) && (pick = slot_waiting(flipped ? 0 : pa)) >= 0) {
+            g_disp.st.dropped++;
+        }
         int64_t waited = g_get_monotonic_time() - t0;
         if (pick >= 0 || waited >= 300000) {
             break;
@@ -342,24 +371,20 @@ int hle_disp_begin_write(uint32_t swap_id, uint64_t value)
         if (waited >= 100000) {
             /* nothing presented for 100 ms (guest paused?): drop the oldest
              * unpresented frame instead of stalling the render thread */
-            uint32_t oldest = UINT32_MAX;
-            for (int i = 0; i < HLE_DISP_SLOTS; i++) {
-                HleDispSlot *s = &g_disp.s[i];
-                if ((s->state == SLOT_PENDING || s->state == SLOT_READY) && !s->held &&
-                    s->swap_id < oldest) {
-                    oldest = s->swap_id;
-                    pick = i;
-                }
-            }
+            pick = slot_waiting(0);
             if (pick >= 0) {
                 g_disp.st.dropped++;
+                if (s_let_go++ < 4) {
+                    hle_log("xbased-hle-back", "display: no flip in the %d ms swap %u waited for a slot: swap %u let go",
+                            (int)(waited / 1000), swap_id, g_disp.s[pick].swap_id);
+                }
                 break;
             }
         }
         g_disp.st.write_waits++;
-        uint32_t pa = hle_hitch_enter(HLE_ACT_DISPLAY);
+        const uint32_t was = hle_hitch_enter(HLE_ACT_DISPLAY);
         hle_cond_timedwait(&g_disp.cond, &g_disp.lock, 50);
-        hle_hitch_leave(pa);
+        hle_hitch_leave(was);
     }
     if (pick >= 0) {
         HleDispSlot *s = &g_disp.s[pick];
@@ -367,11 +392,13 @@ int hle_disp_begin_write(uint32_t swap_id, uint64_t value)
         s->written = false;
         gpu_ended(s, 0);
         s->swap_id = swap_id;
+        s->pa = pa;
         hle_hitch_frame(swap_id, HLE_FR_WRITE);
         s->value = value;
         s->due_ns = 0;
         s->front_ns = 0;
         s->timed = s->early = false;
+        s->movie = movie;
         g_disp.st.written++;
         if (g_disp.present_late && swap_id <= g_disp.want) {
             s->due_ns = swap_id == g_disp.want ? g_disp.want_due : 0;
@@ -392,8 +419,7 @@ void hle_disp_end_write(int slot)
     s->written = true;
     s->early = s->state == SLOT_PENDING && early_now();
     if (s->state == SLOT_FRONT || s->early) {
-        g_disp.fronts++;                  /* presented while it was written: shown now */
-        hle_cond_broadcast(&g_disp.cond);
+        one_more_front();                 /* presented while it was written: shown now */
     }
     hle_mutex_unlock(&g_disp.lock);
 }
@@ -472,7 +498,7 @@ bool hle_disp_acquire(HleDispFrame *f)
         }
         s->held = true;
         *f = (HleDispFrame){ (int)(s - g_disp.s), g_disp.gen, s->swap_id, g_disp.w, g_disp.h, s->value, s->img,
-                             s->view, s->due_ns };
+                             s->view, s->due_ns, s->movie };
         found = true;
     }
     hle_mutex_unlock(&g_disp.lock);
@@ -558,11 +584,6 @@ uint32_t hle_disp_gamma_seq(void)
     return hle_atomic_load_acquire(&g_gamma.seq);
 }
 
-uint32_t hle_disp_fronts(void)
-{
-    return hle_atomic_load_acquire(&g_disp.fronts);
-}
-
 bool hle_disp_wait_front(uint32_t seen, int ms)
 {
     if (!hle_atomic_load_acquire(&g_disp.inited)) {
@@ -577,21 +598,22 @@ bool hle_disp_wait_front(uint32_t seen, int ms)
     return fresh;
 }
 
-bool hle_disp_front(uint32_t *gen, uint32_t *swap_id)
+bool hle_disp_front(HleDispLook *l)
 {
-    bool found = false;
+    *l = (HleDispLook){ 0 };
     if (!hle_atomic_load_acquire(&g_disp.inited)) {
         return false;
     }
     hle_mutex_lock(&g_disp.lock);
     const HleDispSlot *s = shown_slot();
     if (s) {
-        *gen = g_disp.gen;
-        *swap_id = s->swap_id;
-        found = true;
+        l->gen = g_disp.gen;
+        l->swap_id = s->swap_id;
     }
+    l->fronts = g_disp.fronts;
+    l->came_ns = (uint64_t)g_disp.fronts_ns;
     hle_mutex_unlock(&g_disp.lock);
-    return found;
+    return s != NULL;
 }
 
 bool hle_disp_gamma(uint8_t rgb[3][256], bool *identity, uint32_t *gen)

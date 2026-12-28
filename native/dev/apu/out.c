@@ -76,8 +76,10 @@ static struct {
     pthread_mutex_t mu;      /* the stream's pause, app_paused */
     bool app_paused;
     uint32_t callbacks, short_callbacks;
-    uint32_t asked_max;      /* the most bytes one callback asked for */
-    uint32_t fed_callbacks;  /* callbacks since the first frame came, to 64 (fill) */
+    uint32_t takes;          /* the bytes the device takes at a time (took) */
+    int64_t took_us;         /* the last callback's time */
+    uint32_t took, times;    /* bytes taken, in how many times, since the last measure */
+    bool measured;           /* its first times over */
     /* the run's ring there for fill (apu_out_open to apu_out_stop), and the
      * fills under way: the stream outlives the run */
     bool live;
@@ -87,14 +89,23 @@ static struct {
     bool drain_on, drain_stop;
     /* the stream's shape as opened (the process's, with the stream) */
     int open_channels, open_samples;
+    int fine;                /* nc_speed_fine as the stream plays it */
 } g_out = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+/* SDL follows the default device itself (a headset plugged in, the default
+ * changed in Windows' settings): one stream, kept for the process (each
+ * run's open takes it over; a run of another shape opens a new one). Its
+ * callback asks for what the device will play next; the ring gives it,
+ * padded with silence. The volume is the front end's, kept too. */
+static SDL_AudioStream *g_sdl;
+static float g_volume = 1.0f;
 
 int apu_out_queued(void)
 {
     return (int)(apu_ld_acq(&g_out.head) - apu_ld_acq(&g_out.tail));
 }
 
-void apu_out_push(const void *frame, int bytes)
+static void push(const void *frame, int bytes)
 {
     const uint64_t head = g_out.head;
     assert(head + (uint64_t)bytes - apu_ld_acq(&g_out.tail) <= g_out.cap);
@@ -103,6 +114,76 @@ void apu_out_push(const void *frame, int bytes)
     memcpy(g_out.buf + at, frame, first);
     memcpy(g_out.buf, (const uint8_t *)frame + first, (uint32_t)bytes - first);
     apu_st_rel(&g_out.head, head + (uint64_t)bytes);
+}
+
+/* The console sped up n times (nc_speed): a frame out for every n of its
+ * own, its sound as fast without going up in pitch. Pieces of it of 2 *
+ * FAST_HOP samples, each n hops after the one before in the sound and one in
+ * what is heard, cross faded (overlap and add). */
+#define FAST_FRAME 256
+#define FAST_HOP   1024
+#define FAST_KEEP  32768                /* a power of 2, over 2 * FAST_HOP * (16 - 1) */
+
+static struct {
+    unsigned n;
+    uint64_t in, out;                   /* samples taken, given */
+    int16_t s[FAST_KEEP][6];
+} g_fast;
+
+static void push_fast(const int16_t *frame, unsigned n)
+{
+    const int ch = g_apu_out_channels;
+    if (g_fast.n != n) {
+        g_fast.n = n;
+        g_fast.in = g_fast.out = 0;
+    }
+    for (unsigned i = 0; i < FAST_FRAME; i++) {
+        memcpy(g_fast.s[(g_fast.in + i) % FAST_KEEP], frame + i * ch, 2 * (size_t)ch);
+    }
+    g_fast.in += FAST_FRAME;
+    if (g_fast.in < (g_fast.out + FAST_FRAME) * n) {
+        return;
+    }
+    int16_t o[FAST_FRAME * 6];
+    for (unsigned i = 0; i < FAST_FRAME; i++, g_fast.out++) {
+        const uint64_t piece = g_fast.out / FAST_HOP;
+        const int at = (int)(g_fast.out % FAST_HOP);
+        const int16_t *a = g_fast.s[(piece * FAST_HOP * n + (uint64_t)at) % FAST_KEEP];
+        const int16_t *b = piece ? g_fast.s[((piece - 1) * FAST_HOP * n + FAST_HOP + (uint64_t)at) % FAST_KEEP] : NULL;
+        for (int c = 0; c < ch; c++) {
+            o[i * (unsigned)ch + (unsigned)c] =
+                (int16_t)((a[c] * at + (b ? b[c] : 0) * (FAST_HOP - at)) / FAST_HOP);
+        }
+    }
+    push(o, FAST_FRAME * 2 * ch);
+}
+
+/* The console a little faster or slower than its own speed (nc_speed_fine):
+ * the device takes its sound as much faster or slower, up to a third of a
+ * semitone higher or lower. (mu held) */
+static void play_fine(void)
+{
+    g_out.fine = nc_speed_fine();
+    if (g_sdl) {
+        SDL_SetAudioStreamFrequencyRatio(g_sdl, 1.0f + (float)g_out.fine / 1e6f);
+    }
+}
+
+/* The frame thread's, a frame of 256 samples */
+void apu_out_push(const void *frame, int bytes)
+{
+    const unsigned n = nc_speed();
+    if (nc_speed_fine() != g_out.fine) {
+        pthread_mutex_lock(&g_out.mu);
+        play_fine();
+        pthread_mutex_unlock(&g_out.mu);
+    }
+    if (n > 1) {
+        push_fast(frame, n);
+        return;
+    }
+    g_fast.n = 1;
+    push(frame, bytes);
 }
 
 static int pop(uint8_t *out, int bytes)
@@ -117,9 +198,31 @@ static int pop(uint8_t *out, int bytes)
     return n;
 }
 
-int apu_out_asked_max(void)
+int apu_out_takes(void)
 {
-    return (int)apu_ld(&g_out.asked_max);
+    return (int)apu_ld(&g_out.takes);
+}
+
+/* How much the device takes at a time, the mean of 32: not what was asked at
+ * the open, nor always one callback's. PulseAudio asks for a quarter of its
+ * buffer; PipeWire, run at a longer period than asked (another program's, the
+ * system's settings), for several callbacks in a row, one time here. A thread
+ * that comes late takes more that once: the mean hardly moves. The first ones
+ * left out: the device fills its whole buffer as it starts. */
+static void took(int bytes)
+{
+    const int64_t now = apu_host_us();
+    const bool again = now - g_out.took_us > 2000;
+    g_out.took_us = now;
+    if (again && ++g_out.times > (g_out.measured ? 32 : 16)) {
+        if (g_out.measured) {
+            apu_st(&g_out.takes, g_out.took / 32);
+        }
+        g_out.measured = true;
+        g_out.times = 1;
+        g_out.took = 0;
+    }
+    g_out.took += (uint32_t)bytes;
 }
 
 void apu_out_stats(uint32_t *callbacks, uint32_t *short_callbacks)
@@ -129,13 +232,10 @@ void apu_out_stats(uint32_t *callbacks, uint32_t *short_callbacks)
 }
 
 /* One callback's worth: what the ring has, the rest silence (a short
- * callback). Its size is the device's, whatever was asked at the open:
- * PulseAudio and PipeWire can take larger periods than 512 frames, so the
- * frame thread keeps its watermarks from the largest callback seen
- * (apu_out_asked_max). It never waits: the callback runs on the device's
- * real-time thread, and the frame thread keeps two to four callbacks queued
- * (apu.c's watermarks). Paused (nc_pause_set), silence, the ring kept: the frame
- * thread stops at its high watermark. */
+ * callback). It never waits: the callback runs on the device's real-time
+ * thread, and the frame thread keeps two to four times what the device takes
+ * at a time queued (apu.c's watermarks). Paused (nc_pause_set), silence, the
+ * ring kept: the frame thread stops at its high watermark. */
 static void fill(uint8_t *stream, int bytes)
 {
     /* between runs (apu_out_stop to the next open), silence, nothing of a
@@ -147,13 +247,7 @@ static void fill(uint8_t *stream, int bytes)
         __atomic_sub_fetch(&g_out.inside, 1, __ATOMIC_RELEASE);
         return;
     }
-    /* the device's own first fills (SDL asks for its whole buffer as it
-     * starts) left out of asked_max: its periods are what the ring is for */
-    if (g_out.fed_callbacks < 64) {
-        g_out.fed_callbacks += apu_ld_acq(&g_out.head) != 0;
-    } else if ((uint32_t)bytes > apu_ld(&g_out.asked_max)) {
-        apu_st(&g_out.asked_max, (uint32_t)bytes);
-    }
+    took(bytes);
     const int n = pop(stream, bytes);
     apu_inc(&g_out.callbacks);
     if (n < bytes) {
@@ -164,18 +258,47 @@ static void fill(uint8_t *stream, int bytes)
     __atomic_sub_fetch(&g_out.inside, 1, __ATOMIC_RELEASE);
 }
 
-/* SDL follows the default device itself (a headset plugged in, the default
- * changed in Windows' settings): one stream, kept for the process (each
- * run's open takes it over; a run of another shape opens a new one). Its
- * callback asks for what the device will play next; the ring gives it,
- * padded with silence. The volume is the front end's, kept too. */
-static SDL_AudioStream *g_sdl;
-static float g_volume = 1.0f;
 /* Game Vault's remote play (native/app/gvrp/gv_remote.c): the sound as it goes out, to the phone too */
 void (*apu_out_tap)(const void *pcm, int bytes, int channels);
 
+/* The frames asked of the device at a time. 512 (10.7 ms), Windows's.
+ *
+ * PulseAudio sets its whole buffer as big as that and asks for it in
+ * quarters: with 512 the thread had 8 ms to come, every 2.7, and a busy
+ * machine crackled with the ring never empty (Forza Motorsport, #82, #122).
+ * 2048: 32 ms, a quarter every 10.7. PipeWire's own keeps one period ahead
+ * whatever its size, and with the thread's priority (on_sdl) 512 holds with
+ * every processor taken. ALSA and Android: what SDL asks for by itself. */
+#if defined(__linux__)
+static bool driver_is(const char *name)
+{
+    const char *d = SDL_GetCurrentAudioDriver();
+    return d && !strcmp(d, name);
+}
+#endif
+
+static int device_samples(void)
+{
+#if defined(__linux__)
+    return driver_is("pulseaudio") ? 2048 : driver_is("pipewire") ? 512 : 1024;
+#else
+    return 512;
+#endif
+}
+
 static void SDLCALL on_sdl(void *user, SDL_AudioStream *s, int additional, int total)
 {
+#if defined(__linux__)
+    /* PipeWire calls from a thread of its own at the usual priority (SDL
+     * raises those of the other servers' itself) */
+    static _Thread_local bool raised;
+    if (!raised) {
+        raised = true;
+        if (driver_is("pipewire")) {
+            SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_TIME_CRITICAL);
+        }
+    }
+#endif
     static uint8_t buf[16384];      /* (scratch: the stream's one callback at a time) */
     /* the stream's frames, which a run's channels match only while it's live */
     const int frame_bytes = 2 * __atomic_load_n(&g_out.open_channels, __ATOMIC_RELAXED);
@@ -215,12 +338,12 @@ static void *drain_thread(void *arg)
 {
     static uint8_t buf[16384];      /* (scratch: one drain thread at a time) */
     const int len = MIN(g_out.samples * OUT_FRAME_BYTES, (int)sizeof(buf));
-    const int64_t period_ns = (int64_t)(len / OUT_FRAME_BYTES) * 1000000000LL / OUT_RATE;
+    const int64_t frames_ns = (int64_t)(len / OUT_FRAME_BYTES) * 1000000000LL / OUT_RATE;
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int64_t next = (int64_t)t0.tv_sec * 1000000000LL + t0.tv_nsec;
     while (!__atomic_load_n(&g_out.drain_stop, __ATOMIC_ACQUIRE)) {
-        next += period_ns;
+        next += frames_ns * 1000000 / (1000000 + nc_speed_fine());
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         const int64_t left = next - ((int64_t)now.tv_sec * 1000000000LL + now.tv_nsec);
@@ -242,8 +365,17 @@ static void stream_close(void)
     g_sdl = NULL;
 }
 
+/* samples: the frames to ask the device for at a time, 0 its own choice.
+ * Returns the bytes it takes at a time as far as known now (apu_out_takes
+ * measures it). */
 int apu_out_open(int capacity_bytes, int samples, pthread_cond_t *wake)
 {
+#ifndef XBASED_UWP
+    const bool up = audio_up();
+#endif
+    if (!samples) {
+        samples = device_samples();
+    }
     g_out.buf = calloc(1, (size_t)capacity_bytes);
     g_out.cap = (uint32_t)capacity_bytes;
     g_out.samples = samples;
@@ -266,11 +398,12 @@ int apu_out_open(int capacity_bytes, int samples, pthread_cond_t *wake)
         /* the Xbox: XAudio2 (SDL's device never opens there, uwp_audio.c) */
         g_sdl = uwp_audio_open(&spec, samples, on_sdl, NULL);
 #else
-        if (audio_up()) {
+        if (up) {
             g_sdl = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, on_sdl, NULL);
         }
 #endif
     }
+    play_fine();
     pthread_mutex_unlock(&g_out.mu);
     __atomic_store_n(&g_out.live, true, __ATOMIC_SEQ_CST);
     if (!g_sdl) {
@@ -319,6 +452,11 @@ int apu_out_open(int capacity_bytes, int samples, pthread_cond_t *wake)
                got.channels, got.freq);
 #endif
     }
+#if defined(__linux__)
+    if (g_sdl && driver_is("pulseaudio")) {
+        samples /= 4;
+    }
+#endif
     return samples * OUT_FRAME_BYTES;
 }
 
@@ -361,8 +499,9 @@ void apu_out_end(void)
     g_out.samples = 0;
     g_out.wake = NULL;
     g_out.callbacks = g_out.short_callbacks = 0;
-    g_out.asked_max = 0;
-    g_out.fed_callbacks = 0;
+    g_out.takes = g_out.took = g_out.times = 0;
+    g_out.took_us = 0;
+    g_out.measured = false;
     g_out.drain_stop = false;
     g_apu_out_channels = 2;
     memset(g_apu_frame6, 0, sizeof(g_apu_frame6));

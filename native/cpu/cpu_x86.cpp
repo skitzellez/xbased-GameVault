@@ -24,6 +24,7 @@
  * at the precision the title's control word selects.
  */
 #include "native/cpu/cpu.h"
+#include "native/cpu/code_read.h"
 #include "native/cpu/x64asm.h"
 #include "native/cpu/rcp_p3.h"
 #include "native/cpu/rsqrt_p3.h"
@@ -76,7 +77,7 @@ struct alignas(64) NcFrame {
     NcCpu *cpu;
     uint32_t shadow_reset;   /* the return predictions go at the next restore (the code they point into went) */
     uint32_t vac;            /* the guest's AC flag (the host's would check alignment in ring 3) */
-    uint64_t pad1;
+    struct Block *stale;     /* the block whose guest code changed (self_check), on its way to s_lookup */
     alignas(16) uint8_t fx[512]; /* FXSAVE image: x87/MMX, MXCSR, XMM */
 };
 
@@ -134,6 +135,7 @@ struct Exit {
 struct Block {
     uint32_t eip, end;       /* guest [eip, end) */
     uint8_t *code, *code_end;
+    uint8_t *entry;          /* where it's run from: code, or the look at its guest code first (self_check) */
     bool bypass;             /* the hook at eip is skipped (nc_frame_bypass_hook) */
     bool dead;
 #ifdef NC_CPU_DIAG
@@ -183,6 +185,7 @@ struct NcCpu {
     /* a bit per guest page that has blocks: an invalidation of a range
      * without any (memory freed, nearly always) looks at a word per 64 pages */
     std::vector<uint64_t> page_bits = std::vector<uint64_t>(1u << 14);
+    std::vector<uint64_t> check_bits = std::vector<uint64_t>(1u << 14); /* ... whose blocks look at their code (code_page) */
     std::unordered_map<uint32_t, std::vector<std::pair<Block *, unsigned>>> incoming;
     std::vector<Block *> by_host;                       /* in code order */
     std::vector<Block *> graveyard;                     /* dead, freed at the next flush */
@@ -1695,6 +1698,7 @@ static void free_all_blocks(NcCpu *cpu)
     cpu->bypass.clear();
     cpu->pages.clear();
     std::fill(cpu->page_bits.begin(), cpu->page_bits.end(), 0);
+    std::fill(cpu->check_bits.begin(), cpu->check_bits.end(), 0);
     cpu->incoming.clear();
 }
 
@@ -1733,9 +1737,9 @@ static void link_block(NcCpu *cpu, Block *b)
         auto it = cpu->blocks.find(e.target);
         if (it != cpu->blocks.end() && !it->second->dead) {
 #ifdef XBASED_UWP
-            repatch(cpu, e.rel32, it->second->code);
+            repatch(cpu, e.rel32, it->second->entry);
 #else
-            patch_rel32(e.rel32, it->second->code);
+            patch_rel32(e.rel32, it->second->entry);
 #endif
         }
         cpu->incoming[e.target].push_back({b, i});
@@ -1745,15 +1749,18 @@ static void link_block(NcCpu *cpu, Block *b)
     }
     auto in = cpu->incoming.find(b->eip);
     if (in != cpu->incoming.end()) {
+        size_t live = 0; /* (dead ones' sites go: code that keeps changing would leave more each time) */
         for (auto &site : in->second) {
             if (!site.first->dead) {
 #ifdef XBASED_UWP
-                repatch(cpu, site.first->exits[site.second].rel32, b->code);
+                repatch(cpu, site.first->exits[site.second].rel32, b->entry);
 #else
-                patch_rel32(site.first->exits[site.second].rel32, b->code);
+                patch_rel32(site.first->exits[site.second].rel32, b->entry);
 #endif
+                in->second[live++] = site;
             }
         }
+        in->second.resize(live);
     }
 }
 
@@ -1795,6 +1802,71 @@ static void kill_block(NcCpu *cpu, Block *b)
             }
         }
     }
+}
+
+/* Whether the blocks on guest page p look at their own code (NcCpuConfig
+ * code_page, asked for the page's first one) */
+static bool page_checked(NcCpu *cpu, uint32_t p)
+{
+    const uint64_t bit = 1ull << (p & 63);
+    if (!(cpu->page_bits[p >> 6] & bit)) {
+        cpu->page_bits[p >> 6] |= bit;
+        if (cpu->cfg.code_page && cpu->cfg.code_page(cpu->cfg.opaque, p << 12)) {
+            cpu->check_bits[p >> 6] |= bit;
+        }
+    }
+    return (cpu->check_bits[p >> 6] & bit) != 0;
+}
+
+/* The way into a block on such a page: its len guest bytes against a copy
+ * of them, then its code; to the lookup, which makes it again, when they
+ * differ. The guest's flags are live: nothing here changes them. */
+static void self_check(NcCpu *cpu, Block *b, Asm &a, uint32_t len)
+{
+    const std::vector<CodeRead> reads = code_reads(b->eip, len);
+    while ((uintptr_t)a.p & 15) {
+        a.byte(0xCC);
+    }
+    const uint8_t *const copy = a.p;
+    for (const CodeRead &r : reads) {
+        a.bytes((const uint8_t *)(uintptr_t)r.va, 16);
+    }
+    const uint8_t *other = a.p;
+    for (const CodeRead &r : reads) {
+        if (r.part) {
+            a.bytes(r.other, 16);
+        }
+    }
+    b->map.push_back({(uint32_t)(a.p - b->code), b->eip, 0});
+    b->entry = a.p;
+    for (size_t i = 0; i < reads.size(); i++) {
+        const ZydisRegister x = i ? ZYDIS_REGISTER_XMM9 : ZYDIS_REGISTER_XMM8;
+        a.op(ZYDIS_MNEMONIC_MOVDQU, {R(x), M(ZYDIS_REGISTER_NONE, (int32_t)reads[i].va, 16)}, true);
+        a.op(ZYDIS_MNEMONIC_PCMPEQB, {R(x), A(copy + 16 * i, 16)});
+        if (reads[i].part) {
+            a.op(ZYDIS_MNEMONIC_POR, {R(x), A(other, 16)});
+            other += 16;
+        }
+        if (i) {
+            a.op(ZYDIS_MNEMONIC_PAND, {R(ZYDIS_REGISTER_XMM8), R(ZYDIS_REGISTER_XMM9)});
+        }
+    }
+    a.op(ZYDIS_MNEMONIC_PMOVMSKB, {R(ZYDIS_REGISTER_R11D), R(ZYDIS_REGISTER_XMM8)});
+    a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_R10), R(ZYDIS_REGISTER_RCX)});
+    a.op(ZYDIS_MNEMONIC_LEA, {R(ZYDIS_REGISTER_ECX), M(ZYDIS_REGISTER_R11, -0xFFFF, 0)});
+    a.byte(0xE3); /* jrcxz same */
+    uint8_t *const jr = a.p;
+    a.byte(0);
+    a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_RCX), R(ZYDIS_REGISTER_R10)});
+    a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_R14), I((int64_t)(uintptr_t)b)});
+    a.op(ZYDIS_MNEMONIC_MOV, {FR8(stale, 0), R(ZYDIS_REGISTER_R14)});
+    a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_R13D), I((int32_t)b->eip)});
+    a.jmp(cpu->s_lookup);
+    if (!a.failed) {
+        *jr = (uint8_t)(a.p - (jr + 1));
+    }
+    a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_RCX), R(ZYDIS_REGISTER_R10)});
+    a.jmp(b->code);
 }
 
 static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass)
@@ -1924,6 +1996,16 @@ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass)
         patch_rel32(pe.rel32, stub);
         b->exits.push_back({pe.rel32, stub, pe.target});
     }
+    b->entry = b->code;
+    if (!probe) {
+        bool check = false;
+        for (uint64_t p = eip >> 12; p <= ((dep_end - 1) >> 12) && p <= 0xFFFFFu; p++) {
+            check |= page_checked(cpu, (uint32_t)p);
+        }
+        if (check && guest_readable(eip, (uint32_t)(dep_end - eip))) {
+            self_check(cpu, b, a, (uint32_t)(dep_end - eip));
+        }
+    }
     if (a.failed) {
         delete b;
         flush_all(cpu);
@@ -1941,19 +2023,14 @@ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass)
         b->dead = true; /* made again each time it is reached, until the page is there */
     } else {
         for (uint64_t p = eip >> 12; p <= ((dep_end - 1) >> 12) && p <= 0xFFFFFu; p++) {
-            const bool fresh = !(cpu->page_bits[p >> 6] & (1ull << (p & 63)));
             cpu->pages[(uint32_t)p].push_back(b);
-            cpu->page_bits[p >> 6] |= 1ull << (p & 63);
-            if (fresh && cpu->cfg.code_page) {
-                cpu->cfg.code_page(cpu->cfg.opaque, (uint32_t)p << 12);
-            }
         }
     }
     if (bypass && !probe) {
         cpu->bypass[eip] = b;
     } else if (!bypass && !probe) {
         cpu->blocks[eip] = b;
-        l1_set(cpu, eip, b->code);
+        l1_set(cpu, eip, b->entry);
     }
     link_block(cpu, b);
     cpu->translated++;
@@ -1985,24 +2062,31 @@ static uint8_t *code_for(NcCpu *cpu, uint32_t eip)
                            eip, eip + at, n);
                 }
                 kill_block(cpu, b);
-                return translate(cpu, eip, false)->code;
+                return translate(cpu, eip, false)->entry;
             }
         }
 #endif
-        l1_set(cpu, eip, b->code);
-        return b->code;
+        l1_set(cpu, eip, b->entry);
+        return b->entry;
     }
-    return translate(cpu, eip, false)->code;
+    return translate(cpu, eip, false)->entry;
 }
 
 /* Where the frame goes next: its EIP's translation, or the bypass one. */
 static uint8_t *next_for(NcCpu *cpu, NcFrame *f)
 {
     const uint32_t eip = (uint32_t)f->rip;
+    if (f->stale) { /* its guest code isn't what it was made from (self_check) */
+        if (f->stale->bypass) {
+            f->hook_bypass = eip;
+        }
+        kill_block(cpu, f->stale);
+        f->stale = nullptr;
+    }
     if (f->hook_bypass && f->hook_bypass == eip) {
         f->hook_bypass = 0;
         auto it = cpu->bypass.find(eip);
-        return it != cpu->bypass.end() ? it->second->code : translate(cpu, eip, true)->code;
+        return it != cpu->bypass.end() ? it->second->entry : translate(cpu, eip, true)->entry;
     }
     return code_for(cpu, eip);
 }
@@ -2930,6 +3014,7 @@ extern "C" void nc_cpu_invalidate(NcCpu *cpu, uint32_t va, uint32_t len)
             const unsigned bit = (unsigned)__builtin_ctzll(bits);
             bits &= bits - 1;
             cpu->page_bits[w] &= ~(1ull << bit);
+            cpu->check_bits[w] &= ~(1ull << bit);
             auto it = cpu->pages.find((w << 6) | bit);
             if (it == cpu->pages.end()) {
                 continue;
@@ -2973,14 +3058,29 @@ extern "C" uint64_t nc_cpu_host_cycles(void)
     return rdtsc_now();
 }
 
-extern "C" uint64_t nc_cpu_guest_cycles(NcCpu *cpu)
+extern "C" uint64_t nc_cpu_host_hz(void)
 {
-    return rdtsc_now() - cpu->frame->cycle_offset;
+    return tsc_hz();
 }
 
-extern "C" void nc_cpu_guest_cycles_set(NcCpu *cpu, uint64_t ticks)
+extern "C" uint64_t nc_cpu_guest_tsc(NcCpu *cpu, uint64_t at)
 {
-    cpu->frame->cycle_offset = rdtsc_now() - ticks;
+    const NcFrame *f = cpu->frame;
+    return (uint64_t)(((unsigned __int128)(at - f->cycle_offset) * f->tsc_ratio) >> 32);
+}
+
+/* The host's ticks rounded up: the count never goes on from below it */
+extern "C" void nc_cpu_guest_tsc_set(NcCpu *cpu, uint64_t count)
+{
+    NcFrame *f = cpu->frame;
+    f->cycle_offset = rdtsc_now() - (uint64_t)((((unsigned __int128)count << 32) + f->tsc_ratio - 1) / f->tsc_ratio);
+}
+
+extern "C" void nc_cpu_tsc_rate(NcCpu *cpu, uint64_t rate)
+{
+    const uint64_t c = nc_cpu_guest_tsc(cpu, rdtsc_now());
+    cpu->frame->tsc_ratio = (uint64_t)(((unsigned __int128)tsc_ratio_q32() * rate) >> 32);
+    nc_cpu_guest_tsc_set(cpu, c);
 }
 
 extern "C" void nc_frame_clear_interrupt(NcFrame *f)

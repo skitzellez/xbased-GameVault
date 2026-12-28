@@ -11,20 +11,24 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* the name as a file name: no characters Windows or the desktop refuse */
-static void file_name(const char *name, char *out, size_t n)
+void sc_file_name(const char *title, const char *none, char *out, size_t n)
 {
     size_t o = 0;
-    for (const char *s = name; *s && o + 1 < n; s++) {
+    for (const char *s = title; *s && o + 2 < n; s++) {
         const char c = *s;
-        out[o++] = strchr("<>:\"/\\|?*", c) || (unsigned char)c < 32 ? ' ' : c;
+        if (c == ':' && s[1] == ' ') {
+            out[o++] = ' ';
+            out[o++] = '-';
+        } else {
+            out[o++] = strchr("<>:\"/\\|?*", c) || (unsigned char)c < 32 ? ' ' : c;
+        }
     }
     while (o && (out[o - 1] == ' ' || out[o - 1] == '.')) {
         o--;
     }
     out[o] = 0;
     if (!o) {
-        snprintf(out, n, "xbased game");
+        snprintf(out, n, "%s", none);
     }
 }
 
@@ -37,7 +41,6 @@ bool sc_make(const char *name, const char *game, const char *icon_png, const cha
     (void)game;
     (void)icon_png;
     (void)icon_ico;
-    (void)file_name;
     if (where && n) {
         where[0] = 0;
     }
@@ -119,7 +122,7 @@ bool sc_make(const char *name, const char *game, const char *icon_png, const cha
         return false;
     }
     char fname[300];
-    file_name(name, fname, sizeof(fname));
+    sc_file_name(name, "xbased game", fname, sizeof(fname));
     wchar_t wname[300];
     wide(fname, wname, 300);
     _snwprintf(lnk, MAX_PATH + 300, L"%ls\\%ls.lnk", desk, wname);
@@ -281,7 +284,7 @@ bool sc_make(const char *name, const char *game, const char *icon_png, const cha
         snprintf(desk, sizeof(desk), "%s/Desktop", home);
     }
     char fname[300], path[1400], apps[1400];
-    file_name(name, fname, sizeof(fname));
+    sc_file_name(name, "xbased game", fname, sizeof(fname));
     snprintf(path, sizeof(path), "%s/%s.desktop", desk, fname);
     mkdir(desk, 0755);
     const bool ok = write_entry(path, name, exe, game, icon_png);

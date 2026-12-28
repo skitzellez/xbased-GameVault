@@ -13,11 +13,12 @@
 
 static NcRange g_first;                 /* the initial range: it stays (nc_pool_give_back) */
 static unsigned g_given_logged;         /* nc_pool_give_back's: the first 4, then powers of two */
+static unsigned g_out_logged;           /* nc_pool_alloc's with no RAM left: the same */
 
 void nc_pool_end(void)
 {
     g_first = (NcRange){0, 0};
-    g_given_logged = 0;
+    g_given_logged = g_out_logged = 0;
 }
 
 void nc_pool_init(NcKernel *k, uint32_t va, uint32_t len)
@@ -31,11 +32,17 @@ void nc_pool_init(NcKernel *k, uint32_t va, uint32_t len)
     nc_vm_kpool(k->vm, va - NC_CONTIG_WINDOW, len);
 }
 
-/* More pool: a chunk of free physical RAM joins the free list. */
+/* More pool: a chunk of free physical RAM joins the free list; with none
+ * free, only the pages the block takes (the console's pool grows by the
+ * page), the emulation's own given back for them if need be. */
 static bool pool_grow(NcKernel *k, uint32_t size)
 {
-    const uint32_t chunk = nc_align_up(size > POOL_CHUNK ? size : POOL_CHUNK, POOL_CHUNK);
-    const uint32_t pa = nc_vm_alloc_phys_high(k->vm, chunk);
+    uint32_t chunk = nc_align_up(size > POOL_CHUNK ? size : POOL_CHUNK, POOL_CHUNK);
+    uint32_t pa = nc_vm_alloc_phys_high(k->vm, chunk);
+    if (pa == UINT32_MAX) {
+        chunk = nc_align_up(size, NC_PAGE);
+        pa = nc_mm_make_room(k, chunk) ? nc_vm_alloc_phys_high(k->vm, chunk) : UINT32_MAX;
+    }
     if (pa == UINT32_MAX) {
         return false;
     }
@@ -67,7 +74,14 @@ uint32_t nc_pool_alloc(NcKernel *k, uint32_t size)
     if (pool_grow(k, size)) {
         return nc_pool_alloc(k, size);
     }
-    nc_log("xbased-native", "pool: out of kernel pool for %u bytes", size);
+    const unsigned n = ++g_out_logged;
+    if (n <= 4 || !(n & (n - 1))) {
+        char runs[400];
+        nc_vm_free_runs(k->vm, runs, sizeof(runs));
+        nc_log("xbased-native", "pool: out of kernel pool for %u bytes (#%u; RAM free %u KiB:%s)", size, n,
+               nc_vm_free_bytes(k->vm) >> 10, runs);
+        nc_mm_log_use(k, "out of kernel pool");
+    }
     return 0;
 }
 

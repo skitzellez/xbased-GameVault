@@ -16,6 +16,7 @@
 #include "hw/xbox/hle/base.h"
 #include "hw/xbox/hle/hle.h"
 
+#include "hw/xbox/hle/vk/pcache.h"
 #include "hw/xbox/hle/vk/pipeasync.h"
 #include "hw/xbox/hle/vk/vkdev.h"
 
@@ -47,6 +48,7 @@ typedef struct Job {
     uint32_t nslots;
     VkPipeline pipe;
     HlePbResult r;
+    uint32_t run;                   /* g_pa.run as it was queued: another's now, an orphan's */
 } Job;
 
 typedef struct Buf {
@@ -92,6 +94,7 @@ static struct {
     Job **done;
     unsigned ndone, done_cap;
     uint32_t inflight, ready;       /* atomics */
+    uint32_t run;                   /* the runs ended with builds going (hle_pipe_abandon) */
 
     char *path;                     /* the record, NULL: none */
 #ifdef XBASED_UWP
@@ -295,6 +298,16 @@ static void *worker(void *opaque)
         hle_mutex_unlock(&g_pa.mu);
         j->r = g_pa.build(j->key, j->tok, j->nslots, false, &j->pipe);
         hle_mutex_lock(&g_pa.mu);
+        if (j->run != g_pa.run) {       /* (its run is over) */
+            hle_mutex_unlock(&g_pa.mu);
+            g_hvk.t.vkDestroyPipeline(g_hvk.dev, j->pipe, NULL);
+            hle_pcache_orphan_done();
+            g_free(j->key);
+            g_free(j->tok);
+            g_free(j);
+            hle_mutex_lock(&g_pa.mu);
+            continue;
+        }
         if (g_pa.ndone == g_pa.done_cap) {
             g_pa.done_cap = g_pa.done_cap ? 2 * g_pa.done_cap : 64;
             g_pa.done = g_renew(Job *, g_pa.done, g_pa.done_cap);
@@ -324,6 +337,7 @@ bool hle_pipe_queue(uint64_t hash, const void *key, uint64_t vsh, const uint32_t
     j->nslots = nslots;
     hle_mutex_lock(&g_pa.mu);
     bool ok = g_pa.qn < QUEUE_MAX;
+    j->run = g_pa.run;
     if (ok) {
         g_pa.queue[(g_pa.qhead + g_pa.qn++) % QUEUE_MAX] = j;
         hle_atomic_inc(&g_pa.inflight);
@@ -338,7 +352,7 @@ bool hle_pipe_queue(uint64_t hash, const void *key, uint64_t vsh, const uint32_t
     return ok;
 }
 
-bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r, uint64_t *vsh)
+bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r)
 {
     if (!hle_atomic_read(&g_pa.ready)) {
         return false;
@@ -356,7 +370,6 @@ bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r, uint64_t *vsh)
     *hash = j->hash;
     *p = j->pipe;
     *r = j->r;
-    *vsh = j->vsh;
     if (j->r == HLE_PB_OK) {
         hle_pipe_record(j->hash, j->key, j->vsh, j->tok, j->nslots);
     }
@@ -701,6 +714,25 @@ void hle_pipe_drop_queued(void)
         g_free(j->key);
         g_free(j->tok);
         g_free(j);
+    }
+    hle_mutex_unlock(&g_pa.mu);
+}
+
+/* The run's end, its queue dropped: a shader's compile takes AMD's driver up
+ * to 2 seconds with every core at one, and leaving a game or loading a state
+ * waited for the last. The driver keeps what they compile. */
+void hle_pipe_abandon(void)
+{
+    hle_mutex_lock(&g_pa.mu);
+    const uint32_t going = hle_atomic_read(&g_pa.inflight) - g_pa.ndone;
+    if (going) {
+        g_pa.run++;
+        hle_atomic_set(&g_pa.inflight, g_pa.ndone);
+        for (unsigned i = 0; i < g_pa.ndone; i++) {
+            g_pa.done[i]->run = g_pa.run;
+        }
+        hle_pcache_orphans(going);
+        hle_log("xbased-hle-pipe", "pipelines: %u still being built at the run's end, let go of", going);
     }
     hle_mutex_unlock(&g_pa.mu);
 }

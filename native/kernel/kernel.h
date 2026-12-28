@@ -191,8 +191,10 @@ typedef struct NcThread {
     bool slice_expired;
     /* NT's wait boost (KiUnwaitThread): a thread a signal woke runs at
      * priority + the signal's increment (up to 15) until a quantum of its
-     * ends, a step a quantum. no_boost: KeSetDisableBoostThread's. */
+     * ends, a step a quantum: boost_ns is what it has spent of the one it is
+     * on (nc_ps_boost_spend). no_boost: KeSetDisableBoostThread's. */
     int boost;
+    uint64_t boost_ns;
     bool no_boost;
     int8_t saturation;              /* KeSetBasePriorityThread's +-16: +1, -1, else 0 */
     /* The IRQL a thread waits at when it waited at DISPATCH_LEVEL or above
@@ -314,6 +316,9 @@ struct NcKernel {
     NcThread *yield_from, *yield_to;
     bool force_switch;         /* switch threads even though the IRQL is raised (ISR entry) */
     uint64_t interrupts;
+    /* The ISRs and the DPCs run, that count at the timers' last look and at
+     * the waits' timeouts' (nc_intr_first). */
+    uint32_t runs, runs_timers, runs_waits;
 
     /* The HLE GPU layer (native/hle), when present: NC_SYSOP_HOOK (its debug
      * probes), and work it queues for the end of a system op. */
@@ -342,9 +347,9 @@ bool nc_kernel_init(NcKernel *k, NcVm *vm);
  * stopped (its thread joined) and every device that calls into the kernel
  * stopped before (the GPU's flips, interrupts, DMA fences, keep callbacks).
  * nc_kernel_stop: the kernel's own threads (the clock, the drives' readers,
- * the closer, the partitions' scan) finish what they were given and are
- * joined, and the title's files are let go of (nc_io_stop): after it no
- * kernel code runs on any thread. Guest memory must still be there (a read
+ * the partitions' scan) finish what they were given and are joined, and the
+ * title's files are let go of (nc_io_stop): after it no kernel code runs on
+ * any thread but the closer's, still closing them (nc_io_closes_wait). Guest memory must still be there (a read
  * in flight lands in it).
  * nc_kernel_end: everything the run made is freed and every static of the
  * kernel's is back as a fresh process has it (the app's settings too:
@@ -389,6 +394,12 @@ uint32_t nc_pool_spare_bytes(NcKernel *k);
 /* mm.c: physical memory held by contiguous allocations and by committed
  * virtual memory (bytes), and the number of contiguous blocks. */
 void nc_mm_usage(NcKernel *k, uint32_t *contig_bytes, uint32_t *virtual_bytes, unsigned *contig_blocks);
+/* mm.c: want bytes of RAM free, the pages only the emulation spends given
+ * back for them if they make up what's missing; false: not even with them. */
+bool nc_mm_make_room(NcKernel *k, uint32_t want);
+/* mm.c: what every page of RAM holds and who has the most, to the log (when
+ * an allocation finds none). */
+void nc_mm_log_use(NcKernel *k, const char *why);
 /* mm.c: frees the contiguous blocks that code in [lo, hi) allocated (a mod's
  * buffers once its code is gone); returns their bytes. */
 uint32_t nc_mm_contig_free_callers(NcKernel *k, uint32_t lo, uint32_t hi);
@@ -465,6 +476,10 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f);
 /* The running thread's slice is due (clock_tick): a ready thread of its
  * priority or above takes over, or it gets another. */
 void nc_ps_slice_end(NcKernel *k, uint64_t now);
+/* t's wait boost has cost ns more of a quantum (the time it ran, or
+ * NC_WAIT_COST_NS for a wait of its): a step of it goes at the quantum's end. */
+#define NC_WAIT_COST_NS 3333334u
+void nc_ps_boost_spend(NcKernel *k, NcThread *t, uint64_t ns);
 /* The running thread gives way (Sleep(0), polling) to a ready thread of its
  * priority or above: rescheduled at the back of its priority's queue. */
 bool nc_ps_yield(NcKernel *k);   /* false: no other thread ready, no yield */
@@ -537,6 +552,10 @@ void nc_kernel_set_language_fixed(bool fixed);
 /* ex.c: the console's audio setting (XC_AUDIO_FLAGS): stereo, or Dolby
  * Digital on (the games mix six channels). Before the title starts. */
 void nc_kernel_set_audio(bool surround);
+/* ... as the title sees it (XC_AUDIO_FLAGS), for the savestates: a title may
+ * read it again at any time (kstate.c) */
+uint32_t nc_kernel_audio_flags(NcKernel *k);
+void nc_kernel_audio_flags_set(NcKernel *k, uint32_t flags);
 /* ex.c: PAL titles at 60 Hz (the console's PAL-60 setting, NC_VIDEO_PAL60
  * in the video flags; the default) or at 50 Hz. Before the title starts. */
 void nc_kernel_set_pal60(bool on);
@@ -603,6 +622,9 @@ bool nc_kernel_relaunch_take(uint8_t page[NC_LAUNCH_PAGE], bool *test_run);
  * or a hard disk partition ("\Device\Harddisk0\Partition2\xboxdash.xbe"); false
  * when it names neither. */
 bool nc_kernel_launch_xbe(const uint8_t page[NC_LAUNCH_PAGE], char *out, size_t n);
+/* The launch page's folder, the title's D: (its path up to the ';'): false when
+ * it names none. */
+bool nc_kernel_launch_dir(const uint8_t page[NC_LAUNCH_PAGE], char *out, size_t n);
 /* The dashboard, booted when a title asks for one of its pages (Xbox Live's
  * account sign-up, its network settings) or by itself (the app's Dashboard). */
 #define NC_DASHBOARD_PATH "\\Device\\Harddisk0\\Partition2\\xboxdash.xbe"
@@ -622,6 +644,25 @@ void nc_ke_clear_event(NcKernel *k, uint32_t event);
 /* A packet on an I/O completion port (its object): an I/O of a file
  * associated with it finished. */
 void nc_ke_port_queue(NcKernel *k, uint32_t port, uint32_t key, uint32_t ctx, uint32_t status, uint32_t info);
+/* The ports there are, for their objects' end (ob.c) and their state (PORT):
+ * each one's object and its packets, the first at head. */
+#define NC_PORT_SIZE 0x28u              /* the object: a KQUEUE */
+#define NC_PORT_PACKETS 512
+typedef struct NcPortPacket {
+    uint32_t key, ctx, status, info;
+} NcPortPacket;
+typedef struct NcPort {
+    uint32_t obj;
+    uint32_t head, n;
+    NcPortPacket p[NC_PORT_PACKETS];
+} NcPort;
+NcPort *nc_ke_port(unsigned i);         /* the i-th, NULL past them */
+NcPort *nc_ke_port_add(uint32_t obj);   /* empty, for a new object (NULL: no memory) */
+void nc_ke_port_gone(uint32_t obj);     /* its object goes */
+void nc_ke_ports_drop(void);            /* none left */
+/* Where thread slot i's NtRemoveIoCompletion has its packet written:
+ * KeyContext, ApcContext, IoStatusBlock */
+uint32_t *nc_ke_port_out(unsigned i);
 /* KeInitializeEvent: type 0 notification, 1 synchronization. */
 void nc_ke_init_event(NcKernel *k, uint32_t event, unsigned type, bool signaled);
 /* The running thread waits for the host's work for its call (no object, no
@@ -650,6 +691,10 @@ static inline uintptr_t nc_thread_token(void)
     uintptr_t teb;
     __asm__("movq %%gs:0x30, %0" : "=r"(teb));
     return teb;
+#elif defined(_WIN32) && defined(__aarch64__)
+    uintptr_t teb;
+    __asm__("mov %0, x18" : "=r"(teb));
+    return teb;
 #else
     return (uintptr_t)pthread_self();
 #endif
@@ -663,6 +708,7 @@ void nc_ke_time_stale(void);
 /* The guest's CPU, pausing and resuming (nc_kernel_pause_point): the guest's
  * time stands still between the two; _end returns how long that was (ns). */
 void nc_ke_pause_begin(void);
+void nc_ke_speed_take(NcKernel *k);
 uint64_t nc_ke_pause_end(void);
 /* The guest's CPU held by the host on its own thread (hle_host_guest_hold):
  * the guest's time goes on for the hold's first 8 ms, then stands still
@@ -701,6 +747,19 @@ int nc_x86mmio_site_state(uint32_t eip);
 /* Now as NT times: system time (FILETIME) and interrupt time (since boot), 100 ns. */
 uint64_t nc_ke_system_time(void);
 uint64_t nc_ke_interrupt_time(void);
+
+/* When an NT time (negative: from now; else the system's time) comes, in
+ * KeInterruptTime's terms, and when a wait or a timer for then ends, in
+ * nc_ke_now_ns's. The console's clock goes by ticks of 1 ms: a time from now
+ * counts from the last of them, and its clock interrupt looks at the timers
+ * due in a millisecond as that millisecond ends. So Sleep(16) takes 16 to 17
+ * ms, a loop of Sleep(1) goes round every other tick, a timer of 5 ms comes
+ * every 6 (measured on its kernel), and titles pace their frames and their
+ * music with them. */
+uint64_t nc_ke_due(int64_t nt);
+uint64_t nc_ke_due_ns(uint64_t due_100ns);
+/* The tick after now_ns (KeTickCount moves on). */
+uint64_t nc_ke_next_tick_ns(uint64_t now_ns);
 /* Memory kept across a quick reboot (MmPersistContiguousMemory, mm.c): at the
  * reboot the kept ranges, the saved display address and the RAM the title
  * left go into the process's memory for the next boot (the run's handoff);
@@ -782,6 +841,21 @@ bool nc_xc_security_sector(NcKernel *k, uint8_t *d, uint32_t n);
 /* Where the hard disk's partitions live on the host (PartitionN under it). */
 void nc_io_set_hdd_root(const char *path);
 const char *nc_io_hdd_root(void);
+/* The folder partition part's own (PartitionN) and its raw head
+ * (raw-partitionN.bin) are in: that one, or the memory's for the cache
+ * drives' (core/memfs.h). */
+const char *nc_io_part_root(int part);
+/* The app's, with no title running: a session of the hard disk's folder hdd
+ * begins, its cache drives as the last one left them (clear: empty). A
+ * title's relaunch, or a restart, goes on with them as they are. */
+void nc_io_cache_drives_begin(const char *hdd, bool clear);
+/* ... and is over: kept for the next one, on a thread of its own. */
+void nc_io_cache_drives_end(void);
+/* That done, ms at most (true: nothing is being kept) */
+bool nc_io_cache_drives_wait(int ms);
+/* A savestate brought its own (state/cache.c): this session's drives aren't
+ * the console's to keep. */
+void nc_io_cache_drives_state(void);
 #ifdef XBASED_UWP
 /* the raw sectors' files (<hdd>/raw-partitionN.bin), kept open for the run,
  * closed: before something else rewrites or removes them (a state's) */
@@ -789,8 +863,13 @@ void nc_io_raw_forget(void);
 #endif
 /* --- internal: each module's part of nc_kernel_stop / nc_kernel_end --- */
 /* io.c: the drives' readers finish their jobs, the title's files are let go
- * of, the closer and the partitions' scan stop; their threads joined. */
+ * of, the partitions' scan stops; their threads joined, but for the closer's,
+ * which goes by itself once the files are closed (nc_io_closes_wait). */
 void nc_io_stop(NcKernel *k);
+/* The app's, between runs: the files the last run's end left to the closer
+ * all closed and on the disk, ms at most (-1: however long). Before the next
+ * run and as xbased closes. */
+void nc_io_closes_wait(int ms);
 /* Each module's run state freed and back to a fresh process's. relaunch: the
  * run's handoff (the launch page, the kept memory, the RAM) stays. */
 void nc_io_end(void);
@@ -815,7 +894,8 @@ void nc_mm_handoff_drop(void);
  * isn't on a partition or names no file. */
 bool nc_io_host_file(const char *xbox_path, char *out, size_t n);
 bool nc_io_dashboard_whole(void);     /* the dashboard on C: has its fonts too: a disc's update can run on it */
-/* \??\D:, the directory the title was launched from (its XBE's). */
+/* \??\D:, the directory the title was launched from: its launch path's, or its
+ * XBE's on the hard disk. The title's own start leaves it. */
 void nc_io_set_launch_dir(const char *dir);
 /* Console timing: reads take the console's drives' time, their thread waiting
  * (io.c): mode 0 off, 1 a quarter of it, 2 all of it (devtime=). */
@@ -831,6 +911,14 @@ int nc_io_title_device_mode(uint32_t title_id, const char *name);
 bool nc_io_title_disc_fast(uint32_t title_id);
 /* A file object's handle closed (ob.c). */
 void nc_io_close(NcKernel *k, uint32_t object);
+/* The completion port (its object, 0 none) and key of the file open in slot
+ * i, which holds a reference to the port; NULL past the slots */
+typedef struct NcFilePort {
+    uint32_t port, key;
+} NcFilePort;
+NcFilePort *nc_io_file_port(unsigned i);
+/* A file object's slot, -1 unless it's a file open for overlapped I/O */
+int nc_io_async_slot(NcKernel *k, uint32_t object);
 /* Completes the overlapped disc reads the reader thread finished (cheap when
  * none did): on every kernel entry and in the scheduler's loop. */
 void nc_io_poll(NcKernel *k);
@@ -865,6 +953,10 @@ void nc_intr_register(NcKernel *k);
 /* Delivers the highest-priority deliverable asserted line (readies the ISR
  * thread and asks for a switch). cpu_enabled: the running code has IF set. */
 bool nc_intr_dispatch(NcKernel *k, bool cpu_enabled);
+/* Whether an ISR or a DPC runs, or is to run, before any thread can. What
+ * only the time brings (a timer, a wait's timeout) waits for them, not for
+ * good: seen is runs at its last look (runs_timers, runs_waits). */
+bool nc_intr_first(const NcKernel *k, uint32_t seen);
 /* An ISR returned to the stub. */
 void nc_intr_return(NcKernel *k);
 

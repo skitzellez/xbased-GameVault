@@ -21,7 +21,10 @@
 - A patch taken away from a release is listed in <repo>/mods/removed.txt
   (its path, size and FNV-1a 64 hash): Windows' update unpacks the new
   package over the folder and deletes nothing, so xbased deletes those files
-  itself when they're still the database's (native/app/win_mods.c).
+  itself when they're still the database's (native/app/win_mods.c). A line
+  added there by hand takes a patch away for good: it isn't placed again.
+  Grand Theft Auto: Vice City's 60 FPS patch is (#903): with it on, the game
+  quits as the player gets out of a car behind Ocean Beach's police station.
 - Cheats that don't check the build they were made for (the XBE header's
   build time, the dword at 0x10114, which nearly all compare before they
   patch) are left out: they write to fixed places whatever the build, and a
@@ -301,14 +304,16 @@ def main():
                     if dst.lower() in done:
                         continue
                     done.add(dst.lower())
+                    if '%s/%s.ips %d %016x' % (t, kind, len(body), fnv1a64(body)) in gone:
+                        continue                # taken away
                     os.makedirs(d, exist_ok=True)
                     shutil.copyfile(src, dst)
                     placed += 1
                     shipped.add('%s/%s.ips %d %016x' % (t, kind, len(body), fnv1a64(body)))
     with open(rm_list, 'w', encoding='utf-8', newline='\n') as o:
         o.write('# Patches the database took away from these releases (made for another\n'
-                "# release's executable): <title id>/<file> <size> <FNV-1a 64>, deleted at\n"
-                '# start while unchanged (native/app/win_mods.c)\n')
+                "# release's executable, or one the game breaks with): <title id>/<file> <size>\n"
+                '# <FNV-1a 64>, deleted at start while unchanged (native/app/win_mods.c)\n')
         for g in sorted(gone):
             o.write(g + '\n')
     with open(os.path.join(a.out, 'mods', 'patches.txt'), 'w', encoding='utf-8', newline='\n') as o:

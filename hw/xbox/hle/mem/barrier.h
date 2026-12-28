@@ -28,7 +28,8 @@ void hle_barrier_arm_src(uint32_t pa, uint32_t len, uint64_t value);
  * its own image): the guest's first access to a page of it, a read or a
  * write (the pages have no guest access meanwhile: host.h
  * hle_host_mem_noaccess), calls fill on the guest's thread, once, then waits
- * for what fill armed. One range at a time; len 0 drops it. */
+ * for what fill armed. One range at a time (one set before stays closed till
+ * it's touched, and calls fill too); len 0 drops it. */
 void hle_barrier_set_stale(uint32_t pa, uint32_t len, void (*fill)(uint32_t pa, uint32_t len));
 /* Guards: [pa, pa + len) is older than the image a render target's draws
  * made (push-buffer mode): its pages lose guest access (arming again a range
@@ -72,6 +73,14 @@ bool hle_barrier_page_hot(uint32_t pa);
  * owner's from then on). */
 void hle_barrier_freed(uint32_t pa, uint32_t len);
 uint32_t hle_barrier_frees(uint32_t pa, uint32_t len);
+/* The pages between the first and the last of [pa, pa + len), a target's
+ * whose image may be newer than memory with no guard over it (pb/pbdraw.c's
+ * old paths): their dirty bits alone tell the CPU's writes, so a store to
+ * another page of the same host page never sets them (host pages larger
+ * than 4 KiB: native/hle/dirty.c nc_hle_beside_stored). on false, or freed:
+ * no more. hle_mem_inner_page: any thread. */
+void hle_mem_inner(uint32_t pa, uint32_t len, bool on);
+bool hle_mem_inner_page(uint32_t pa);
 void hle_mem_stale_access_rw(uint32_t pa, bool write);
 /* Guest RAM the host wrote through the RAM view (device models, HLE copies:
  * host.h hle_host_mem_set_dirty): counted as its pages' writes. */
@@ -88,8 +97,9 @@ void hle_mem_mark_written(uint32_t pa, uint32_t len);
 void hle_mem_mark_landed(uint32_t pa, uint32_t len);
 /* Writes reported to [pa, pa + len)'s pages (first-write faults, host
  * writes), summed, and those of its first and last pages: a range written
- * since an earlier look has a larger sum (0: not counted, XBASED_HLE_NO_CLEAN). */
-uint64_t hle_mem_wseq_sum(uint32_t pa, uint32_t len, uint32_t *first, uint32_t *last);
+ * since an earlier look has a larger sum (0: not counted, XBASED_HLE_NO_CLEAN).
+ * each: every page's too, in order (NULL: not wanted). */
+uint64_t hle_mem_wseq_sum(uint32_t pa, uint32_t len, uint32_t *first, uint32_t *last, uint32_t *each);
 /* ... the same counted by blocks of 64 pages over the range (a coarse look:
  * unchanged, no page of it was written) */
 uint64_t hle_mem_wseq_blocks(uint32_t pa, uint32_t len);
@@ -111,8 +121,6 @@ void hle_barrier_set_catch_up(void (*catch_up)(void));
 /* The guest waits for the decoder at each of its pushes meanwhile, every
  * store after what it copied: hle_barrier_arm_copied has nothing to arm. */
 void hle_barrier_set_synced(bool on);
-/* The copies that would have been armed since the run began. */
-uint32_t hle_barrier_synced_copies(void);
 /* Push-buffer mode's visibility-test reports. The console's GPU writes one
  * soon after the guest pushes its GET_REPORT; ours once the GPU ran the
  * test, often after the title has read it. The scout (the guest's thread,

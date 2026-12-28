@@ -10,6 +10,12 @@
  * result as long as memory stays as it is: only an interrupt, another
  * thread or a device can end it. Addresses taken from a register the loop
  * writes (a pointer it follows) aren't looked at: the loop is left as it is.
+ *
+ * Only what a pass reaches from the start counts. A compiler puts a switch's
+ * cases after the code that follows it, each with a jump back there, and that
+ * code is no loop: Soldier of Fortune II's blend function was taken for one
+ * (its GL factors to D3D's, called for every surface) and every call slept up
+ * to a millisecond, 26 fps of 60; Black and Rayman 3 have the like (#923).
  */
 #include "native/cpu/spin.h"
 
@@ -36,7 +42,7 @@ typedef struct {
 
 typedef struct {
     bool used;
-    uint32_t eip;
+    uint32_t eip, end;
     uint8_t nmem;
     SpinMem mem[SPIN_MEMS];
     /* a delay loop (its counter mem[0]): what a pass adds, what the counter
@@ -56,6 +62,10 @@ static unsigned slot(uint32_t eip)
 {
     return (eip ^ (eip >> 10)) & (SPIN_SLOTS - 1);
 }
+
+/* the last analysis' decoder and memory, nc_spin_goes_on's */
+static const ZydisDecoder *g_dec;
+static const uint8_t *g_base;
 
 /* the loops refused (nc_spin_refuse): open addressing on the eip, 0 empty */
 #define REFUSED 256
@@ -348,11 +358,26 @@ bool nc_spin_analyze(const ZydisDecoder *dec, const uint8_t *base, uint32_t eip,
         return true;
     }
     while (n < SPIN_INSNS && at - eip < SPIN_BYTES && decode(dec, base, at, readable, &ins[n])) {
-        if (ins[n].branch && ins[n].target == eip) {
-            last_back = n;
-        }
         at += ins[n].len;
         n++;
+    }
+    /* what a pass reaches from the start (a bit an instruction): in one go,
+     * the branches inside being forward */
+    uint32_t reach = 1;
+    for (int i = 0; i < n; i++) {
+        const Insn *p = &ins[i];
+        if (!(reach >> i & 1)) {
+            continue;
+        }
+        if (!p->branch || p->cond) {
+            reach |= 2u << i;
+        }
+        if (p->branch && p->target == eip) {
+            last_back = i;
+        }
+        for (int j = i + 1; p->branch && j < n; j++) {
+            reach |= (uint32_t)(ins[j].at == p->target) << j;
+        }
     }
     if (last_back < 0) {
         return false;
@@ -361,11 +386,14 @@ bool nc_spin_analyze(const ZydisDecoder *dec, const uint8_t *base, uint32_t eip,
     const uint32_t stop = ins[last_back].at + ins[last_back].len;
     uint16_t written = 0;
     for (int i = 0; i < n; i++) {
-        written |= ins[i].writes;
+        written |= reach >> i & 1 ? ins[i].writes : 0;
     }
     unsigned nmem = 0;
     for (int i = 0; i < n; i++) {
         const Insn *p = &ins[i];
+        if (!(reach >> i & 1)) {
+            continue;
+        }
         if (p->branch && p->target != eip && p->target > eip && p->target < stop) {
             /* inside: forward only (no loop within the loop), to an instruction */
             int j = i + 1;
@@ -391,11 +419,14 @@ bool nc_spin_analyze(const ZydisDecoder *dec, const uint8_t *base, uint32_t eip,
     memset(l, 0, sizeof(*l));
     l->used = true;
     l->eip = eip;
+    l->end = stop;
     for (int i = 0; i < n; i++) {
-        if (ins[i].mem) {
+        if (ins[i].mem && (reach >> i & 1)) {
             l->mem[l->nmem++] = ins[i].m;
         }
     }
+    g_dec = dec;
+    g_base = base;
     *end = stop;
     return true;
 }
@@ -416,6 +447,158 @@ int nc_spin_reads(uint32_t eip, const uint32_t gpr[8], uint32_t *ea, int max)
         ea[k++] = address(&l->mem[i], gpr);
     }
     return k;
+}
+
+/* a register's place in r[]: its shift there and its mask */
+static uint32_t *reg_in(uint32_t r[8], ZydisRegister g, unsigned *shift, uint32_t *mask)
+{
+    const ZydisRegisterClass c = ZydisRegisterGetClass(g);
+    *shift = g >= ZYDIS_REGISTER_AH && g <= ZYDIS_REGISTER_BH ? 8 : 0;
+    *mask = c == ZYDIS_REGCLASS_GPR8 ? 0xFF : c == ZYDIS_REGCLASS_GPR16 ? 0xFFFF : 0xFFFFFFFFu;
+    return &r[gpr_of(g)];
+}
+
+static uint32_t value(const ZydisDecodedOperand *o, uint32_t r[8], uint32_t (*read)(void *ctx, uint32_t va, unsigned n),
+                      void *ctx)
+{
+    if (o->type == ZYDIS_OPERAND_TYPE_REGISTER) {
+        unsigned shift;
+        uint32_t mask;
+        const uint32_t *v = reg_in(r, o->reg.value, &shift, &mask);
+        return *v >> shift & mask;
+    }
+    if (o->type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        return (uint32_t)o->imm.value.u;
+    }
+    const uint32_t ea = (uint32_t)o->mem.disp.value +
+                        (o->mem.base != ZYDIS_REGISTER_NONE ? r[gpr_of(o->mem.base)] : 0) +
+                        (o->mem.index != ZYDIS_REGISTER_NONE ? r[gpr_of(o->mem.index)] * o->mem.scale : 0);
+    return o->mem.type == ZYDIS_MEMOP_TYPE_AGEN ? ea : read(ctx, ea, o->size / 8);
+}
+
+/* A pass on a copy of the registers. The flags are kept as what they came
+ * from: the result and its size, and the carry and overflow. */
+bool nc_spin_goes_on(uint32_t eip, const uint32_t gpr[8], uint32_t (*read)(void *ctx, uint32_t va, unsigned n), void *ctx)
+{
+    const SpinLoop *l = &g_loops[slot(eip)];
+    if (!l->used || l->eip != eip || l->delay) {
+        return false;
+    }
+    uint32_t r[8], at = eip, res = 0, top = 1;
+    bool cf = false, of = false;
+    memcpy(r, gpr, sizeof(r));
+    while (at >= eip && at < l->end) {
+        ZydisDecodedInstruction in;
+        ZydisDecodedOperand op[ZYDIS_MAX_OPERAND_COUNT];
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(g_dec, (const void *)((uintptr_t)g_base + at), l->end - at, &in, op))) {
+            return false;
+        }
+        at += in.length;
+        const bool zf = !res, sf = res & top, pf = !(__builtin_popcount(res & 0xFF) & 1);
+        bool go = false, jump = true;
+        switch (in.mnemonic) {
+        case ZYDIS_MNEMONIC_JMP: go = true; break;
+        case ZYDIS_MNEMONIC_JO: go = of; break;
+        case ZYDIS_MNEMONIC_JNO: go = !of; break;
+        case ZYDIS_MNEMONIC_JB: go = cf; break;
+        case ZYDIS_MNEMONIC_JNB: go = !cf; break;
+        case ZYDIS_MNEMONIC_JZ: go = zf; break;
+        case ZYDIS_MNEMONIC_JNZ: go = !zf; break;
+        case ZYDIS_MNEMONIC_JBE: go = cf || zf; break;
+        case ZYDIS_MNEMONIC_JNBE: go = !cf && !zf; break;
+        case ZYDIS_MNEMONIC_JS: go = sf; break;
+        case ZYDIS_MNEMONIC_JNS: go = !sf; break;
+        case ZYDIS_MNEMONIC_JP: go = pf; break;
+        case ZYDIS_MNEMONIC_JNP: go = !pf; break;
+        case ZYDIS_MNEMONIC_JL: go = sf != of; break;
+        case ZYDIS_MNEMONIC_JNL: go = sf == of; break;
+        case ZYDIS_MNEMONIC_JLE: go = zf || sf != of; break;
+        case ZYDIS_MNEMONIC_JNLE: go = !zf && sf == of; break;
+        default: jump = false; break;
+        }
+        if (jump) {
+            at += go ? (uint32_t)op[0].imm.value.s : 0;
+            if (go && at == eip) {
+                return true;
+            }
+            continue;
+        }
+        if (in.mnemonic == ZYDIS_MNEMONIC_NOP || in.mnemonic == ZYDIS_MNEMONIC_PAUSE) {
+            continue;
+        }
+        const uint32_t mask = op[0].size == 32 ? 0xFFFFFFFFu : (1u << op[0].size) - 1, sign = (mask >> 1) + 1;
+        const bool load = in.mnemonic == ZYDIS_MNEMONIC_MOV || in.mnemonic == ZYDIS_MNEMONIC_MOVZX ||
+                          in.mnemonic == ZYDIS_MNEMONIC_MOVSX || in.mnemonic == ZYDIS_MNEMONIC_LEA;
+        const uint32_t a = load ? 0 : value(&op[0], r, read, ctx) & mask;
+        const uint32_t b = in.operand_count_visible > 1 ? value(&op[1], r, read, ctx) & (load ? 0xFFFFFFFFu : mask) : 1;
+        uint32_t v = 0;
+        bool flags = true, store = true;
+        switch (in.mnemonic) {
+        case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_LEA:
+            v = b;
+            flags = false;
+            break;
+        case ZYDIS_MNEMONIC_MOVSX:
+            v = op[1].size == 8 ? (uint32_t)(int8_t)b : (uint32_t)(int16_t)b;
+            flags = false;
+            break;
+        case ZYDIS_MNEMONIC_NOT:
+            v = ~a;
+            flags = false;
+            break;
+        case ZYDIS_MNEMONIC_BT:
+            cf = a >> (b & (op[0].size - 1u)) & 1;
+            flags = store = false;
+            break;
+        case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_DEC:
+            v = a - b;
+            cf = in.mnemonic == ZYDIS_MNEMONIC_DEC ? cf : a < b;
+            of = (a ^ b) & (a ^ v) & sign;
+            store = in.mnemonic != ZYDIS_MNEMONIC_CMP;
+            break;
+        case ZYDIS_MNEMONIC_NEG:
+            v = 0 - a;
+            cf = a != 0;
+            of = a == sign;
+            break;
+        case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_INC:
+            v = a + b;
+            cf = in.mnemonic == ZYDIS_MNEMONIC_INC ? cf : (v & mask) < a;
+            of = ~(a ^ b) & (a ^ v) & sign;
+            break;
+        case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_TEST:
+            v = a & b;
+            cf = of = false;
+            store = in.mnemonic != ZYDIS_MNEMONIC_TEST;
+            break;
+        case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR:
+            v = in.mnemonic == ZYDIS_MNEMONIC_OR ? a | b : a ^ b;
+            cf = of = false;
+            break;
+        default: {                                          /* SHL, SHR, SAR: a bit at a time */
+            const bool left = in.mnemonic == ZYDIS_MNEMONIC_SHL, keep = in.mnemonic == ZYDIS_MNEMONIC_SAR;
+            v = a;
+            flags = (b & 31) != 0;
+            for (unsigned i = b & 31; i; i--) {
+                cf = left ? v & sign : v & 1;
+                v = left ? v << 1 & mask : v >> 1 | (keep ? v & sign : 0);
+            }
+            of = !flags ? of : left ? ((v & sign) != 0) != cf : !keep && (a & sign);
+            break;
+        }
+        }
+        if (flags) {
+            res = v & mask;
+            top = sign;
+        }
+        if (store) {
+            unsigned shift;
+            uint32_t m;
+            uint32_t *to = reg_in(r, op[0].reg.value, &shift, &m);
+            *to = (*to & ~(m << shift)) | (v & m) << shift;
+        }
+    }
+    return false;
 }
 
 bool nc_spin_counter(uint32_t eip, const uint32_t gpr[8], uint32_t *ea)

@@ -17,6 +17,9 @@ uint8_t *g_nc_imem_base;
 
 #ifdef __APPLE__
 #define NC_IMEM __attribute__((section("__TEXT,nc_imem,regular,pure_instructions"), noinline, used))
+#elif defined(_WIN32)
+/* (PE: a section's parts go in the order of what follows the $) */
+#define NC_IMEM __attribute__((section("nc_imem$m"), noinline, used))
 #else
 #define NC_IMEM __attribute__((section("nc_imem"), noinline, used))
 #endif
@@ -70,7 +73,15 @@ NC_IMEM void nc_imem_wr64(uint32_t ea, uint64_t v)
     *(volatile u64u *)at(ea) = v;
 }
 
-#ifdef __APPLE__
+#ifdef _WIN32
+/* (no names of the linker's for a section's bounds: its first and last parts) */
+__attribute__((section("nc_imem$a"), noinline, used)) static void __start_nc_imem(void)
+{
+}
+__attribute__((section("nc_imem$z"), noinline, used)) static void __stop_nc_imem(void)
+{
+}
+#elif defined(__APPLE__)
 /* (Mach-O: the linker's names for a section's bounds) */
 extern const char __start_nc_imem[] __asm("section$start$__TEXT$nc_imem");
 extern const char __stop_nc_imem[] __asm("section$end$__TEXT$nc_imem");

@@ -110,3 +110,27 @@ One entry per section version (tools/native/statelock.py).
 ## HNDL v1 (2026-12-13, after ac8d6a6856)
 
 - first version: the handle table past KERN's 16384 slots, which grows as it fills (Battlestar Galactica leaks an event per rumble, #717); written only when a slot of it is taken, so other states are as before and load in older cores (states from before it: none past KERN's slots)
+
+## ARC v2 (2026-12-24, after 41de894322)
+
+- NcIcCardState: Gundam Battle Operating Simulator's contactless card reader, and the card in its slot (v1 states: the reader as it is)
+- upgraded: v1..v1 states load
+
+## KERN v4 (2026-12-26, after ebdc74a548)
+
+- NcKState.audio_flags: the console's audio setting as the title saw it (ESPN NBA 2K5 reads it at every sound; made in stereo and loaded in 5.1, it crashed) (v1..v3 states: the run's own)
+- upgraded: v1..v3 states load
+
+## KERN v5 (2026-12-26, after c8913af609)
+
+- NcKState.guest_tsc: RDTSC's count itself; the counter ticks of the host that saved it before (guest_cycles), which another computer read at its own speed (v1..v4 states: this host's ticks, as before)
+- upgraded: v1..v4 states load
+
+## PORT v1 (2026-12-26, after a8803e60f1)
+
+- first version: the I/O completion ports, their packets nobody has taken yet, the files they're for and the threads that wait on one (The Thing never heard of a read's end again after a load, #922); written only when there is a port, so other states are as before and load in older cores (states from before it: the ports made again from their handles, empty, each for the file open next to it)
+
+## PBD v3 (2026-12-27, after 47e5906387)
+
+- HlePbState.disp_mode, blank: the video mode's frame buffer pitch, format, rate and width, and the display blanked by the title (v1, v2 states: not known, 0; the mode known again at the title's next AvSetDisplayMode)
+- upgraded: v1..v2 states load

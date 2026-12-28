@@ -93,6 +93,7 @@ typedef struct Dash {
     double edit_t;              /* the last key typed: the caret shown steady after it */
     bool typing;                /* a text field takes the letters: they don't move or press */
     bool edit_osk;              /* the field typed into with the on-screen keyboard (dash_text_panel) */
+    bool edit_secret;           /* a password: drawn as dots, not copied */
 } Dash;
 
 extern Dash D;
@@ -211,6 +212,7 @@ void draw_hints_fit(float w);
 bool pad_testing(void);
 /* 0 A, 1 B, 2 X, 3 Y, 4 the triggers (LT RT), 5 View */
 void draw_button_glyph(float x, float y, int which, float size);
+float button_glyph_width(int which, float size);    /* (a key's name: its own) */
 float ease(float t);
 
 /* the screens */
@@ -286,6 +288,8 @@ void dash_text_rub_out(char *buf);
  * its value, a click placing the caret and a drag, a Shift+click or a
  * double click selecting: true when chosen (Enter). */
 void dash_edit_begin(const char *key, const char *text);
+/* a network folder's address, a user's name or a password (secret), in a field at at (the window's pixels) */
+void dash_edit_begin_login(const char *key, const char *text, bool secret, const SDL_Rect *at);
 void dash_edit_end(void);
 #ifdef __ANDROID__
 /* the phone's own keyboard for the next text input: a finger's (finger and

@@ -18,7 +18,9 @@
  * part the translator adds, or check values given here. Known gaps are
  * listed as such and don't fail the run.
  *
- *   cmake --build <build> --target cputest && <build>/cputest [-v] [--times=N] [name...]
+ *   cmake --build <build> --target cputest && <build>/cputest [-v] [--times=N] [--check] [name...]
+ *           --check: every block looks at its own code (cpu.h code_page), and
+ *                    a test's code replaces the last one's with no word of it
  *   <build>/cputest --bench     what the translator's transitions cost
  *
  * Exit code: the number of failed tests.
@@ -49,6 +51,8 @@
 /* ------------------------------------------- what cpu_x86.cpp links to */
 
 static bool g_verbose;
+static bool g_check_all;        /* --check */
+static bool g_checked;          /* this test's blocks look at their own code */
 static int g_times = 1;         /* --times=N: every test's runs N times over (other random states) */
 
 extern "C" {
@@ -284,6 +288,11 @@ static bool on_sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
     return true;
 }
 
+static bool on_code_page(void *opaque, uint32_t page_va)
+{
+    return g_checked;
+}
+
 static void translated(const State &in, State &out)
 {
     NcCpuState st;
@@ -303,7 +312,9 @@ static void translated(const State &in, State &out)
     st.ftw = in.fx[4];
     NcCpuContext ctx;
     nc_context_import(&ctx, &st);
-    nc_cpu_invalidate(g_cpu, BASE, 0x10000);    /* the code changed: the interface's contract */
+    if (!g_check_all) {
+        nc_cpu_invalidate(g_cpu, BASE, 0x10000);    /* the code changed: the interface's contract */
+    }
     g_stop_op = -1;
     nc_cpu_run(g_cpu, &ctx);
 
@@ -377,6 +388,7 @@ struct Test {
     std::vector<std::pair<uint32_t, uint32_t>> ignore; /* memory not compared: address, length */
     bool fp = true;             /* the x87/SSE state compared */
     size_t code_limit = 0;      /* the translation buffer's size for this test */
+    bool checked = false;       /* its blocks look at their own code (cpu.h code_page) */
 };
 
 static std::vector<Test> g_tests;
@@ -497,6 +509,7 @@ static std::string run_once(const Test &t, uint64_t seed)
     if (t.code_limit) {
         nc_cpu_set_code_limit(g_cpu, t.code_limit);
     }
+    g_checked = g_check_all || t.checked;
     translated(in, out_t);
     memcpy(mem_t.data(), (void *)(uintptr_t)DATA, DATA_SIZE);
     memcpy(mem_t.data() + DATA_SIZE, (void *)(uintptr_t)STACK, STACK_SIZE);
@@ -823,6 +836,20 @@ static void define_tests()
                          0xDB, 0x7B, 0x20,      /* fstp tbyte [ebx+32] */
                          0xDD, 0x5B, 0x30,      /* fstp qword [ebx+48] */
                          0xDF, 0xE0});          /* fnstsw ax */
+    {
+        Test &t = T("ffree, ffreep, fincstp", {0xDB, 0x03, 0xDB, 0x43, 0x04,                    /* fild dword [ebx], [ebx+4] */
+                                               0xDB, 0x43, 0x08, 0xDB, 0x43, 0x0C,              /* fild dword [ebx+8], [ebx+12] */
+                                               0xDF, 0xC0,              /* ffreep st0 */
+                                               0xD9, 0x73, 0x40,        /* fnstenv [ebx+64] */
+                                               0xDD, 0xC0, 0xD9, 0xF7,  /* ffree st0; fincstp */
+                                               0xDD, 0x5B, 0x10,        /* fstp qword [ebx+16] */
+                                               0xD9, 0xE8, 0xD9, 0xEE,  /* fld1; fldz */
+                                               0xDF, 0xC1,              /* ffreep st1 */
+                                               0xD9, 0xB3, 0x80, 0x00, 0x00, 0x00,      /* fnstenv [ebx+128] */
+                                               0xDF, 0xE0});            /* fnstsw ax */
+        /* the last instruction's and operand's pointers: the host's, in translated code */
+        t.ignore = {{DATA + 0x1000 + 64 + 12, 16}, {DATA + 0x1000 + 128 + 12, 16}};
+    }
     T("x87 control word, rounding", {0x66, 0xC7, 0x03, 0x7F, 0x0C,      /* mov word [ebx], 0x0C7F: chop, single precision */
                                      0xD9, 0x2B,                        /* fldcw [ebx] */
                                      0xD9, 0xE8, 0xD9, 0xEB, 0xDE, 0xF9,        /* fld1; fldpi; fdivp */
@@ -1083,6 +1110,47 @@ static void define_tests()
                     0xC3});                                     /* ret */
         c.at(0x32);
         T("code invalidated under a call returns into the new code", c);
+    }
+
+    /* code changed with no word of it, on pages whose blocks look at their own */
+    {
+        /* a function's immediate, between its calls; on one page, over a
+         * page's end (the byte on the second), and one shorter than 16
+         * bytes at a page's end */
+        static const struct {
+            const char *name;
+            uint32_t f, byte;
+        } k[] = {{"code changed between calls", 0x40, 1}, {"code changed between calls, over a page's end", 0xFFD, 4},
+                 {"code changed between calls, at a page's end", 0xFF8, 1}};
+        for (auto &e : k) {
+            Code c({0xB9, 0x03, 0x00, 0x00, 0x00, 0xE8});       /* mov ecx, 3; l: call f */
+            c.rel(e.f)({0x80, 0x05}).d(CODE + e.f + e.byte)({0x01, 0x49, 0x75, 0xF1, 0xE9}).rel(0x1100);
+                                                                /* add byte [f + byte], 1; dec ecx; jnz l; jmp end */
+            c.at(e.f)({0xB8, 0x05, 0x00, 0x00, 0x00, 0x01, 0xC2, 0xC3});        /* f: mov eax, 5; add edx, eax; ret */
+            c.at(0x1100);
+            T(e.name, c).checked = true;
+        }
+    }
+    {
+        /* a loop that changes its own first instruction for the next pass */
+        Test &t = T("a loop changes itself", Code({0xB9, 0x04, 0x00, 0x00, 0x00, 0xEB, 0x00,    /* mov ecx, 4; jmp l */
+                                                    0x05, 0x01, 0x00, 0x00, 0x00,               /* l: add eax, 1 */
+                                                    0x80, 0x05}).d(CODE + 0x08)({0x03,          /* add byte [the 1], 3 */
+                                                    0x49, 0x75, 0xF1}));                        /* dec ecx; jnz l */
+        t.checked = true;
+    }
+    {
+        /* what follows a compare first doesn't read its flags, then does */
+        Code c({0xB9, 0x02, 0x00, 0x00, 0x00, 0x31, 0xDB,       /* mov ecx, 2; xor ebx, ebx */
+                0x39, 0xD0, 0xEB, 0x1E});                       /* l: cmp eax, edx; jmp n */
+        c.at(0x20)({0xE9}).rel(0x60);
+        c.at(0x29)({0x31, 0xC0, 0x90,                           /* n: xor eax, eax; nop (setb bl: 0F 92 C3) */
+                    0x9C, 0x5E,                                 /* pushfd; pop esi */
+                    0x66, 0xC7, 0x05}).d(CODE + 0x29)({0x0F, 0x92,
+                    0xC6, 0x05}).d(CODE + 0x2B)({0xC3,          /* mov word [n], 920F; mov byte [n + 2], C3 */
+                    0x49, 0x75, 0xC6, 0xEB, 0xDD});             /* dec ecx; jnz l; jmp the end's */
+        c.at(0x60);
+        T("code changed to read the flags before it", c).checked = true;
     }
 
     /* ---- the translation buffer's flush under live calls ---- */
@@ -1499,6 +1567,8 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-v")) {
             g_verbose = true;
+        } else if (!strcmp(argv[i], "--check")) {
+            g_check_all = true;
         } else if (!strncmp(argv[i], "--times=", 8)) {
             g_times = atoi(argv[i] + 8);
         } else if (!strcmp(argv[i], "--bench")) {
@@ -1528,6 +1598,7 @@ int main(int argc, char **argv)
     NcCpuConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.sysop = on_sysop;
+    cfg.code_page = on_code_page;
     cfg.idt_base = 0x80010000u;
     cfg.idt_limit = 0x7FF;
     g_cpu = nc_cpu_create(&cfg, FSBASE);

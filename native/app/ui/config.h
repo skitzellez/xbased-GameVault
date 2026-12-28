@@ -87,11 +87,11 @@ bool cfg_make_dir(const char *dir);
 /* The global settings' file: xbased.ini in the data folder, or the one the
  * command line named (-c, --config) or XBASED_CONFIG names. */
 const char *cfg_global_path(void);
-/* The hard disk's cache partitions (X, Y and Z: Partition3 to 5 and their
- * heads, raw-partition3 to 5.bin) emptied, as a console's cache cleared:
- * the titles copy their files from the disc there again (#308). hdd: the
- * hard disk's folder, NULL the data folder's. The files removed, or -1. */
-int cfg_clear_game_cache(const char *hdd);
+/* The hard disk's cache partitions as versions before 1.4.10 had them on the
+ * disk (X, Y and Z: Partition3 to 5 and their heads, raw-partition3 to 5.bin,
+ * in the hard disk's folder hdd; in memory since: core/memfs.h) removed. The
+ * files that went. */
+int cfg_old_game_cache(const char *hdd);
 /* Beside the executable (fonts, mods). */
 const char *cfg_exe_dir(void);
 /* Runs a helper program (curl, tar) to its end, with no window of its own

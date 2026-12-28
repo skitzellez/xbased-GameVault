@@ -42,6 +42,10 @@
 #define NV_CLASS_PATTERN    0x44u
 #define NV_CLASS_SURFACES2D 0x62u
 #define NV_CLASS_BLIT       0x9Fu
+#define NV_CLASS_BETA       0x12u
+#define BLIT_BLEND_AND      2u                  /* NV09F SET_OPERATION: mixed by beta */
+#define BLIT_SRCCOPY        3u
+#define S2D_BETA            (0x3FCu >> 2)       /* in s2d, a method NV062 hasn't: PGRAPH's beta (0-255) */
 #define PGRAPH_INTR_ERROR            (1u << 20)
 #define PGRAPH_NSOURCE_NOTIFICATION  1u
 #define NV_PRAMIN                    0x700000u
@@ -78,6 +82,7 @@ static struct {
     HleSem kick;
     uint32_t kicks;                     /* hle_pb_kick calls */
     uint32_t sleeping;                  /* the decode thread asleep on kick (posted only then) */
+    int64_t kick_ns;                    /* the last kick posted to a sleeper (atomic; decode_thread) */
     HlePusher p;
     bool synced;                        /* the pusher's DMA object and GET are the GPU's */
     uint32_t inst;
@@ -131,7 +136,7 @@ static struct {
 } g_pb;
 
 static uint32_t g_fl_flips;             /* flips so far (hle_pb_flip_read) */
-static uint32_t g_starts;               /* the display moved to other memory so far (hle_pb_display_start) */
+static uint32_t g_starts;               /* the display pointed at a frame so far, the same or another (hle_pb_display_start) */
 static int64_t g_trap_flip_ns;          /* the last flip a trap's handler did (hle_pb_flips_in_traps) */
 
 /* The report gate on (g_sc_gate, XBASED_HLE_PB_VISGATE), and the report
@@ -175,9 +180,8 @@ void hle_pb_display_start(uint32_t pa)
     if (!g_pb.on) {
         return;
     }
-    if (__atomic_exchange_n(&g_pb.disp_pa, pa, __ATOMIC_RELAXED) != pa) {
-        __atomic_add_fetch(&g_starts, 1, __ATOMIC_RELEASE);     /* (a trap's handler's: pace_flip) */
-    }
+    __atomic_store_n(&g_pb.disp_pa, pa, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_starts, 1, __ATOMIC_RELEASE);         /* (a trap's handler's: pace_flip) */
     if (hle_pbd_flip_due()) {
         /* now, before the increment that follows takes the swap: the decode
          * thread may see the start after that */
@@ -511,6 +515,17 @@ static bool fifo_open(void)
     return hle_host_gpu_reg(NV_PGRAPH_FIFO) & 1;
 }
 
+bool hle_pb_in_trap(void)
+{
+    return __atomic_load_n(&g_pb.trap_wait, __ATOMIC_ACQUIRE) &&
+           ((hle_host_gpu_reg(NV_PGRAPH_INTR) & PGRAPH_INTR_ERROR) || !fifo_open());
+}
+
+bool hle_pb_flip_ahead(void)
+{
+    return !flip_done();
+}
+
 /* GET as the decoder consumes, and the return offset inside a call: D3D
  * measures the GPU's progress by them (reading the subroutine register when
  * GET is outside the push buffer). A fence slot it judges far enough ahead
@@ -535,6 +550,24 @@ void hle_pb_subroutine_written(uint32_t v)
     __atomic_store_n(&g_pb.sub_req, true, __ATOMIC_RELEASE);
 }
 
+/* DMA_SUBROUTINE as the console has it: the return address, which stays
+ * there after the return, and bit 0 inside a call. D3D enters a recorded
+ * run by a JUMP too, writing the address it comes back to itself (bit 0
+ * clear), and while GET is in a run that address is where it takes the GPU
+ * to be. Given 0 outside a call, it took a fence the GPU was past already
+ * for one far ahead, asked to be woken there and slept for good: V-Rally 3
+ * stopped now and then as a race began, xbased still running (#908). */
+static uint32_t sub_reg(const HlePusher *p)
+{
+    return p->sub_return | p->sub_active;
+}
+
+static void sub_set(HlePusher *p, uint32_t v)
+{
+    p->sub_active = v & 1;
+    p->sub_return = v & ~3u;
+}
+
 static void sub_take(void)
 {
     if (!__atomic_exchange_n(&g_pb.sub_req, false, __ATOMIC_ACQ_REL)) {
@@ -544,10 +577,9 @@ static void sub_take(void)
     HlePusher *p = &g_pb.p;
     if (g_pb.sub_writes < 4) {
         hle_log("xbased-hle-pb", "DMA_SUBROUTINE %08x -> %08x (the guest's) at GET %08x",
-                p->sub_active ? p->sub_return | 1 : 0, v, p->get);
+                sub_reg(p), v, p->get);
     }
-    p->sub_active = v & 1;
-    p->sub_return = v & ~3u;
+    sub_set(p, v);
     g_pb.last_sub = v;
     g_pb.sub_writes++;
 }
@@ -555,7 +587,7 @@ static void sub_take(void)
 static void publish_get(void)
 {
     const HlePusher *p = &g_pb.p;
-    g_pb.last_sub = p->sub_active ? p->sub_return | 1 : 0;
+    g_pb.last_sub = sub_reg(p);
     hle_host_gpu_reg_set(NV_PFIFO_CACHE1_DMA_SUBROUTINE, g_pb.last_sub);
     hle_host_gpu_reg_set(NV_PFIFO_CACHE1_DMA_GET, p->get);
     g_pb.last_get = p->get;
@@ -570,13 +602,68 @@ static uint32_t ctx_base(uint32_t handle)
     return inst ? dma_base(inst) : 0;
 }
 
+/* How blit r (bpp-byte pixels, the surfaces' format fmt) mixes with its
+ * destination: HleCmdCopy.mix, 0 a copy; false: nothing of the source shows.
+ * FireBlade's thermal camera mixes three quarters of the frame on screen into
+ * each new one (CopyRects' BLEND_AND), hot things leaving a trail: copied
+ * whole, the frame on screen went over every new one and the picture stood
+ * still as long as the camera was on (#221). */
+static bool blit_mix(const uint32_t *r, uint32_t fmt, uint32_t *mix)
+{
+    const uint32_t op = r[0x2FC >> 2] & 7, beta = g_pb.s2d[S2D_BETA] & HLE_MIX_BETA;
+    *mix = 0;
+    if (op != BLIT_BLEND_AND) {
+        HLE_RUN_STATIC(unsigned, s_seen, 1u << BLIT_SRCCOPY)
+        if (!(s_seen & 1u << op)) {
+            s_seen |= 1u << op;
+            hle_log("xbased-hle-pb", "blit: operation %u, done as a copy (each logged once)", op);
+        }
+        return true;
+    }
+    if (fmt < 2 || fmt == 5 || fmt > 10) {
+        return true;                        /* luminance: no colours to mix */
+    }
+    const bool alpha = fmt == 10;           /* A8R8G8B8: its pixels' alpha counts */
+    if (beta != HLE_MIX_BETA || alpha) {
+        *mix = beta | (alpha ? HLE_MIX_ALPHA : 0);
+    }
+    return beta != 0;
+}
+
+/* n pixels of s mixed into d's (blit_mix), of the 2D surfaces' format fmt */
+static void mix_row(uint8_t *d, const uint8_t *s, uint32_t n, uint32_t fmt, uint32_t mix)
+{
+    const uint32_t beta = mix & HLE_MIX_BETA;
+    if (fmt > 5) {
+        for (uint32_t i = 0; i < 4 * n; i += 4) {
+            const uint32_t w = mix & HLE_MIX_ALPHA ? (beta * s[i + 3] + 127) / 255 : beta;
+            for (uint32_t c = 0; c < 4; c++) {
+                const uint32_t v = c < 3 ? s[i + c] : 255;
+                d[i + c] = (uint8_t)((v * w + d[i + c] * (255 - w) + 127) / 255);
+            }
+        }
+        return;
+    }
+    const uint32_t gbits = fmt == 4 ? 6 : 5, gmax = (1u << gbits) - 1;     /* R5G6B5, X1R5G5B5 */
+    for (uint32_t i = 0; i < n; i++) {
+        uint16_t a, b;
+        memcpy(&a, s + 2 * i, 2);
+        memcpy(&b, d + 2 * i, 2);
+        const uint32_t lo = ((a & 31) * beta + (b & 31) * (255 - beta) + 127) / 255;
+        const uint32_t g = ((a >> 5 & gmax) * beta + (b >> 5 & gmax) * (255 - beta) + 127) / 255;
+        const uint32_t hi = ((a >> (5 + gbits) & 31) * beta + (b >> (5 + gbits) & 31) * (255 - beta) + 127) / 255;
+        b = (uint16_t)((fmt == 4 ? 0 : a & 0x8000) | hi << (5 + gbits) | g << 5 | lo);
+        memcpy(d + 2 * i, &b, 2);
+    }
+}
+
 /* NV09F SIZE: the blit between the 2D surfaces' memory (source and
  * destination offsets in their DMA objects, pitches, format) */
 static void blit(const uint32_t *r)
 {
     static const uint8_t k_bpp[16] = { 0, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4 };
     const uint32_t *s = g_pb.s2d;
-    const uint32_t bpp = k_bpp[s[0x300 >> 2] & 0xF];
+    const uint32_t fmt = s[0x300 >> 2] & 0xF, bpp = k_bpp[fmt];
     const uint32_t pin = r[0x300 >> 2], pout = r[0x304 >> 2], size = r[0x308 >> 2];
     uint32_t w = size & 0xFFFF, h = size >> 16;
     const uint32_t sp = s[0x304 >> 2] & 0xFFFF, dp = s[0x304 >> 2] >> 16;
@@ -609,13 +696,17 @@ static void blit(const uint32_t *r)
         g_pb.copies_skipped++;
         return;
     }
+    uint32_t mix;
+    if (!blit_mix(r, fmt, &mix)) {
+        return;
+    }
     /* between linear render targets, their images' copy (a render target's
      * pixels are in its image); else the copy in memory, now or queued behind
      * the landings of the images it reads (pbdraw.c hle_pbd_copy_begin),
      * the images over it following */
-    if (!hle_pbd_blit_images(sbase, sp, dbase, dp, bpp, ix, iy, ox, oy, w, h)) {
+    if (!hle_pbd_blit_images(sbase, sp, dbase, dp, bpp, ix, iy, ox, oy, w, h, mix)) {
         const uint32_t slo = sbase + iy * sp + ix * bpp, dlo = dbase + oy * dp + ox * bpp;
-        const uint64_t dep = hle_pbd_copy_begin(slo, sp, dlo, dp, row, h, dbase);
+        const uint64_t dep = hle_pbd_copy_begin(slo, sp, dlo, dp, row, h, dbase, mix != 0);
         for (uint32_t y = 0; !dep && y < h; y++) {
             const uint32_t so = slo + y * sp, d = dlo + y * dp;
             uint8_t *sr = hle_pa_ptr(so, row), *dr = hle_pa_ptr(d, row);
@@ -623,7 +714,11 @@ static void blit(const uint32_t *r)
                 g_pb.copies_skipped++;
                 return;
             }
-            memmove(dr, sr, row);
+            if (mix) {
+                mix_row(dr, sr, w, fmt, mix);
+            } else {
+                memmove(dr, sr, row);
+            }
             hle_mem_mark_written(d, row);
         }
         hle_pbd_copy_done(dlo, dp, row, h, dep);
@@ -645,7 +740,7 @@ static void m2mf(const uint32_t *r)
         return;
     }
     /* now, or queued behind the landings of the images it reads */
-    const uint64_t dep = hle_pbd_copy_begin(in, (uint32_t)pin, out, (uint32_t)pout, len, lines, 0);
+    const uint64_t dep = hle_pbd_copy_begin(in, (uint32_t)pin, out, (uint32_t)pout, len, lines, 0, false);
     for (uint32_t y = 0; !dep && y < lines; y++) {
         uint8_t *s = hle_pa_ptr(in + y * pin, len), *d = hle_pa_ptr(out + y * pout, len);
         if (!s || !d) {
@@ -673,6 +768,11 @@ static void method_2d(unsigned subch, uint32_t m, uint32_t v)
         break;
     case NV_CLASS_SURFACES2D:
         g_pb.s2d[m >> 2] = v;
+        break;
+    case NV_CLASS_BETA:
+        if (m == 0x300) {                   /* signed, 31 bits of fraction: 8 kept, 0 below 0 */
+            g_pb.s2d[S2D_BETA] = v & 0x80000000u ? 0 : v >> 23;
+        }
         break;
     case NV_CLASS_BLIT:
         if (m == 0x308) {
@@ -835,43 +935,64 @@ static inline bool packet_start(void)
  * read ahead in. */
 static uint32_t g_run_put;
 
-/* Whether the method after the one being taken is SET_BEGIN_END prim on the
- * 3D object, in the push buffer given already (no branch before it): what a
- * strip's end waits for to join the next (pb/pbdraw.c join_end_strip). */
-static int g_nb_hint = -1;              /* do_strip's: the next method known to begin a strip */
-
-bool hle_pb_next_begin(uint32_t prim)
+/* Where the words given end, from GET on: at DMA_PUT, or with that behind
+ * GET (Tomb Raider: Legend's draws are in buffers it made before and calls)
+ * at the branch on the way to it, whatever comes first. */
+static uint32_t given_end(const HlePusher *p)
 {
+    return g_run_put > p->get ? g_run_put : MIN(p->dma_limit, 0x0FFFFFFFu) & ~3u;
+}
+
+/* do_strip's: the next method is known to begin another of prim */
+static int g_nb_hint = -1;
+
+#define NEXT_WORDS 256u         /* looked at after a draw's end: a state sent again whole (D3D's is ~100) */
+
+uint32_t hle_pb_next_begin(uint32_t prim, uint32_t cload, uint32_t *to)
+{
+    *to = 0;
     if (g_nb_hint >= 0) {
-        return g_nb_hint != 0;
+        return g_nb_hint ? prim : 0;
     }
     const HlePusher *p = &g_pb.p;
-    const uint32_t put = g_run_put;
-    uint32_t at = p->get + 4;               /* the word after the one being taken */
-    uint32_t m, subch;
-    if (!g_pb.in_run || put <= p->get || at >= put) {
-        return false;
+    if (!g_pb.in_run) {
+        return 0;
     }
-    if (p->left > 1) {
-        m = p->noninc ? p->method : p->method + 4;
-        subch = p->subch;
-    } else {
-        const uint32_t *w = fetch(NULL, p->dma_base + at, 1);
-        if (!w || (*w & 0xE0030003u) != 0 || ((*w >> 18) & 0x7FFu) == 0) {
-            return false;                   /* a branch, a non-increasing packet, or none */
+    const uint32_t first = p->get + 4, end = MIN(given_end(p), p->get + 4 * NEXT_WORDS);
+    const uint32_t *w = first < end ? fetch(NULL, p->dma_base + first, (end - first + 3) / 4) : NULL;
+    if (!w) {
+        return 0;
+    }
+    uint32_t left = p->left - 1, subch = p->subch;
+    bool noninc = p->noninc, between = false;
+    uint32_t m = noninc ? p->method : p->method + 4;
+    for (uint32_t at = first; at < end; at += 4, w++) {
+        if (!left) {
+            if (*w & 0xA0030003u) {
+                return 0;                   /* a branch */
+            }
+            m = *w & 0x1FFCu;
+            subch = (*w >> 13) & 7;
+            left = (*w >> 18) & 0x7FFu;
+            noninc = *w & 0x40000000u;
+            continue;
         }
-        m = *w & 0x1FFCu;
-        subch = (*w >> 13) & 7;
-        at += 4;
-        if (at >= put) {
-            return false;
+        if (g_pb.obj_class[subch] != 0x97) {
+            return 0;
         }
+        if (m == NV097_SET_BEGIN_END) {
+            *to = between ? at : 0;
+            return *w;
+        }
+        if (m == NV_NO_OPERATION ? *w != 0 :
+            m < 0x0200 || k_kelvin_acts[(m >> 2) & 0x7FF] || !hle_pbd_same(m, *w, &cload)) {
+            return 0;
+        }
+        between = true;
+        left--;
+        m += noninc ? 0 : 4;
     }
-    if (m != NV097_SET_BEGIN_END || g_pb.obj_class[subch & 7] != 0x97) {
-        return false;
-    }
-    const uint32_t *v = fetch(NULL, p->dma_base + at, 1);
-    return v && *v == prim;
+    return 0;
 }
 
 #define NV097_ARRAY_ELEMENT16_M 0x1800u
@@ -915,8 +1036,8 @@ static void do_strip(uint32_t prim, const uint32_t *w, uint32_t k, bool odd, uin
 static void strip_burst(unsigned subch, uint32_t prim)
 {
     HlePusher *p = &g_pb.p;
-    const uint32_t put = g_run_put;
-    if (!g_pb.in_run || p->left != 1 || p->noninc || put <= p->get) {
+    const uint32_t put = given_end(p);
+    if (!g_pb.in_run || p->left != 1 || p->noninc) {
         return;
     }
 #if XBASED_DIAG
@@ -998,8 +1119,8 @@ static int count_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
     if (m == NV_NO_OPERATION && !v) {
         return HLE_PB_GO;                       /* padding (Crimson Sea: 1.3M a second) */
     }
-    if (__builtin_expect(g_pbd_join_on, 0)) {
-        hle_pbd_join_check(m, v, g_pb.obj_class[subch] == 0x97);   /* strips joined: drawn first? */
+    if (__builtin_expect(g_pbd_join_on, 0) && g_pb.p.get >= g_pbd_join_to) {
+        hle_pbd_join_check(m, v, g_pb.obj_class[subch] == 0x97);   /* draws joined: drawn first? */
     }
     if (m == NV_NO_OPERATION && g_pb.runs_ok && ((v & 0x1F) == 3 || (v & 0x1F) == 4) && run_record(v)) {
         g_pb.runs++;
@@ -1024,7 +1145,7 @@ static int count_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
         hle_host_gpu_reg_set(NV_PGRAPH_TRAPPED_DATA_LOW, v);
         hle_host_gpu_reg_set(NV_PGRAPH_NSOURCE, PGRAPH_NSOURCE_NOTIFICATION);
         hle_host_gpu_reg_mask(NV_PGRAPH_INTR, PGRAPH_INTR_ERROR, PGRAPH_INTR_ERROR);
-        g_pb.trap_wait = true;
+        __atomic_store_n(&g_pb.trap_wait, true, __ATOMIC_RELEASE);
         g_pb.trap_flips = __atomic_load_n(&g_fl_flips, __ATOMIC_ACQUIRE);
         g_pb.trap_starts = __atomic_load_n(&g_starts, __ATOMIC_ACQUIRE);
         g_trel.held = g_pb.p.dma_base + g_pb.p.get;
@@ -1102,7 +1223,7 @@ static uint32_t count_run(void *opaque, unsigned subch, uint32_t m, bool noninc,
         }
         return k;               /* a trap's word (not 0) is count_method's */
     }
-    if (__builtin_expect(g_pbd_join_on, 0)) {
+    if (__builtin_expect(g_pbd_join_on, 0) && g_pb.p.get >= g_pbd_join_to) {
         hle_pbd_join_check(m, 0, g_pb.obj_class[subch & 7] == 0x97);
     }
     if (g_pb.obj_class[subch & 7] == 0x97) {
@@ -1153,7 +1274,10 @@ static bool dma_object(uint32_t *base, uint32_t *limit, uint32_t *inst)
  * A handler that points the display at the frame and leaves the flip
  * counters alone flips too: the D3D built into Cerbios's boot animation
  * (#819, D3D8 8008) flipped so at 320 to 480 a second, its logo, timed by
- * frames, over in a third of a second instead of six. */
+ * frames, over in a third of a second instead of six. With one front buffer
+ * (each frame copied into it, D3DSWAPEFFECT_COPY) it is the same one every
+ * time: F1 2002 (Japan) raced at up to 79 a second, faster than it should
+ * (#857). */
 /* A flip later than its slot keeps the grid: it is on the slot it came in
  * (its picture due there, the presenter's lead covering the rest) when that
  * is less than half the pace behind it, else on the next. From where it came
@@ -1296,6 +1420,7 @@ static void consume_pass(void)
         /* a new push buffer, or D3D set GET itself (a reset) */
         hle_pb_pusher_init(p, base, limit);
         p->get = reg_get;
+        sub_set(p, hle_host_gpu_reg(NV_PFIFO_CACHE1_DMA_SUBROUTINE));
         g_pb.inst = inst;
         g_pb.synced = true;
     } else {
@@ -1312,8 +1437,7 @@ static void consume_pass(void)
                     "object %05x base %08x limit %08x: skipped to PUT (subroutine %08x, "
                     "register %08x, guest writes %llu)", hle_pb_error_name(e), p->error_get,
                     p->error_word, put, inst, base, limit,
-                    p->sub_active ? p->sub_return | 1 : 0,
-                    hle_host_gpu_reg(NV_PFIFO_CACHE1_DMA_SUBROUTINE),
+                    sub_reg(p), hle_host_gpu_reg(NV_PFIFO_CACHE1_DMA_SUBROUTINE),
                     (unsigned long long)g_pb.sub_writes);
         }
         hle_pb_pusher_init(p, base, limit);                     /* the spike goes on */
@@ -2238,6 +2362,8 @@ void hle_pb_state_get(HlePbState *s)
     memcpy(s->gamma, g_pb.gamma, sizeof(s->gamma));
     s->gamma_req = g_pb.gamma_req;
     s->gamma_set = g_pb.gamma_set;
+    s->blank = __atomic_load_n(&g_pb.blank_req, __ATOMIC_ACQUIRE) ? g_pb.blank_on : hle_pbd_blanked();
+    s->disp_mode = __atomic_load_n(&g_disp_mode, __ATOMIC_ACQUIRE);
 }
 
 /* A load, before the guest runs (the decode thread asleep, no kick yet). */
@@ -2283,29 +2409,53 @@ void hle_pb_state_set(const HlePbState *s)
     memcpy(g_pb.gamma, s->gamma, sizeof(s->gamma));
     g_pb.gamma_set = s->gamma_set;
     g_pb.gamma_req = s->gamma_req || s->gamma_set;      /* the ramp applied again */
+    g_pb.blank_on = g_pb.blank_req = s->blank;
+    /* The title set its video mode before and doesn't again: without it Kung
+     * Fu Chaos' fights, half a frame shown on the whole screen (mode_size),
+     * came back from a state squeezed into its top half. */
+    if (s->disp_mode) {
+        __atomic_store_n(&g_disp_mode, s->disp_mode, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_disp_modes, 1, __ATOMIC_RELEASE);
+    }
 }
+
+/* A kick that came this soon after the decoder had nothing left to do is
+ * followed by another as near: the title waits for the GPU and pushes its
+ * next draw at once, and the thread's wake takes longer than what it waits
+ * for. So the next one is watched for as long before sleeping. SNK vs.
+ * Capcom: SVC Chaos writes its sprites' tiles into textures between their
+ * draws, and D3D locks each once the GPU is through with it: 40000 waits a
+ * second, a wake of this thread in every one, and its fights ran at 45 fps
+ * on a Ryzen with this thread asleep half of the time; watched for, 60. */
+#define KICK_WATCH_NS 50000
 
 static void *decode_thread(void *opaque)
 {
     hle_hitch_thread(HLE_HT_DECODE);    /* the stutter / hang monitor's (hitch.h) */
     t_decoder = true;
     uint32_t seen = hle_atomic_read(&g_pb.kicks);  /* the kicks the last pass covers */
+    bool soon = false;                  /* the last kick came within KICK_WATCH_NS */
     while (!g_pb.stop) {
         /* asleep until a kick: waiting for the guest, the flip it stalls on
          * (FLIP_STALL) or its interrupt handler (a trap); once a sleep, not
          * a method */
         const uint32_t pa = hle_hitch_enter(g_pb.flip_wait || g_pb.pace_until ? HLE_ACT_FLIP :
                                             g_pb.trap_wait ? HLE_ACT_TRAP : HLE_ACT_IDLE);
+        const int64_t idle_ns = hle_now_ns();
+        int64_t kick_ns = 0;
         if ((g_pb.trap_wait || g_pb.flip_wait) && !g_pb.pace_until) {
             /* A trap's handler or the flip's vblank comes in microseconds:
              * watched for (the kick count's line) up to 100 us before
              * sleeping, a wake from it taking longer than they do (007
              * Everything or Nothing's courtyard: ~130 traps a frame, 8 us
              * each, and its flips 2 ms a frame, #429) */
-            const int64_t t0 = hle_now_ns();
-            while (hle_atomic_read(&g_pb.kicks) == seen && !g_pb.stop && hle_now_ns() - t0 < 100000) {
+            while (hle_atomic_read(&g_pb.kicks) == seen && !g_pb.stop && hle_now_ns() - idle_ns < 100000) {
                 hle_wait_line(&g_pb.kicks, seen);
             }
+        }
+        while (soon && !g_pb.pace_until && hle_atomic_read(&g_pb.kicks) == seen && !g_pb.stop &&
+               hle_now_ns() - idle_ns < KICK_WATCH_NS) {
+            hle_wait_line(&g_pb.kicks, seen);
         }
         /* a store waited just now: the title writes and draws in turn, the
          * next one's a moment away (catch_up) */
@@ -2336,9 +2486,11 @@ static void *decode_thread(void *opaque)
             __atomic_store_n(&g_pb.sleeping, 1, __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&g_pb.kicks, __ATOMIC_SEQ_CST) == seen && !g_pb.stop) {
                 hle_sem_wait(&g_pb.kick);
+                kick_ns = __atomic_load_n(&g_pb.kick_ns, __ATOMIC_ACQUIRE);     /* (not its wake's) */
             }
             __atomic_store_n(&g_pb.sleeping, 0, __ATOMIC_RELEASE);
         }
+        soon = (kick_ns ? kick_ns : hle_now_ns()) - idle_ns < KICK_WATCH_NS;
         hle_hitch_leave(pa);
         if (!g_pb.stop) {
             /* a pass reads the registers fresh: it covers every kick before it */
@@ -2363,35 +2515,34 @@ void hle_pb_kick(void)
     if (g_pb.on) {
         hle_atomic_inc(&g_pb.kicks);    /* (a full barrier: against the sleeper's flag, then its look) */
         if (__atomic_load_n(&g_pb.sleeping, __ATOMIC_SEQ_CST)) {
+            __atomic_store_n(&g_pb.kick_ns, hle_now_ns(), __ATOMIC_RELEASE);
             hle_sem_post(&g_pb.kick);
         }
     }
 }
 
 /* ---- the pushes waited for ----
- * A title that draws from the bytes it is about to write again, push after
- * push, ends nearly every push in a catch-up, each with its page protected
+ * A title that writes over the vertices it has just drawn, for its next
+ * draw, ends nearly every push in a catch-up, each with its page protected
  * for it (four views of it, ~100 us), a fault, and the protection off
  * again: Metal Slug 3, 38 pushes a frame of ~30 sprites each through the
  * same vertices, 460 ms of each second on two threads here, 30 fps on
  * slower computers (#846). The guest waits at its PUT instead, for the same
  * decoder at the same place: every store after it comes after those draws,
- * and nothing is protected. Only where that is what happens already: half
- * the pushes caught up with or more, and a tenth of the time gone in it
- * (elsewhere the decoder works beside the guest, and waiting for it at every
- * push would lose that). It goes on while the title still draws so and the
- * waits stay short, and is judged from the start otherwise: not by going
- * back to the catch-ups now and then for a look, two frames 4 to 7 ms
- * longer than their neighbours each time. */
-#define PS_LOOK 64                      /* pushes a look takes */
-#define PS_KEEP 1024                    /* ... and it holds for */
+ * and nothing is protected.
+ *
+ * Elsewhere the decoder works beside the guest, and waiting for it at every
+ * push would lose that: it is for as long as the title draws so. What the
+ * decoder reads tells (hle_pbd_rewritten), not how long the guest waited: by
+ * that (a tenth of the time) a slower computer went back to the catch-ups
+ * for 64 pushes after every 1024 and lost a frame each time, 57 fps, and a
+ * load or a shader's compile had other titles wait. */
+#define PS_LOOK 64                      /* pushes a look takes: on from half of them with such vertices, */
+#define PS_KEEP 256                     /* ... off under one in eight of so many */
 static struct {
-    bool on;
-    uint32_t left;                      /* pushes to the next look or the end of this one */
-    uint64_t waits, ns;                 /* the catch-ups as it began */
-    uint32_t copies;                    /* ... and hle_barrier_synced_copies */
-    int64_t t0;
-    bool said;
+    bool on, said;
+    uint32_t n, with;                   /* this look's pushes, and those with some read since the last */
+    uint32_t seen;                      /* hle_pbd_rewritten at the last push */
 } g_ps;
 
 static void push_sync(void)
@@ -2403,27 +2554,21 @@ static void push_sync(void)
         hle_barrier_set_synced(__atomic_load_n(&g_pb.p.get, __ATOMIC_ACQUIRE) ==
                                hle_host_gpu_reg(NV_PFIFO_CACHE1_DMA_PUT));
     }
-    if (g_ps.left && --g_ps.left) {
+    const uint32_t r = hle_pbd_rewritten();
+    g_ps.with += r != g_ps.seen;
+    g_ps.seen = r;
+    if (++g_ps.n < (g_ps.on ? PS_KEEP : PS_LOOK)) {
         return;
     }
-    const int64_t now = hle_now_ns();
-    const uint64_t waits = g_cu.waits - g_ps.waits, ns = g_cu.ns - g_ps.ns;
-    const uint32_t copies = hle_barrier_synced_copies();
-    const bool was = g_ps.on, costly = ns * 10 >= (uint64_t)(now - g_ps.t0);
-    g_ps.on = was ? !costly && (copies - g_ps.copies) * 2 >= PS_KEEP : g_ps.t0 && costly && waits * 2 >= PS_LOOK;
+    g_ps.on = g_ps.with >= PS_LOOK / 2; /* (an eighth of PS_KEEP the same) */
     if (!g_ps.on) {
         hle_barrier_set_synced(false);
-    }
-    if (g_ps.on && !g_ps.said) {
+    } else if (!g_ps.said) {
         g_ps.said = true;
-        hle_log("xbased-hle-pb", "the pushes waited for: %llu of %u ended in a catch-up, %.0f us each",
-                (unsigned long long)waits, PS_LOOK, (double)ns / 1e3 / (double)waits);
+        hle_log("xbased-hle-pb", "the pushes waited for: the title writes over the vertices it has just drawn "
+                "(%u of %u pushes)", g_ps.with, g_ps.n);
     }
-    g_ps.left = g_ps.on ? PS_KEEP : PS_LOOK;
-    g_ps.waits = g_cu.waits;
-    g_ps.ns = g_cu.ns;
-    g_ps.copies = copies;
-    g_ps.t0 = now;
+    g_ps.n = g_ps.with = 0;
 }
 
 void hle_pb_put(void)

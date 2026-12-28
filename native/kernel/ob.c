@@ -242,7 +242,7 @@ void nc_ob_forget(void)
 
 static bool freeable(enum NcObType type)
 {
-    return type == NC_OB_FILE || type == NC_OB_SYMLINK || type == NC_OB_TIMER;
+    return type == NC_OB_FILE || type == NC_OB_SYMLINK || type == NC_OB_TIMER || type == NC_OB_IOCOMPLETION;
 }
 
 static enum NcObType type_of(NcKernel *k, uint32_t object)
@@ -281,6 +281,14 @@ static void release(NcKernel *k, uint32_t object, enum NcObType type)
             return;
         }
         nc_timer_forget(k, object);
+    } else if (type == NC_OB_IOCOMPLETION) {
+        /* A port goes with its last handle and the last file it's for.
+         * There was room for 64 in a run and none ever went: The Thing makes
+         * one for each file it opens, two for each level it loads. */
+        if (nc_ke_object_waited(k, object)) {
+            return;
+        }
+        nc_ke_port_gone(object);
     }
     nc_vm_wr32(k->vm, hdr + 0x8, 0);    /* a stale lookup of it fails the type check */
     k->pool_ob -= OB_HEADER + g_ob_size[type];
@@ -334,6 +342,7 @@ uint32_t nc_ob_create(NcKernel *k, enum NcObType type, uint32_t body_size)
 #define MORE_BLOCKS ((NC_HANDLES_MAX - NC_HANDLES_FIXED) / MORE_BLOCK)
 static NcHandle *g_more[MORE_BLOCKS];
 static uint32_t g_more_blocks;          /* blocks made: g_more[0 .. g_more_blocks) */
+static uint32_t g_slot_new;             /* the lowest slot never given (nc_ob_handle), 0: not known (slots_learn) */
 
 static uint32_t more_blocks(void)
 {
@@ -382,6 +391,7 @@ NcHandle *nc_ob_more_slot(uint32_t j)
 bool nc_ob_more_reset(uint32_t slots)
 {
     const uint32_t made = g_more_blocks;
+    g_slot_new = 0;
     __atomic_store_n(&g_more_blocks, 0, __ATOMIC_RELEASE);
     for (uint32_t b = 0; b < made; b++) {
         free(g_more[b]);
@@ -398,38 +408,94 @@ bool nc_ob_more_reset(uint32_t slots)
     return true;
 }
 
-/* Handles are taken round the table from the one after the last given, so
- * a handle just closed isn't the next one opened. Test Drive closes the
- * file handle its archive slots keep (closed already, after their headers
- * were read) a second time as it frees them; taking the lowest free handle,
- * that number was its loader thread's by then, the thread's handle went,
- * the next thread got the number, and the game resumed that one forever
- * waiting for the loader (a hang at its race's loading screen). With every
- * slot taken the table grows a block, and the round goes on into it. */
-static unsigned g_handle_next = 1;     /* the slot the round goes on from (nc_ob_handle) */
+/* Handles are numbered as the console's kernel numbers them: the one closed
+ * last is the next one given, and with none closed it's the lowest never
+ * given (its table's free entries are a list, which a handle closed goes to
+ * the head of). Titles go on with a number they closed: Worms 3D opens a
+ * bank of music, closes it, opens it again to stream it, and reads by the
+ * first handle. Taken round the table, a number just closed was the last
+ * to come again, and the game had no music (#528).
+ *
+ * Test Drive closes its archives' handles a second time as it frees them.
+ * The number is its loader thread's id by then, as a thread takes that
+ * handle first (nc_ob_thread_id), not the one the game resumes it by.
+ *
+ * The list is in the closed slots themselves, a state's with them: each
+ * one's type has the slot closed before it, slot 0's (no handle's) the one
+ * closed last. */
+#define SLOT_CLOSED 0x40000000u         /* a type that is one of the list's: | the next slot, 0 at its end */
+
 static unsigned g_open_missing_told;    /* ObOpenObjectByName's misses, the first 50 logged */
+
+static uint32_t closed_next(NcKernel *k, uint32_t i)
+{
+    const uint32_t t = (uint32_t)slot(k, i)->type;
+    return t & SLOT_CLOSED ? t & ~SLOT_CLOSED : 0;
+}
+
+static void slot_free(NcKernel *k, uint32_t i)
+{
+    *slot(k, i) = (NcHandle){0, (enum NcObType)(SLOT_CLOSED | closed_next(k, 0))};
+    slot(k, 0)->type = (enum NcObType)(SLOT_CLOSED | i);
+}
+
+/* The table is another one (a boot's, a state's): the lowest slot never
+ * given, and the list, which has to have every free slot under it once.
+ * One that doesn't (a state from before the list, slots past NcKernel's,
+ * whose place in it a state doesn't keep) is made again, the lowest first. */
+static void slots_learn(NcKernel *k)
+{
+    uint32_t top = table_slots(), nfree = 0, n = 0, i;
+    while (top > 1 && !slot(k, top - 1)->object && !((uint32_t)slot(k, top - 1)->type & SLOT_CLOSED)) {
+        top--;
+    }
+    for (i = 1; i < top; i++) {
+        nfree += !slot(k, i)->object;
+    }
+    for (i = closed_next(k, 0); i && i < top && !slot(k, i)->object && n < nfree; i = closed_next(k, i)) {
+        n++;
+    }
+    if (i || n != nfree) {
+        slot(k, 0)->type = (enum NcObType)0;
+        for (i = top - 1; i; i--) {
+            if (!slot(k, i)->object) {
+                slot_free(k, i);
+            }
+        }
+    }
+    g_slot_new = top;
+}
 
 uint32_t nc_ob_handle(NcKernel *k, uint32_t object, enum NcObType type)
 {
-    const uint32_t slots = table_slots();
-    for (uint32_t n = 1; n < slots; n++) {
-        const uint32_t i = g_handle_next >= slots ? 1 : g_handle_next;
-        g_handle_next = i + 1;
-        NcHandle *h = slot(k, i);
-        if (!h->object) {
-            *h = (NcHandle){object, type};
-            uint32_t hdr = object - OB_HEADER;
-            nc_vm_wr32(k->vm, hdr + 0x4, nc_vm_rd32(k->vm, hdr + 0x4) + 1); /* HandleCount */
-            return i * 4;
+    if (!g_slot_new) {
+        slots_learn(k);
+    }
+    uint32_t i = closed_next(k, 0);
+    if (i) {
+        slot(k, 0)->type = slot(k, i)->type;
+    } else {
+        if (g_slot_new >= table_slots()) {
+            if (!more_grow()) {
+                nc_log("xbased-native", "ob: out of handles");
+                return 0;
+            }
+            nc_log("xbased-native", "ob: the handle table grows to %u slots", table_slots());
         }
+        i = g_slot_new++;
     }
-    if (more_grow()) {
-        nc_log("xbased-native", "ob: the handle table grows to %u slots", table_slots());
-        g_handle_next = slots;          /* the new block's first slot */
-        return nc_ob_handle(k, object, type);
-    }
-    nc_log("xbased-native", "ob: out of handles");
-    return 0;
+    *slot(k, i) = (NcHandle){object, type};
+    const uint32_t hdr = object - OB_HEADER;
+    nc_vm_wr32(k->vm, hdr + 0x4, nc_vm_rd32(k->vm, hdr + 0x4) + 1); /* HandleCount */
+    return i * 4;
+}
+
+/* The slot a handle names, NULL for none: its two low bits are the title's
+ * own, as on the console. */
+static NcHandle *slot_of(NcKernel *k, uint32_t handle)
+{
+    NcHandle *h = handle < 4 ? NULL : slot(k, handle / 4);
+    return h && h->object ? h : NULL;
 }
 
 /* A thread's id handle: the Xbox kernel gives a thread its id by putting it
@@ -449,7 +515,7 @@ uint32_t nc_ob_thread_id(NcKernel *k, uint32_t ethread)
 
 void nc_ob_thread_id_close(NcKernel *k, uint32_t ethread, uint32_t id)
 {
-    const NcHandle *h = id & 3 || !id ? NULL : slot(k, id / 4);
+    const NcHandle *h = slot_of(k, id);
     if (h && h->object == ethread && (uint32_t)h->type == (NC_OB_THREAD | OB_THREAD_ID)) {
         nc_ob_close(k, id);
     }
@@ -457,8 +523,8 @@ void nc_ob_thread_id_close(NcKernel *k, uint32_t ethread, uint32_t id)
 
 uint32_t nc_ob_lookup(NcKernel *k, uint32_t handle, enum NcObType *type)
 {
-    const NcHandle *h = handle & 3 || !handle ? NULL : slot(k, handle / 4);
-    if (!h || !h->object) {
+    const NcHandle *h = slot_of(k, handle);
+    if (!h) {
         return 0;
     }
     if (type) {
@@ -470,8 +536,8 @@ uint32_t nc_ob_lookup(NcKernel *k, uint32_t handle, enum NcObType *type)
 /* Closes a handle; a file's host state goes with its last handle. */
 bool nc_ob_close(NcKernel *k, uint32_t handle)
 {
-    NcHandle *h = handle & 3 || !handle ? NULL : slot(k, handle / 4);
-    if (!h || !h->object) {
+    const NcHandle *h = slot_of(k, handle);
+    if (!h) {
         return false;
     }
     const uint32_t object = h->object;
@@ -479,7 +545,10 @@ bool nc_ob_close(NcKernel *k, uint32_t handle)
     const uint32_t hdr = object - OB_HEADER;
     const uint32_t count = nc_vm_rd32(k->vm, hdr + 0x4) - 1;
     nc_vm_wr32(k->vm, hdr + 0x4, count);
-    h->object = 0;
+    if (!g_slot_new) {
+        slots_learn(k);
+    }
+    slot_free(k, handle / 4);
     if (!count) {
         nc_ob_unname(k, object);    /* a named object goes from the namespace with its last handle */
     }
@@ -504,19 +573,13 @@ static uint64_t NtClose(NcKernel *k, NcFrame *f, const uint32_t *a)
 static uint64_t NtDuplicateObject(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     enum NcObType type = NC_OB_THREAD;
-    uint32_t obj = a[0] == 0xFFFFFFFEu && k->current ? k->current->ethread : nc_ob_lookup(k, a[0], &type);
-    if (!obj) {
-        return NC_STATUS_INVALID_HANDLE;
-    }
-    uint32_t h = nc_ob_handle(k, obj, type);
-    if (!h) {
-        return NC_STATUS_INSUFFICIENT_RESOURCES;
-    }
+    const bool self = a[0] == 0xFFFFFFFEu && k->current;
+    const uint32_t obj = self ? k->current->ethread : nc_ob_lookup(k, a[0], &type);
+    /* the console closes the source first, and its number is then the next
+     * one given (nc_ob_handle): the handle asked for is the source's own */
+    const uint32_t h = !obj ? 0 : (a[2] & 1) && !self ? a[0] & ~3u : nc_ob_handle(k, obj, type);
     nc_vm_wr32(k->vm, a[1], h);
-    if ((a[2] & 1) && a[0] != 0xFFFFFFFEu) {
-        nc_ob_close(k, a[0]);
-    }
-    return NC_STATUS_SUCCESS;
+    return h ? NC_STATUS_SUCCESS : obj ? NC_STATUS_INSUFFICIENT_RESOURCES : NC_STATUS_INVALID_HANDLE;
 }
 
 /* --------------------------------------------------------- named objects */
@@ -640,7 +703,8 @@ bool nc_ob_create_named(NcKernel *k, uint32_t attrs, const char *name, enum NcOb
 /* ObOpenObjectByName(ObjectAttributes, ObjectType, ParseContext, Handle):
  * a named event, semaphore or mutant (OpenEvent, OpenSemaphore, OpenMutex;
  * Chicago Enforcer's loading screen opens its events by name, and the
- * emulator stopped there as a new game started). */
+ * emulator stopped there as a new game started). The handle is 0 when it
+ * fails. */
 static uint64_t ObOpenObjectByName(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     char name[256];
@@ -651,17 +715,13 @@ static uint64_t ObOpenObjectByName(NcKernel *k, NcFrame *f, const uint32_t *a)
         if (g_open_missing_told++ < 50) {
             nc_log("xbased-native", "ob: open %s: no such object", name[0] ? name : "(no name)");
         }
+        nc_vm_wr32(k->vm, a[3], 0);
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
-    if (a[1] && k->type_va[type] != a[1]) {
-        return NC_STATUS_OBJECT_TYPE_MISMATCH;
-    }
-    const uint32_t h = nc_ob_handle(k, obj, type);
-    if (!h) {
-        return NC_STATUS_INSUFFICIENT_RESOURCES;
-    }
+    const bool is = !a[1] || k->type_va[type] == a[1];
+    const uint32_t h = is ? nc_ob_handle(k, obj, type) : 0;
     nc_vm_wr32(k->vm, a[3], h);
-    return NC_STATUS_SUCCESS;
+    return h ? NC_STATUS_SUCCESS : is ? NC_STATUS_INSUFFICIENT_RESOURCES : NC_STATUS_OBJECT_TYPE_MISMATCH;
 }
 
 void nc_ob_end(void)
@@ -672,7 +732,6 @@ void nc_ob_end(void)
     g_nwaited = g_waited_cap = 0;
     memset(g_ob_size, 0, sizeof(g_ob_size));
     nc_ob_more_reset(0);
-    g_handle_next = 1;
     g_open_missing_told = 0;
 }
 

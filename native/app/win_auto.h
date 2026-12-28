@@ -17,7 +17,8 @@
  * "prof <secs>" (the vCPU's profile, XBASED_PROF's, from then); "save <slot>"
  * and "load <slot>" (the front end's states, F5 and F8's); "test" and
  * "service" (an arcade cabinet's buttons, the in-game menu's); "card"
- * (player 1's card in its reader or out, the menu's row too); "quit".
+ * (player 1's card in its reader or out, the menu's row too); "ff" (fast
+ * forward on or off, its shortcut's); "quit".
  * XBASED_AUTO_CMD=<file>: the same actions, one per line, done as
  * they are appended ("shot <name>" names the picture). */
 void nc_auto_init(const char *exe_dir, void (*save)(int slot), void (*load)(int slot));
@@ -30,10 +31,18 @@ void nc_auto_set_dash(void (*dash)(void));
 /* The virtual wheel's action ("axis 0 -20000", "button 3 1", "hat 1",
  * "off"), the game's and the menu's (VWHEEL) */
 void nc_auto_vwheel(const char *a);
+/* ... and a virtual joystick's that has no gamepad mapping, the second of a
+ * kind with 1 ("0 button 3 1", "1 axis 0 -32768", "0 hat 1", "0 off"): VJOY
+ * (dev control) */
+#ifdef XBASED_DEVCTL
+void nc_auto_vjoy(const char *a);
+#endif
 /* (win_main.c) an arcade cabinet's Test (true) or Service button pressed */
 void nc_win_cabinet_press(bool test);
 /* (win_main.c) player 1's card put in its reader or taken out */
 void nc_win_card_toggle(void);
+/* (win_main.c) fast forward's toggle */
+void nc_win_ff_toggle(void);
 /* Each pass of the window's loop: the actions due. */
 void nc_auto_tick(void);
 /* Player 1's state with the scripted buttons held now. */

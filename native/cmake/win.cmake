@@ -1,7 +1,10 @@
-# xbased native core on Windows x64 (MinGW-w64 clang, MSYS2 CLANG64).
+# xbased native core on Windows x64 and ARM64 (MinGW-w64 clang, MSYS2
+# CLANG64 and CLANGARM64; the ARM64 one from an x64 PC too, with
+# cmake/aarch64-windows.cmake).
 #
-# The guest CPU is cpu/cpu_x86.cpp, which translates the title's x86-32
-# code to x86-64 with Zydis (its decoder and encoder), from NC_DEPS/zydis.
+# The guest CPU is cpu/cpu_x86.cpp on x64, which translates the title's
+# x86-32 code to x86-64 with Zydis (its decoder and encoder), from
+# NC_DEPS/zydis; cpu/a64 on ARM64, with Zydis' decoder.
 # xxhash comes from NC_DEPS/xxhash. SDL3 is added here, before the APU and
 # the front end link it.
 set(NC_DEPS "${CMAKE_CURRENT_LIST_DIR}/../../../deps" CACHE PATH "native core third-party sources (tools/fetch_deps.sh)")
@@ -22,7 +25,13 @@ set(NC_XXHASH_DIR "${NC_DEPS}/xxhash")
 # keep its own allocations above 4 GiB (high-entropy ASLR), and translated
 # code adds no base to guest addresses. Pointer arithmetic on that null base
 # is the core's everyday business: no optimization may assume otherwise.
-add_compile_options(-fno-delete-null-pointer-checks -msse4.1 -mpopcnt -g1)
+add_compile_options(-fno-delete-null-pointer-checks -g1)
+if(NC_WIN_A64)
+  # (plain char signed, as x86's: the title's bytes and the code around them)
+  add_compile_options(-fsigned-char)
+else()
+  add_compile_options(-msse4.1 -mpopcnt)
+endif()
 add_compile_definitions(_GNU_SOURCE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 add_link_options(-Wl,--high-entropy-va -Wl,--dynamicbase -static)
 # POSIX headers the core includes that MinGW doesn't have (compat/win), for

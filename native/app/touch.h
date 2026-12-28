@@ -11,9 +11,9 @@
  * games only), menus (the menus only), off; touch.opacity=10..100 (60);
  * touch.vibrate=1 (the device's vibrator while it plays), always (with any
  * controller too), 0 (the device still);
- * touch.sticks=tap (a stick tapped twice and held is its click) or buttons
- * (L3 and R3 on the screen, moved and sized as the rest; the sticks steer
- * only: their clicks came by accident in a game played on both, #854);
+ * touch.sticks=buttons (L3 and R3 on the screen, moved and sized as the
+ * rest; the sticks steer only: their clicks came by accident in a game
+ * played on both, #854) or tap (a stick tapped twice and held is its click);
  * touch.layout=<name>:<x>,<y>,<size>;...
  * as the editor left it (each control's offset from its place, in 720ths
  * of the screen's height, and its size in percent).
@@ -27,7 +27,7 @@
 #include <stdbool.h>
 
 /* the settings above, read again (the game's start, the in-game menu's close);
- * vibrate: touch.vibrate's value (NULL: 1); sticks: touch.sticks's (NULL: tap) */
+ * vibrate: touch.vibrate's value (NULL: 1); sticks: touch.sticks's (NULL: buttons) */
 void touch_config(const char *mode, int opacity, const char *layout, const char *vibrate, const char *sticks);
 /* touch.vibrate=always: the device's vibrator takes player 1's rumble
  * whatever controller plays (#836) */

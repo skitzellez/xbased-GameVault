@@ -2,6 +2,9 @@
  * xbased front end — controller mapping (input_map.h).
  */
 #include "native/app/ui/input_map.h"
+#ifdef __APPLE__
+#include "native/app/mac/og_pad.h"
+#endif
 #include "native/arcade/profiles.h"
 #include "native/core/nc.h"
 #include "native/dev/usb.h"
@@ -19,8 +22,15 @@ static const char *const k_label[IM_INPUTS] = {
     "Right stick (click)", "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Left stick up", "Left stick down",
     "Left stick left", "Left stick right", "Right stick up", "Right stick down", "Right stick left",
     "Right stick right", "Pressure modifier"};
-/* the keyboard's defaults (player 1) */
+/* the keyboard's defaults (player 1): the sticks under the left hand (WASD,
+ * TFGH), the face buttons where they are on the controller under the right one
+ * (IJKL) and the triggers above them, all of them at hand at once (#893) */
 static const SDL_Keycode k_kb_def[IM_INPUTS] = {
+    SDLK_K, SDLK_L, SDLK_J, SDLK_I, SDLK_E, SDLK_Q, SDLK_U, SDLK_O, SDLK_RETURN, SDLK_BACKSPACE, SDLK_LSHIFT, SDLK_SPACE,
+    SDLK_UP, SDLK_DOWN, SDLK_LEFT, SDLK_RIGHT, SDLK_W, SDLK_S, SDLK_A, SDLK_D, SDLK_T, SDLK_G, SDLK_F, SDLK_H,
+    SDLK_UNKNOWN};
+/* and until 1.4.7 (im_keys_migrate) */
+static const SDL_Keycode k_kb_147[IM_INPUTS] = {
     SDLK_SPACE, SDLK_LSHIFT, SDLK_Q, SDLK_E, SDLK_C, SDLK_Z, SDLK_1, SDLK_3, SDLK_RETURN, SDLK_BACKSPACE, SDLK_F, SDLK_H,
     SDLK_UP, SDLK_DOWN, SDLK_LEFT, SDLK_RIGHT, SDLK_W, SDLK_S, SDLK_A, SDLK_D, SDLK_I, SDLK_K, SDLK_J, SDLK_L,
     SDLK_UNKNOWN};
@@ -327,6 +337,33 @@ void im_cycle_mode(Config *c, const Config *shown, int player, int input, int de
     } else {
         cfg_set(c, k, k_mode_name[m]);
     }
+}
+
+bool im_keys_migrate(Config *c, const Config *base)
+{
+    bool any = false, own = false;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < IM_INPUTS; i++) {
+            char k[48];
+            map_key(0, i, k, sizeof(k));
+            const char *v = cfg_get(c, k);
+            SDL_Keycode key = k_kb_147[i];
+            int pad = k_pad_def[i], pad2 = 0;
+            if (v) {
+                parse_value2(v, &key, &pad, &pad2);
+            }
+            if (!pass) {
+                any |= v != NULL;
+                own |= key != k_kb_147[i];
+            } else if (own ? !v && key && !(base && cfg_get(base, k)) : v != NULL) {
+                store2(c, 0, i, own ? key : k_kb_def[i], pad, pad2);
+            }
+        }
+        if (!any) {
+            break;
+        }
+    }
+    return any;
 }
 
 void im_clear_map(Config *c, int player)
@@ -1682,6 +1719,7 @@ void im_resolve(ImMap *m, const Config *global, const Config *game)
         const char *pv = cfg_get(global, k);
         m->hk_pad[h] = hkpad_code(pv ? pv : k_hkp_def[h]);
     }
+    m->ff_speed = (unsigned)SDL_clamp(cfg_int(global, "ff.speed", IM_FF_SPEED), 2, 16);
     for (int s = 0; s < 2; s++) {
         const char *v = im_stick_value(game, global, s, IM_SK_DEADZONE);
         m->deadzone[s] = (v ? atoi(v) : 5) / 100.0f;
@@ -1783,6 +1821,12 @@ static float pad_pressure(SDL_Gamepad *g, int button)
         [SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER] = 11, [SDL_GAMEPAD_BUTTON_DPAD_UP] = 12,
         [SDL_GAMEPAD_BUTTON_DPAD_DOWN] = 13, [SDL_GAMEPAD_BUTTON_DPAD_LEFT] = 14,
         [SDL_GAMEPAD_BUTTON_DPAD_RIGHT] = 15};
+#ifdef __APPLE__
+    const float og = og_pad_pressure(g, button);
+    if (og >= 0) {
+        return og;
+    }
+#endif
     if (!g || button < 0 || button > SDL_GAMEPAD_BUTTON_DPAD_RIGHT || !k_axis[button] ||
         SDL_GetGamepadType(g) != SDL_GAMEPAD_TYPE_PS3) {
         return -1;
@@ -1843,13 +1887,18 @@ int im_duke_bw_shoulder(SDL_JoystickID id, int raw)
 }
 
 /* A stick as the game gets it. The dead zone is a circle around the centre,
- * not a band along each axis (that cut diagonals), and the stick keeps its
- * circle (round, the default): pushed fully diagonal it reads about 0.7 on
- * each axis. Square stretches the circle onto the square, full on both axes
- * at any angle, for a game that wants its corners (aim on a diagonal is then
- * faster than straight: Halo 2's). The range scales the result, for a stick
- * that doesn't reach its edge (above 100%) or games too quick to it (below).
- * Keys already give the square's corners and stay as they are. */
+ * not a band along each axis (that cut diagonals), and round (the default)
+ * gives what the stick does, as the console would: full on an axis pushed
+ * straight, and on a diagonal a little past the circle, where a controller's
+ * stick still goes (an Xbox Series one's reads some 0.8 on each axis there).
+ * Games were made for that: cut at the circle, 0.71, Ed, Edd n Eddy's
+ * characters walked on diagonals and only ran straight (#917). It ends at
+ * IM_STICK_PAST, for keys and sticks that do give the square's corners.
+ * Square stretches the circle onto the square, full on both axes at any
+ * angle, and a half push with it: Halo 2's aim, as fast on a full diagonal
+ * either way, is over five times as fast on a half one. The range scales the
+ * result, for a stick that doesn't reach its edge (above 100%) or games too
+ * quick to it (below). */
 void im_stick(float x, float y, float dz, float antidz, float range, bool round, float *ox, float *oy)
 {
     im_stick_c(x, y, dz, antidz, range, round, NULL, ox, oy);
@@ -1864,6 +1913,7 @@ void im_stick_c(float x, float y, float dz, float antidz, float range, bool roun
         return;
     }
     float len = (r - dz) / (1 - dz);
+    const float past = !round || len <= 1 ? 1 : len < IM_STICK_PAST ? len : IM_STICK_PAST;
     len = len > 1 ? 1 : len;
     if (curve) {
         /* the response curve: straight lines through 0, its four points
@@ -1877,7 +1927,7 @@ void im_stick_c(float x, float y, float dz, float antidz, float range, bool roun
      * not at 0, so a game's dead zone of that size is crossed at once (many
      * Xbox games ignore the first quarter or more of the travel themselves,
      * made for the Duke's loose sticks) */
-    len = (antidz + len * (1 - antidz)) * range;
+    len = (antidz + len * (1 - antidz)) * range * past;
     const float ux = x / r, uy = y / r;
     const float m = round ? 1 : fabsf(ux) > fabsf(uy) ? fabsf(ux) : fabsf(uy);
     const float sx = ux / m * len, sy = uy / m * len;
@@ -1967,10 +2017,6 @@ static bool mouse_stick(const ImMap *m, float *ox, float *oy)
     const float r = sqrtf(x * x + y * y);
     if (r < 0.01f) {
         return false;
-    }
-    if (r > 1) {
-        x /= r;
-        y /= r;
     }
     const int s = m->mouse_stick == 1 ? 0 : 1;     /* the stick it moves: that one's settings */
     im_stick(x, y, 0, m->stick_antidz[s], m->stick_range[s], m->stick_round[s], ox, oy);

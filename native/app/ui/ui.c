@@ -318,6 +318,11 @@ UiTex *ui_texture_rgba(const uint8_t *rgba, int w, int h)
     return tex_new(w, h, rgba, w * 4);
 }
 
+uint64_t ui_texture_memory(void)
+{
+    return U.ov ? hle_ov_memory() : 0;
+}
+
 UiTex *ui_texture_surface(SDL_Surface *s)
 {
     SDL_Surface *c = s ? SDL_ConvertSurface(s, SDL_PIXELFORMAT_RGBA32) : NULL;
@@ -577,7 +582,11 @@ bool ui_init_overlay(const char *font_dir, void (*present)(void), void (*size)(i
     U.present = present;
     U.size = size;
     U.atlas_n = 1024;       /* a menu's glyphs, at any window size */
-    return init_common(font_dir);
+    if (!init_common(font_dir)) {
+        ui_shutdown();      /* (no overlay then: ui_is_overlay) */
+        return false;
+    }
+    return true;
 }
 
 void ui_shutdown(void)
@@ -995,13 +1004,13 @@ void ui_fill_grad(UiColor top, UiColor bottom)
     whole_end();
 }
 
-void ui_fill_at(UiTex *t, const float r[4], float cx, float cy, UiColor c)
+void ui_fill_at(UiTex *t, const float r[4], const float in[4], UiColor c)
 {
     const float W = (float)U.ww, H = (float)U.ph, x0 = whole_begin(), s = U.scale;
     const SDL_FRect f = {(r[0] + 1) * 0.5f * W, (r[1] + 1) * 0.5f * H, (r[2] - r[0]) * 0.5f * W,
                          (r[3] - r[1]) * 0.5f * H};
-    const float l = fmaxf(fmaxf(f.x, (1 - cx) * 0.5f * W), 0), rt = fminf(fminf(f.x + f.w, (1 + cx) * 0.5f * W), W);
-    const float tp = fmaxf(fmaxf(f.y, (1 - cy) * 0.5f * H), 0), b = fminf(fminf(f.y + f.h, (1 + cy) * 0.5f * H), H);
+    const float l = fmaxf(fmaxf(f.x, (in[0] + 1) * 0.5f * W), 0), rt = fminf(fminf(f.x + f.w, (in[2] + 1) * 0.5f * W), W);
+    const float tp = fmaxf(fmaxf(f.y, (in[1] + 1) * 0.5f * H), 0), b = fminf(fminf(f.y + f.h, (in[3] + 1) * 0.5f * H), H);
     if (t && f.w > 0 && f.h > 0 && rt > l && b > tp) {
         const float kx = (float)t->w / f.w, ky = (float)t->h / f.h;
         const SDL_FRect src = {(l - f.x) * kx, (tp - f.y) * ky, (rt - l) * kx, (b - tp) * ky};

@@ -16,10 +16,10 @@ static char g_id[96];               /* "vendor:device:driver" of the GPU */
 static char g_path[320];            /* <base>/gpu_precision.txt */
 static __thread int t_building;     /* in a driver call that builds */
 static __thread int t_linking;      /* in one from pipeline libraries (gpl.c) */
-static __thread uint64_t t_pipe;    /* the pipeline this thread builds */
-#define MAX_BAD_PIPES 64
-static uint64_t g_bad_pipes[MAX_BAD_PIPES];
-static unsigned g_nbad_pipes;
+static __thread uint64_t t_text;    /* what this thread builds */
+#define MAX_BAD 64
+static uint64_t g_bad[MAX_BAD];
+static unsigned g_nbad;
 
 /* The line of id: its verdict and reason (false: none) */
 static bool verdict_read_id(const char *id, char *verdict, size_t vn, char *reason, size_t rn)
@@ -92,19 +92,19 @@ void hle_drvcrash_init(VkPhysicalDevice phys)
         return;
     }
     char line[512], pre[128];
-    snprintf(pre, sizeof(pre), "%s/pipe:", g_id);
+    snprintf(pre, sizeof(pre), "%s/shader:", g_id);
     const size_t pl = strlen(pre);
-    while (fgets(line, sizeof(line), f) && g_nbad_pipes < MAX_BAD_PIPES) {
-        unsigned long long key;
+    while (fgets(line, sizeof(line), f) && g_nbad < MAX_BAD) {
+        unsigned long long text;
         char v[16];
-        if (!strncmp(line, pre, pl) && sscanf(line + pl, "%llx %15s", &key, v) == 2 && !strcmp(v, "off")) {
-            g_bad_pipes[g_nbad_pipes++] = key;
+        if (!strncmp(line, pre, pl) && sscanf(line + pl, "%llx %15s", &text, v) == 2 && !strcmp(v, "off")) {
+            g_bad[g_nbad++] = text;
         }
     }
     fclose(f);
-    if (g_nbad_pipes) {
-        hle_log("xbased-hle-back", "drivers: %u pipeline(s) not built on this GPU and driver (they crashed its "
-                "compiler in an earlier run): their draws are skipped", g_nbad_pipes);
+    if (g_nbad) {
+        hle_log("xbased-hle-back", "drivers: %u shader(s) not given to this GPU's driver (they crashed its "
+                "compiler in an earlier run)", g_nbad);
     }
 }
 
@@ -128,15 +128,17 @@ void hle_drvcrash_link_leave(void)
     t_linking--;
 }
 
-void hle_drvcrash_pipe_set(uint64_t key)
+uint64_t hle_drvcrash_text_set(uint64_t text)
 {
-    t_pipe = key;
+    const uint64_t was = t_text;
+    t_text = text;
+    return was;
 }
 
-bool hle_drvcrash_pipe_blocked(uint64_t key)
+bool hle_drvcrash_text_blocked(uint64_t text)
 {
-    for (unsigned i = 0; i < g_nbad_pipes; i++) {
-        if (g_bad_pipes[i] == key) {
+    for (unsigned i = 0; i < g_nbad; i++) {
+        if (g_bad[i] == text) {
             return true;
         }
     }
@@ -155,14 +157,13 @@ void hle_drvcrash_crashed(void)
     if (!g_path[0]) {
         return;
     }
-    if (t_building > 0 && t_pipe) {
-        char id[160];
-        snprintf(id, sizeof(id), "%s/pipe:%016llx", g_id, (unsigned long long)t_pipe);
-        verdict_write_id(id, "off", "the driver crashed building it in an earlier run");
-    }
-    if (t_linking > 0) {
+    if (t_linking > 0) {                /* (its parts were built: whole from the next run on) */
         char id[128];
         snprintf(id, sizeof(id), "%s/gpl", g_id);
         verdict_write_id(id, "off", "the driver crashed linking a shader from its parts in an earlier run");
+    } else if (t_building > 0 && t_text) {
+        char id[160];
+        snprintf(id, sizeof(id), "%s/shader:%016llx", g_id, (unsigned long long)t_text);
+        verdict_write_id(id, "off", "the driver crashed building it in an earlier run");
     }
 }

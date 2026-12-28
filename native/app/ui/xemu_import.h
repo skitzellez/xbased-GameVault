@@ -18,8 +18,9 @@ typedef struct XiReport {
     char error[512];        /* !ok: why */
     int titles, files;      /* copied */
     int resigned;           /* signatures replaced */
-    int unsigned_files;     /* files whose signature wasn't found (left as they were) */
-    int no_key;             /* titles whose game isn't in the library (left as they were) */
+    int unsigned_files;     /* files whose signature wasn't found */
+    int no_key;             /* titles whose game isn't in the library (both left as they were, for the
+                             * kernel to accept: native/kernel/save_sig.h) */
     bool folder;            /* from a folder (xi_start_folder), not xemu's disk */
     bool content;           /* downloads and title updates (xi_start_content) */
     bool mu, mu_out;        /* a memory unit's image brought in (xi_start_mu_import), made (_export) */
@@ -75,9 +76,10 @@ bool xi_take_report(XiReport *out);
 
 /* Downloaded content and title updates copied in by hand for a title (any
  * ContentMeta.xbx under hdd's Partition1/TDATA/<title id>, its $c and $u
- * folders) signed for this console, as a game started from the dashboard
- * would find them: signed for another console (or by a tool with another
- * key), a game called them damaged. Returns how many were re-signed. */
+ * folders; title_id 0: for every title) signed for this console. Signed for
+ * another one (or by a tool with another key), a game calls them damaged and
+ * the console's dashboard shows them as not signed. Returns how many were
+ * re-signed. */
 int xi_resign_downloads(const char *hdd, uint32_t title_id);
 
 /* xbased for Game Vault: the console made xemu's console (its EEPROM, its Xbox Live accounts, retail title keys) and

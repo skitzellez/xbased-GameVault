@@ -10,6 +10,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "native/net/share.h"
+
 struct NcDimm {
     NcGdrom *g;
     NcArcDes des;

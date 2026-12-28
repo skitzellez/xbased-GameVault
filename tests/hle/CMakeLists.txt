@@ -32,6 +32,7 @@ set(HLE_PURE_SOURCES
   ${REPO_ROOT}/hw/xbox/hle/pb/vimm.c
   ${REPO_ROOT}/hw/xbox/hle/pb/kvfmt.c
   ${REPO_ROOT}/hw/xbox/hle/vk/retire.c
+  ${REPO_ROOT}/hw/xbox/hle/vk/fit.c
   ${REPO_ROOT}/native/core/cheats.c
   ${NC_DEPS}/root/subprojects/nv2a_vsh_cpu/src/nv2a_vsh_disassembler.c
 )
@@ -52,7 +53,22 @@ hle_test(test_pageuse)
 hle_test(test_pusher)
 hle_test(test_vimm)
 hle_test(test_kvfmt)
+hle_test(test_kelvin)
+# (the decoder's registers: the back end's base headers, GLib's subset)
+target_sources(test_kelvin PRIVATE ${REPO_ROOT}/hw/xbox/hle/pb/kelvin.c)
+target_include_directories(test_kelvin PRIVATE ${REPO_ROOT}/native/compat/glib)
+if(WIN32)
+  target_include_directories(test_kelvin PRIVATE ${REPO_ROOT}/native/compat/win/include)
+  target_compile_definitions(test_kelvin PRIVATE _GNU_SOURCE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+  target_compile_options(test_kelvin PRIVATE "SHELL:-include nc_win_posix.h")
+endif()
 hle_test(test_retire)
+hle_test(test_fit)
+hle_test(test_flipq)
+target_link_libraries(test_flipq pthread)
+hle_test(test_rowruns)
+hle_test(test_strips)
+hle_test(test_spvmark)
 hle_test(test_idhint)
 hle_test(test_xg_swizzle)
 hle_test(test_ffgen)

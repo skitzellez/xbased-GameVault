@@ -28,6 +28,8 @@
 #define UPD_OLD ".xbased-old"
 #if defined(XBASED_UWP)
 #define ASSET_SUFFIX "-xbox-x64.appx"     /* (installed from a PC, the Device Portal's) */
+#elif defined(_WIN32) && defined(__aarch64__)
+#define ASSET_SUFFIX "-windows-arm64.zip"
 #elif defined(_WIN32)
 #define ASSET_SUFFIX "-windows-x64.zip"
 #elif defined(__ANDROID__)
@@ -224,8 +226,50 @@ static bool download(const char *to)
     return ok;
 }
 
-int upd_progress(void)
+#ifdef _WIN32
+/* The package's files while they're unpacked and moved, in their order */
+typedef struct ZipFile {
+    const char *name;
+    uint32_t len, size;
+} ZipFile;
+#define FILE_COST 16384u                /* what a file takes besides its bytes, in bytes */
+static struct {
+    uint8_t *zip;                       /* (the names' too) */
+    ZipFile *f;
+    uint32_t n, at;                     /* how many, and those unpacked (upd_progress's) */
+    uint64_t all, got;                  /* their bytes and FILE_COST each */
+    char dir[1200];                     /* where they're unpacked */
+    SDL_AtomicInt ready, moved;         /* the list is there; those over the installed ones */
+} Z;
+
+static bool file_there(const ZipFile *f)
 {
+    char path[1200];
+    SDL_PathInfo pi;
+    snprintf(path, sizeof(path), "%s/%.*s", Z.dir, (int)f->len, f->name);
+    return SDL_GetPathInfo(path, &pi) && pi.type == SDL_PATHTYPE_FILE && pi.size == f->size;
+}
+
+/* Nine tenths the unpacking, the rest the files' move: percent */
+static int install_progress(void)
+{
+    const int moved = SDL_GetAtomicInt(&Z.moved);
+    for (unsigned k = 0; !moved && k < 32 && Z.at < Z.n && file_there(&Z.f[Z.at]); k++) {
+        Z.got += Z.f[Z.at++].size + FILE_COST;
+    }
+    return moved ? 90 + (int)(10ll * moved / (int)Z.n) : (int)(90 * Z.got / Z.all);
+}
+#endif
+
+int upd_progress(bool *installing)
+{
+    *installing = false;
+#ifdef _WIN32
+    if (SDL_GetAtomicInt(&Z.ready)) {
+        *installing = true;
+        return install_progress();
+    }
+#endif
     if (!SDL_GetAtomicInt(&U.loading) || U.size <= 0) {
         return -1;
     }
@@ -397,6 +441,7 @@ static bool move_over(const char *from, const char *to, const char *rel)
             nc_log("xbased-app", "update: %s couldn't be written: %s", d, SDL_GetError());
             ok = false;
         }
+        SDL_AddAtomicInt(&Z.moved, 1);
     }
     SDL_free(names);
     return ok;
@@ -412,17 +457,16 @@ static uint32_t le32(const uint8_t *p)
     return le16(p) | le16(p + 2) << 16;
 }
 
-/* Every file of the zip unpacked under dir at its size: its central
- * directory read (the end record within the last 64 KiB, an entry a file
- * header, 0x02014B50: its size at +24, its name's length at +28 and the
- * name at +46). A Windows 10's tar was seen reporting an error with every
- * file unpacked: the package is taken by what it left, not by what it said. */
-static bool zip_unpacked(const char *zip, const char *dir)
+/* The zip's files, to be unpacked under dir, into Z: its central directory
+ * read (the end record within the last 64 KiB, an entry a file header,
+ * 0x02014B50: its size at +24, its name's length at +28 and the name at
+ * +46). False: no zip. */
+static bool zip_list(const char *zip, const char *dir)
 {
     size_t n = 0;
-    uint8_t *z = SDL_LoadFile(zip, &n);
+    uint8_t *z = Z.zip = SDL_LoadFile(zip, &n);
+    snprintf(Z.dir, sizeof(Z.dir), "%s", dir);
     if (!z || n < 22) {
-        SDL_free(z);
         return false;
     }
     size_t end = n - 22, stop = n > 22 + 0x10000 ? n - 22 - 0x10000 : 0;
@@ -432,7 +476,8 @@ static bool zip_unpacked(const char *zip, const char *dir)
     bool ok = le32(z + end) == 0x06054B50u;
     const uint32_t entries = ok ? le16(z + end + 10) : 0;
     size_t at = ok ? le32(z + end + 16) : 0;
-    unsigned files = 0;
+    Z.f = SDL_calloc(entries ? entries : 1, sizeof(*Z.f));
+    ok &= Z.f != NULL;
     for (uint32_t i = 0; ok && i < entries; i++) {
         if (at + 46 > n || le32(z + at) != 0x02014B50u) {
             ok = false;
@@ -446,22 +491,27 @@ static bool zip_unpacked(const char *zip, const char *dir)
         }
         const char *name = (const char *)z + at + 46;
         if (name[name_len - 1] != '/' && name[name_len - 1] != '\\') {
-            char path[1200];
-            snprintf(path, sizeof(path), "%s/%.*s", dir, (int)name_len, name);
-            SDL_PathInfo pi;
-            if (!SDL_GetPathInfo(path, &pi) || pi.type != SDL_PATHTYPE_FILE || pi.size != size) {
-                nc_log("xbased-app", "update: %.*s isn't unpacked whole", (int)name_len, name);
-                ok = false;
-            }
-            files++;
+            Z.f[Z.n++] = (ZipFile){ name, name_len, size };
+            Z.all += size + FILE_COST;
         }
         at += skip;
     }
-    SDL_free(z);
-    if (ok) {
-        nc_log("xbased-app", "update: tar reported an error, but all %u files of the package are unpacked", files);
+    return ok && Z.n > 0;
+}
+
+/* Every file of it unpacked, at its size. A Windows 10's tar was seen
+ * reporting an error with every file unpacked: the package is taken by what
+ * it left, not by what it said. */
+static bool zip_unpacked(void)
+{
+    for (uint32_t i = 0; i < Z.n; i++) {
+        if (!file_there(&Z.f[i])) {
+            nc_log("xbased-app", "update: %.*s isn't unpacked whole", (int)Z.f[i].len, Z.f[i].name);
+            return false;
+        }
     }
-    return ok && files > 0;
+    nc_log("xbased-app", "update: tar reported an error, but all %u files of the package are unpacked", Z.n);
+    return true;
 }
 
 static bool install(void)
@@ -477,12 +527,17 @@ static bool install(void)
     if (!download(zip)) {
         return false;
     }
+    if (!zip_list(zip, unpacked)) {
+        nc_log("xbased-app", "update: the package isn't a whole zip");
+        return false;
+    }
+    SDL_SetAtomicInt(&Z.ready, 1);
     /* Windows' own tar (bsdtar) unpacks zips; not another one on the PATH */
     const char *root = SDL_getenv("SystemRoot");
     char tar[300];
     snprintf(tar, sizeof(tar), "%s\\System32\\tar.exe", root ? root : "C:\\Windows");
     const char *args[] = {tar, "-xf", zip, "-C", unpacked, NULL};
-    if (!run(args) && !zip_unpacked(zip, unpacked)) {
+    if (!run(args) && !zip_unpacked()) {
         nc_log("xbased-app", "update: the package couldn't be unpacked");
         return false;
     }
@@ -566,6 +621,11 @@ void upd_install_start(void)
     }
     SDL_SetAtomicInt(&U.loading, 0);
     SDL_SetAtomicInt(&U.seen, 0);
+#ifdef _WIN32
+    SDL_free(Z.zip);
+    SDL_free(Z.f);
+    memset(&Z, 0, sizeof(Z));
+#endif
     SDL_SetAtomicInt(&U.state, UPD_INSTALLING);
     U.thread = SDL_CreateThread(install_thread, "update-install", NULL);
     if (!U.thread) {

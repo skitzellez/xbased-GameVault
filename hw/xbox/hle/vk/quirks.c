@@ -310,6 +310,28 @@ static const HleQuirk k_quirks[] = {
      * several builders each build took as long as those before it (30, 40,
      * 53, 66, 81 ms, and up to 634). */
     { HLE_QUIRK_NO_INTERP, "no_interp", arm_proprietary },
+    /* Turnip 27.0.0-devel (git-4679de8e41, a Xiaomi Mi 11i's Adreno 660,
+     * 2026-12-27): Fable crashed as a new game began, building three of its
+     * programs: "Unhandled ALU op: fmadz" in the phone's log. The releases
+     * up to 26.2 turn that one into others. */
+    { HLE_QUIRK_MULZ_MIN, "mulz_min", mesa_turnip },
+    /* Adreno 660, the driver a Xiaomi Mi 11i comes with (Vulkan 1.1.128,
+     * 2026-12-28): white squares, eight pixels a side, on Fable's ground and
+     * its far walls in every picture (#925 has them on an Adreno 830). The
+     * game clears its picture, draws its shadow map and comes back, and the
+     * ground is tested as the shadow map's last draw was. Cured by recording
+     * the depth test, its comparison and the depth write in the new pass, not
+     * by the pipeline bound again, a full barrier before each pass or the
+     * depth cleared another way; Turnip draws it right on the same phone. */
+    { HLE_QUIRK_DEPTH_AFTER_PASS, "depth_after_pass", qualcomm_proprietary },
+    /* The same phone and driver, the same night: Fable's glow came and went.
+     * It is made from the picture through a small target that held a
+     * character's shine earlier in the frame, and in five pictures of six it
+     * was made of that shine again. The target had the right picture at the
+     * frame's end, a copy of it before the read cured it, the validation
+     * layer finds no barrier missing, and with the accesses named it is
+     * right in every picture. */
+    { HLE_QUIRK_NAME_ACCESSES, "name_accesses", qualcomm_proprietary },
 };
 
 static uint32_t g_defaults;

@@ -1,8 +1,8 @@
 /*
  * xbased native core — the Chihiro's devices as a savestate keeps them
  * (native/state/arc.def): the media board (chihiro.c), the JVS I/O board
- * (jvs.c), the card reader (card.c) and the base board's two AN2131s
- * (baseboard.c), each module's own state as these types lay it out.
+ * (jvs.c), the card readers (card.c, iccard.c) and the base board's two
+ * AN2131s (baseboard.c), each module's own state as these types lay it out.
  */
 #ifndef NATIVE_ARCADE_ARCSTATE_H
 #define NATIVE_ARCADE_ARCSTATE_H
@@ -86,6 +86,22 @@ typedef struct {
     int given_back;             /* polls since the machine gave the card back, -1 not */
 } NcCardState;
 
+/* the contactless card reader (iccard.c) */
+#define NC_ICCARD_BLOCK 8
+#define NC_ICCARD_BLOCKS 64
+typedef struct {
+    bool on;                    /* the run's cabinet has it */
+    uint8_t rx[512];
+    int rx_len;
+    uint8_t tx[1024];
+    int tx_len;
+    bool field;                 /* its antenna on */
+    bool in, locked;            /* its slot: a card, the lock */
+    bool selected, asleep;      /* the card: with a handle, out of the searches */
+    int given_back;             /* reads of the switch since the lock opened, -1 not */
+    uint8_t data[NC_ICCARD_BLOCKS * NC_ICCARD_BLOCK];
+} NcIcCardState;
+
 /* the base board's AN2131s (baseboard.c) */
 #define NC_BB_EPS 6
 #define NC_BB_EEPROM1 0
@@ -129,12 +145,14 @@ typedef struct {
 } NcBoard;
 
 /* each module's state, for the section (arcstate.c); the JVS board's and
- * the card reader's with their lock held until the unlock */
+ * the card readers' with their lock held until the unlock */
 NcMbState *nc_chihiro_state(void);
 NcJvsIo *nc_jvs_state_lock(void);
 void nc_jvs_state_unlock(void);
 NcCardState *nc_card_state_lock(void);
 void nc_card_state_unlock(void);
+NcIcCardState *nc_iccard_state_lock(void);
+void nc_iccard_state_unlock(void);
 NcBoard *nc_baseboard_state(int which);     /* 0 the JVS board, 1 the serial one; NULL none */
 /* a state's boards loaded: their file kept as the state has them */
 void nc_baseboard_loaded(void);

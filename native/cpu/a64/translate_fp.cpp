@@ -637,12 +637,21 @@ static Translator::Result x87_insn(Translator &t)
     case ZYDIS_MNEMONIC_FNOP:
     case ZYDIS_MNEMONIC_FWAIT:
         return Translator::CONTINUE;
-    case ZYDIS_MNEMONIC_FFREE: {
-        /* ST(i) empty */
+    case ZYDIS_MNEMONIC_FFREE:
+    case ZYDIS_MNEMONIC_FFREEP: {
+        /* ST(i) empty; FFREEP pops after it (of ST(0), the pop alone:
+         * RalliSport Challenge 2's library, #935) */
+        const bool p = mn == ZYDIS_MNEMONIC_FFREEP;
+        const unsigned i = x.nst ? x.st[0] : 0;
         t.x87_top_reg();
-        const unsigned rel = (unsigned)(t.x87.delta + (x.nst ? x.st[0] : 0)) & 7;
-        t.x87.tag_clr |= (uint8_t)(1u << rel);
-        t.x87.tag_set &= (uint8_t)~(1u << rel);
+        if (!p || i) {
+            const unsigned rel = (unsigned)(t.x87.delta + i) & 7;
+            t.x87.tag_clr |= (uint8_t)(1u << rel);
+            t.x87.tag_set &= (uint8_t)~(1u << rel);
+        }
+        if (p) {
+            t.x87_pop();
+        }
         return Translator::CONTINUE;
     }
     case ZYDIS_MNEMONIC_FINCSTP:

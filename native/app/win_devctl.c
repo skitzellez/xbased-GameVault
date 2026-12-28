@@ -43,6 +43,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <SDL3/SDL.h>
 #include "native/core/props.h"
 
 void nc_audio_set_paused(bool on);
@@ -492,6 +493,53 @@ void nc_devctl_tick(bool *paused, bool minimized)
     g_dc.last = *paused;
 }
 
+/* a controller's button pressed in the menus ("act A" with no game running) */
+static bool menu_button(const char *name)
+{
+    static const struct {
+        const char *name;
+        SDL_GamepadButton b;
+    } k_btn[] = {
+        {"A", SDL_GAMEPAD_BUTTON_SOUTH},      {"B", SDL_GAMEPAD_BUTTON_EAST},
+        {"X", SDL_GAMEPAD_BUTTON_WEST},       {"Y", SDL_GAMEPAD_BUTTON_NORTH},
+        {"UP", SDL_GAMEPAD_BUTTON_DPAD_UP},   {"DOWN", SDL_GAMEPAD_BUTTON_DPAD_DOWN},
+        {"LEFT", SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {"RIGHT", SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+        {"LB", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}, {"RB", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
+        {"START", SDL_GAMEPAD_BUTTON_START},  {"BACK", SDL_GAMEPAD_BUTTON_BACK},
+    };
+    for (size_t i = 0; i < sizeof(k_btn) / sizeof(k_btn[0]); i++) {
+        if (!SDL_strcasecmp(name, k_btn[i].name)) {
+            for (int up = 0; up < 2; up++) {
+                SDL_Event e = {0};
+                e.type = up ? SDL_EVENT_GAMEPAD_BUTTON_UP : SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+                e.gbutton.button = (Uint8)k_btn[i].b;
+                e.gbutton.down = !up;
+                SDL_PushEvent(&e);
+            }
+            return true;
+        }
+    }
+    /* "type <text>", "key <SDL's name>": a keyboard's (a text field's) */
+    static char typed[256];
+    const bool type = !strncmp(name, "type ", 5), key = !strncmp(name, "key ", 4);
+    if (type) {
+        snprintf(typed, sizeof(typed), "%s", name + 5);
+        SDL_Event e = {0};
+        e.type = SDL_EVENT_TEXT_INPUT;
+        e.text.text = typed;
+        SDL_PushEvent(&e);
+    }
+    for (int up = 0; key && up < 2; up++) {
+        SDL_Event e = {0};
+        e.type = up ? SDL_EVENT_KEY_UP : SDL_EVENT_KEY_DOWN;
+        e.key.key = SDL_GetKeyFromName(name + 4);
+        e.key.scancode = SDL_GetScancodeFromKey(e.key.key, NULL);
+        e.key.down = !up;
+        SDL_PushEvent(&e);
+    }
+    return type || key;
+}
+
 void nc_devctl_idle(void)
 {
     if (!g_dc.core) {
@@ -502,6 +550,8 @@ void nc_devctl_idle(void)
         const char *c = g_dc.wcmd;
         if (!strncmp(c, "shot ", 5) || !strcmp(c, "act quit")) {
             run_window(c, g_dc.wreply, sizeof(g_dc.wreply));
+        } else if (!strncmp(c, "act ", 4) && menu_button(c + 4)) {
+            snprintf(g_dc.wreply, sizeof(g_dc.wreply), "{\"ok\":true}");
         } else {
             snprintf(g_dc.wreply, sizeof(g_dc.wreply), "{\"ok\":false,\"error\":\"no game running\"}");
         }

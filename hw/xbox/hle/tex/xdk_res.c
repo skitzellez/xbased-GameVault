@@ -156,7 +156,6 @@ void hle_res_level(const HleResDesc *d, uint32_t level, uint32_t *sw, uint32_t *
 
 /* Linear row pitch: Size[31:24] holds pitch / 64 - 1. */
 #define LIN_PITCH_ALIGN 64u
-#define LIN_PITCH_MAX   (256u * LIN_PITCH_ALIGN)
 
 static uint32_t lin_min_pitch(const HleFmtInfo *fi, uint32_t w)
 {
@@ -239,18 +238,24 @@ bool hle_res_info(const HleResDesc *d, HleResInfo *o)
         if (cube || vol || d->w > 4096 || d->h > 4096) {
             return false;
         }
-        uint32_t min = lin_min_pitch(fi, d->w);
-        uint32_t pitch = d->pitch ? d->pitch : min;
-        if (pitch % LIN_PITCH_ALIGN || pitch < min || pitch > LIN_PITCH_MAX) {
+        /* The row pitch is a number of bytes to the texture unit
+         * (SET_TEXTURE_CONTROL1 31:16), not only the multiples of 64 the
+         * XDK's headers can say: Legacy of Kain: Defiance's title logo is 652
+         * texels wide with its rows one after another, 2608 bytes, and with
+         * that rounded down to 2560 it was no texture, a white rectangle
+         * (#832). Rows closer than they are long overlap in memory. */
+        const uint32_t pitch = d->pitch ? d->pitch : lin_min_pitch(fi, d->w);
+        const uint64_t bytes = (uint64_t)pitch * (d->h - 1) + max_u32(pitch, d->w * fi->bpp / 8);
+        if (bytes > RES_BYTES_MAX) {
             return false;
         }
         o->levels = 1;
         o->pitch = pitch;
-        o->bytes = pitch * d->h;
+        o->bytes = (uint32_t)bytes;
         o->format = base | (2u << HLE_FMT_DIM_SHIFT) |
                     (d->fmt << HLE_FMT_FORMAT_SHIFT) | (1u << HLE_FMT_MIPMAP_SHIFT);
         o->size = (d->w - 1) | ((d->h - 1) << HLE_SIZE_HEIGHT_SHIFT) |
-                  ((pitch / LIN_PITCH_ALIGN - 1) << HLE_SIZE_PITCH_SHIFT);
+                  ((max_u32(pitch / LIN_PITCH_ALIGN, 1) - 1) << HLE_SIZE_PITCH_SHIFT);
         return true;
     }
     int lw = log2_exact(d->w), lh = log2_exact(d->h), ld = log2_exact(depth);
@@ -347,7 +352,7 @@ bool hle_res_from_header(uint32_t common, uint32_t format, uint32_t size,
         out->d = 1;
         out->levels = 1;
         out->pitch = ((size >> HLE_SIZE_PITCH_SHIFT) + 1) * LIN_PITCH_ALIGN;
-        return out->pitch >= lin_min_pitch(fi, out->w);
+        return true;
     }
     out->w = 1u << HLE_FMT_GET(format, HLE_FMT_USIZE_SHIFT);
     out->h = 1u << HLE_FMT_GET(format, HLE_FMT_VSIZE_SHIFT);

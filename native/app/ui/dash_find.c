@@ -531,10 +531,11 @@ bool dash_osk(float x, float y, float ks, const In *in, char *buf, size_t cap)
  * address's dot and colon; the bottom row Shift, Space, Delete and Done */
 static const char *const k_low[4] = {"1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm-.:"};
 static const char *const k_up[4] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL&", "ZXCVBNM_,/"};
+static const char *const k_sign[4] = {"1234567890", "!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?"};
 static const int k_tw_at[4] = {0, 2, 6, 8}, k_tw_n[4] = {2, 4, 2, 2};
 static struct {
     int kx, ky;
-    bool shift;
+    int shift;      /* 0 k_low's keys, 1 k_up's, 2 k_sign's */
 } K;
 
 static int tw_of(int kx)
@@ -587,7 +588,7 @@ bool dash_text_panel(const In *in, const char *label)
         dash_edit_right();
     }
     dash_edit_draw(bx + 14, kw - 28, by + 12, 24, false);
-    const char *const *rows = K.shift ? k_up : k_low;
+    const char *const *rows = K.shift == 2 ? k_sign : K.shift ? k_up : k_low;
     const float ky0 = by + bh + 22;
     bool clicked = false;   /* the PC's mouse: a key clicked, pressed as A presses the selected one */
     for (int r = 0; r < 5; r++) {
@@ -602,15 +603,15 @@ bool dash_text_panel(const In *in, const char *label)
                 clicked |= in->click;
             }
             const bool sel = K.ky == r && (r < 4 ? K.kx == c : tw_of(K.kx) == c);
-            const bool lit = r == 4 && c == 0 && K.shift;
-            ui_round(kx, ky, kwid, ks, 8, sel ? ui_alpha(UI_GREEN, 0.9f) : lit ? (UiColor){0x24, 0x56, 0x10, 0xF0}
-                                                                          : (UiColor){0x12, 0x2C, 0x0A, 0xF0});
+            ui_round(kx, ky, kwid, ks, 8, sel ? ui_alpha(UI_GREEN, 0.9f) : (UiColor){0x12, 0x2C, 0x0A, 0xF0});
             ui_round_outline(kx, ky, kwid, ks, 8, sel ? 2 : 1, sel ? UI_GREEN_HI : UI_GREEN_DIM);
             char kl[64];
             if (r < 4) {
                 snprintf(kl, sizeof(kl), "%c", rows[r][c]);
             } else {
-                snprintf(kl, sizeof(kl), "%s", c == 0 ? "Aa" : T(c == 1 ? S_KB_SPACE : c == 2 ? S_DELETE : S_KB_DONE));
+                static const char *const k_next[3] = {"ABC", "#+=", "abc"};
+                snprintf(kl, sizeof(kl), "%s",
+                         c == 0 ? k_next[K.shift] : T(c == 1 ? S_KB_SPACE : c == 2 ? S_DELETE : S_KB_DONE));
             }
             ui_text_fit(kx + kwid / 2, ky + ks * 0.22f, kl, ks * 0.46f, UI_FONT_BOLD, sel ? UI_BLACK : UI_WHITE,
                         UI_ALIGN_CENTER, kwid - 8);
@@ -623,10 +624,10 @@ bool dash_text_panel(const In *in, const char *label)
             dash_edit_type(s);
         } else {
             switch (tw_of(K.kx)) {
-            case 0: K.shift = !K.shift; break;
+            case 0: K.shift = (K.shift + 1) % 3; break;     /* (its name: the keys it brings) */
             case 1: dash_edit_type(" "); break;
             case 2: dash_edit_rub_out(); break;
-            default: K.shift = false; return true;     /* each field opens in lower case */
+            default: K.shift = 0; return true;     /* each field opens in lower case */
             }
         }
     }
@@ -637,10 +638,10 @@ bool dash_text_panel(const In *in, const char *label)
         dash_edit_type(" ");
     }
     if (in->lb) {
-        K.shift = !K.shift;
+        K.shift = (K.shift + 1) % 3;
     }
     if (in->back || in->key == SDLK_RETURN || in->key == SDLK_KP_ENTER) {
-        K.shift = false;
+        K.shift = 0;
         return true;
     }
     return false;

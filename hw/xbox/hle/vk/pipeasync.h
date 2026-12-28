@@ -59,10 +59,12 @@ void hle_pipe_init(size_t key_size, HlePipeBuildFn build, const char *variant);
  * switches read again (hle_pipe_init reads them the first time). */
 void hle_pipe_title_reset(void);
 void hle_pipe_options(void);
-/* The run's end: queued jobs dropped (hle_pipe_take still gives the ones
- * being built), then with none in flight the title's record written and
- * closed. */
+/* The run's end: queued jobs dropped, those being built left to end by
+ * themselves (abandon: hle_pipe_take gives only the ones done before; not
+ * where the builds keep parts in the run's tables, gpl.c: waited for there),
+ * then with none in flight the title's record written and closed. */
 void hle_pipe_drop_queued(void);
+void hle_pipe_abandon(void);
 void hle_pipe_title_end(void);
 /* The asynchronous branch is on. */
 bool hle_pipe_async(void);
@@ -83,7 +85,7 @@ bool hle_pipe_queue(uint64_t hash, const void *key, uint64_t vsh, const uint32_t
                     uint32_t nslots);
 /* Render thread: a build finished since the last call (recorded when made);
  * false when none. */
-bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r, uint64_t *vsh);
+bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r);
 /* Builds queued or running. */
 uint32_t hle_pipe_inflight(void);
 /* Hybrid with no interpreters (hle_pipe_no_interpreters), or with theirs

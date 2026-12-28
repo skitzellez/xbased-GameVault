@@ -31,6 +31,25 @@ final class XbasedPaths {
         return c.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
     }
 
+    /** this process has the group the USB drives' own mounts are opened to
+     *  (Android 11 and newer, with the access to all files; true if not told) */
+    static boolean usbOpen() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return true;
+        }
+        try (BufferedReader r = new BufferedReader(
+                new InputStreamReader(new FileInputStream("/proc/self/status"), StandardCharsets.UTF_8))) {
+            for (String l; (l = r.readLine()) != null; ) {
+                if (l.startsWith("Groups:")) {
+                    return (l.substring(7).replace('\t', ' ') + " ").contains(" 1077 ");   /* external_storage */
+                }
+            }
+        } catch (IOException e) {
+            /* (not told) */
+        }
+        return true;
+    }
+
     static File dataDir(Context c) {
         if (allFiles(c)) {
             return new File(Environment.getExternalStorageDirectory(), "xbased");

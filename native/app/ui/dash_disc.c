@@ -8,6 +8,7 @@
  * the watcher leaving that drive alone meanwhile.
  */
 #include "native/app/ui/dash_disc.h"
+#include "native/app/ui/shortcut.h"
 #include "native/app/ui/sound.h"
 #include "native/app/ui/xbox_data.h"
 #include "native/core/gdox_image.h"
@@ -18,6 +19,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "native/net/share.h"
 
 enum { DS_NONE, DS_NO_ACCESS, DS_READING, DS_READY, DS_FAILED, DS_OTHER };
 
@@ -273,30 +276,14 @@ static int copy_thread(void *arg)
     return 0;
 }
 
-/* the disc's name as a file's (no characters a file name can't have) */
-static void file_name(const char *title, char *out, size_t n)
-{
-    size_t o = 0;
-    for (const char *s = title; *s && o + 1 < n; s++) {
-        const unsigned char c = (unsigned char)*s;
-        out[o++] = c < 0x20 || strchr("<>:\"/\\|?*", c) ? ' ' : (char)c;
-    }
-    while (o && (out[o - 1] == ' ' || out[o - 1] == '.')) {
-        o--;
-    }
-    out[o] = 0;
-    if (!o) {
-        snprintf(out, n, "%08X", g_disc.g.title_id);
-    }
-}
-
 static void copy_to(const char *dir)
 {
     if (W.copying || g_state != DS_READY) {
         return;
     }
-    char name[160];
-    file_name(g_disc.g.title, name, sizeof(name));
+    char id[12], name[160];
+    snprintf(id, sizeof(id), "%08X", g_disc.g.title_id);
+    sc_file_name(g_disc.g.title, id, name, sizeof(name));
     const size_t dl = strlen(dir);
 #ifdef _WIN32
     const char *sep = dl && (dir[dl - 1] == '/' || dir[dl - 1] == '\\') ? "" : "\\";
@@ -348,11 +335,18 @@ static void on_dir(Dash *d, int c)
     copy_to(g_dirs[c]);
 }
 
-/* The copy's folder: the games folder, the one chosen before, or asked */
+/* The copy's folder: the games folder, the one chosen before, or asked.
+ * A network folder of net/share.h's is only read: never one of them. */
 static void copy_ask(void)
 {
     const char *v[16];
-    const int n = cfg_all(&D.global, "gamedir", v, 16);
+    const int all = cfg_all(&D.global, "gamedir", v, 16);
+    int n = 0;
+    for (int i = 0; i < all; i++) {
+        if (!nc_share_path(v[i])) {
+            v[n++] = v[i];
+        }
+    }
     if (!n) {
         /* no folder of games yet: one in the data folder, the library's from now */
         char dir[1100];

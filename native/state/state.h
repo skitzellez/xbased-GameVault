@@ -97,7 +97,8 @@ static inline uint64_t nc_rd_u64(NcRd *r) { uint64_t v = 0; nc_rd_get(r, &v, 8);
 void nc_rec_put(NcBuf *b, const NcRecord *rec, const void *obj);
 /* A record stored by a section of version v into obj: the fields v didn't
  * have yet keep obj's values (the caller's defaults); the ones it had and
- * this core dropped are read and dropped. */
+ * this core dropped go to their members like the rest, for the loader to
+ * make of them what took their place. */
 void nc_rec_get(NcRd *r, const NcRecord *rec, void *obj, unsigned v);
 /* n records of rec at obj, stride bytes apart */
 void nc_recs_put(NcBuf *b, const NcRecord *rec, const void *obj, size_t stride, unsigned n);

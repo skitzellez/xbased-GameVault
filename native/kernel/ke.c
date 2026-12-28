@@ -88,11 +88,14 @@ static uint64_t coarse_ns(void)
 /* The emulation paused (nc_kernel_pause_point), or the guest's CPU held by
  * the host (nc_ke_hold_begin): the guest's time stands still from a host
  * time on (g_tstill_raw: a pause's start; a hold's, HOLD_RUN_NS after it)
- * and goes on from there at the end, the time it stood left out (g_off,
- * host ns). A seqlock: the guest's CPU writes, any thread reads. */
+ * and goes on from there at the end, the time it stood left out (g_t0_raw
+ * later by it). It is g_t0_guest at the host's g_t0_raw, and goes g_trate
+ * times as fast from there (nc_speed_q32). A seqlock: the guest's CPU
+ * writes, any thread reads. */
 static uint32_t g_tseq;
 static bool g_tstill;
-static uint64_t g_tstill_raw, g_off;
+static uint64_t g_tstill_raw, g_t0_raw, g_t0_guest;
+static uint64_t g_trate = NC_SPEED_OWN;
 
 static uint64_t raw_ns(void)
 {
@@ -105,33 +108,49 @@ static uint64_t raw_ns(void)
 #endif
 }
 
-/* The time's state, read whole with the host's time: whether it stands
- * still (or will), from when (host ns), the time left out so far. The
- * host's time read inside, so that a reader late across a whole hold
- * doesn't take the time from before it for now. */
-static bool time_read(uint64_t *still_raw, uint64_t *off, uint64_t *raw)
+typedef struct GuestTime {
+    bool still;                 /* it stands still, or will */
+    uint64_t still_raw;         /* ... from when (host ns) */
+    uint64_t t0_raw, t0_guest;
+    uint64_t rate;
+    uint64_t raw;               /* the host's time now */
+} GuestTime;
+
+/* The time's state, read whole with the host's time. The host's time read
+ * inside, so that a reader late across a whole hold doesn't take the time
+ * from before it for now. */
+static void time_read(GuestTime *g)
 {
     for (;;) {
         const uint32_t s = __atomic_load_n(&g_tseq, __ATOMIC_ACQUIRE);
         if (s & 1) {
             continue;                   /* the guest's CPU is writing it */
         }
-        const bool p = __atomic_load_n(&g_tstill, __ATOMIC_RELAXED);
-        *still_raw = __atomic_load_n(&g_tstill_raw, __ATOMIC_RELAXED);
-        *off = __atomic_load_n(&g_off, __ATOMIC_RELAXED);
-        *raw = raw_ns();
+        g->still = __atomic_load_n(&g_tstill, __ATOMIC_RELAXED);
+        g->still_raw = __atomic_load_n(&g_tstill_raw, __ATOMIC_RELAXED);
+        g->t0_raw = __atomic_load_n(&g_t0_raw, __ATOMIC_RELAXED);
+        g->t0_guest = __atomic_load_n(&g_t0_guest, __ATOMIC_RELAXED);
+        g->rate = __atomic_load_n(&g_trate, __ATOMIC_RELAXED);
+        g->raw = raw_ns();
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&g_tseq, __ATOMIC_RELAXED) == s) {
-            return p;
+            return;
         }
     }
 }
 
+/* The host's time d as long as the guest has it (signed: another thread's
+ * clock a moment behind the one that wrote t0) */
+static uint64_t at_rate(uint64_t d, uint64_t rate)
+{
+    return rate == NC_SPEED_OWN ? d : (uint64_t)(((__int128)(int64_t)d * (__int128)rate) >> 32);
+}
+
 static uint64_t guest_now(void)
 {
-    uint64_t sr, off, raw;
-    const bool p = time_read(&sr, &off, &raw);
-    return (p && raw > sr ? sr : raw) - off;
+    GuestTime g;
+    time_read(&g);
+    return g.t0_guest + at_rate((g.still && g.raw > g.still_raw ? g.still_raw : g.raw) - g.t0_raw, g.rate);
 }
 
 /* The time to stand still keep ns from now (still), or to go on: the time
@@ -145,12 +164,36 @@ static uint64_t time_write(bool still, uint64_t keep)
         __atomic_store_n(&g_tstill_raw, raw + keep, __ATOMIC_RELAXED);
     } else {
         out = raw > g_tstill_raw ? raw - g_tstill_raw : 0;
-        __atomic_store_n(&g_off, g_off + out, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_t0_raw, g_t0_raw + out, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&g_tstill, still, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_tseq, 1, __ATOMIC_RELEASE);
     g_entry_ns = 0;
     return out;
+}
+
+/* The console's speed as the front end and the display want it now
+ * (nc_speed_q32), if it isn't the guest's clocks' yet: both go on from where
+ * they are, at it. The guest's CPU's thread, its time going on. */
+void nc_ke_speed_take(NcKernel *k)
+{
+    const uint64_t rate = nc_speed_q32(), was = g_trate;
+    if (rate == was || g_tstill) {
+        return;
+    }
+    const uint64_t raw = raw_ns();
+    __atomic_fetch_add(&g_tseq, 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g_t0_guest, g_t0_guest + at_rate(raw - g_t0_raw, was), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_t0_raw, raw, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_trate, rate, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_tseq, 1, __ATOMIC_RELEASE);
+    g_entry_ns = 0;
+    if (k->cpu) {
+        nc_cpu_tsc_rate(k->cpu, rate);
+    }
+    if ((rate + NC_SPEED_OWN / 2) >> 32 != (was + NC_SPEED_OWN / 2) >> 32) {
+        nc_log("xbased-native", "speed: x%u", nc_speed());
+    }
 }
 
 void nc_ke_pause_begin(void)
@@ -167,7 +210,7 @@ uint64_t nc_ke_pause_end(void)
  * the console had too (a title GPU-bound at its stores) keeps its pace, a
  * short one changes nothing; beyond, the time stands still, so that an
  * interrupt the guest times itself with comes at most that late (under a
- * 60 Hz period). */
+ * 60 Hz period; sped up, as much less). */
 #define HOLD_RUN_NS 8000000ull
 
 /* The holds, for the stats (the guest's CPU's thread alone) */
@@ -180,7 +223,7 @@ bool nc_ke_hold_begin(void)
         return false;                   /* paused (a hold in a pause's work): nothing to leave out */
     }
     g_hold_raw = raw_ns();
-    time_write(true, HOLD_RUN_NS);
+    time_write(true, HOLD_RUN_NS / nc_speed());
     return true;
 }
 
@@ -218,7 +261,8 @@ void nc_ke_state_set(uint64_t boot_ns, uint64_t time_offset, uint64_t guest_ns)
     g_time_offset = time_offset;
     const uint64_t raw = raw_ns();
     __atomic_fetch_add(&g_tseq, 1, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&g_off, raw - guest_ns, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_t0_raw, raw, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_t0_guest, guest_ns, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tstill_raw, raw, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tstill, false, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_tseq, 1, __ATOMIC_RELEASE);
@@ -227,15 +271,19 @@ void nc_ke_state_set(uint64_t boot_ns, uint64_t time_offset, uint64_t guest_ns)
 
 uint64_t nc_ke_host_ns(uint64_t guest_ns)
 {
-    uint64_t sr, off, raw;
-    if (!time_read(&sr, &off, &raw) || guest_ns + off <= sr) {
-        return guest_ns + off;          /* going on, or due before it stands still */
+    GuestTime g;
+    time_read(&g);
+    const int64_t ahead = (int64_t)(guest_ns - g.t0_guest);
+    const uint64_t due = g.t0_raw + (ahead <= 0 || g.rate == NC_SPEED_OWN ? (uint64_t)ahead :
+                                     (uint64_t)((((unsigned __int128)ahead << 32) + g.rate - 1) / g.rate));
+    if (!g.still || due <= g.still_raw) {
+        return due;                     /* going on, or due before it stands still */
     }
     /* due after it stands still: when it comes if the time goes on at once
      * (a deadline from the time going on, past by then, had a thread spin
      * through a hold), a millisecond at least while it stands */
-    const uint64_t at = raw > sr ? raw : sr, d = guest_ns + off - sr;
-    return at + (raw > sr && d < 1000000u ? 1000000u : d);
+    const uint64_t at = g.raw > g.still_raw ? g.raw : g.still_raw, d = due - g.still_raw;
+    return at + (g.raw > g.still_raw && d < 1000000u ? 1000000u : d);
 }
 
 uint64_t nc_ke_now_ns(void)
@@ -285,6 +333,37 @@ uint64_t nc_ke_interrupt_time(void)
     return since_boot_100ns();
 }
 
+#define TICK_100NS 10000u       /* the clock's tick, 1 ms (KeTimeIncrement) */
+
+/* KeTickCount, KeInterruptTime and KeSystemTime at t (100 ns since boot):
+ * only ever forward, whichever clock they came from. */
+static uint64_t g_times_t;
+
+uint64_t nc_ke_due(int64_t nt)
+{
+    if (nt >= 0) {
+        return (uint64_t)nt - BOOT_FILETIME - g_time_offset;
+    }
+    /* from the time the title sees, which it works the wait out with (a tick
+     * is shown a little after it comes) */
+    uint64_t now = since_boot_100ns();
+    if (g_times_t <= now && now - g_times_t < 2 * TICK_100NS) {
+        now = g_times_t;
+    }
+    return now - now % TICK_100NS + (uint64_t)-nt;
+}
+
+uint64_t nc_ke_due_ns(uint64_t due_100ns)
+{
+    const uint64_t far = UINT64_MAX / 400u;     /* over a thousand years: never */
+    return g_boot_ns + ((due_100ns < far ? due_100ns : far) / TICK_100NS + 1) * TICK_100NS * 100u;
+}
+
+uint64_t nc_ke_next_tick_ns(uint64_t now_ns)
+{
+    return nc_ke_due_ns((now_ns - g_boot_ns) / 100u);
+}
+
 static void wr_ksystem_time(NcVm *vm, uint32_t va, uint64_t t)
 {
     nc_vm_wr32(vm, va + 8, (uint32_t)(t >> 32)); /* High2Time */
@@ -326,10 +405,7 @@ uint64_t nc_ke_published_ns(void)
     return pub;
 }
 
-/* KeTickCount, KeInterruptTime and KeSystemTime at t (100 ns since boot):
- * only ever forward, whichever clock they came from. */
-static uint64_t g_times_t;
-/* where they are (the kernel's data exports), looked up at the run's first write */
+/* where the times are (the kernel's data exports), looked up at the run's first write */
 static uint32_t g_tick_va, g_interrupt_va, g_system_va;
 
 static void write_times(NcKernel *k, uint64_t t)
@@ -472,23 +548,28 @@ static void take(NcKernel *k, const NcThread *t, const NcWait *w, int idx)
  * its worker advances, and the worker ran 20 ms late every few frames. */
 static int g_boost_on = -1;     /* debug: NC_BOOST=0, none (comparisons) */
 
-static void boost(NcThread *t, int inc)
+/* False: no boost, or one below the thread's own. */
+static bool boost(NcThread *t, int inc)
 {
     if (g_boost_on < 0) {
         const char *e = nc_devenv("NC_BOOST");
         g_boost_on = !e || atoi(e) != 0;
     }
     if (!g_boost_on || inc <= 0 || t->no_boost || t->priority >= 16) {
-        return;
+        return false;
     }
     const int b = (t->priority + inc > 15 ? 15 : t->priority + inc) - t->priority;
-    if (b > t->boost) {
-        t->boost = b;
+    if (b < t->boost) {
+        return false;
     }
+    t->boost = b;
+    t->boost_ns = 0;
+    return true;
 }
 
 /* Ends the waits that are satisfied (inc: the signal's increment, 0 for a
- * timer's or none) or timed out; the earliest timeout left. A suspended
+ * timer's or none) or, with timeouts, timed out; the earliest timeout left
+ * (one that ran out and stays for now is that). A suspended
  * thread's wait is left as it is until it is resumed (nc_ps resume): on NT
  * its suspend APC took it out of the wait, and the signal goes to another
  * waiter or stays. Satisfied here, a suspended thread took the object and
@@ -507,7 +588,7 @@ static NcThread *g_flip_hold_thread;
 static volatile uint32_t g_frame_timeouts;
 #define FRAME_HOLD_MAX_NS 50000000ull
 
-static uint64_t check_waits(NcKernel *k, int inc)
+static uint64_t check_waits(NcKernel *k, int inc, bool timeouts)
 {
     const uint64_t now = nc_ke_now_ns();
     uint64_t earliest = 0;
@@ -521,7 +602,9 @@ static uint64_t check_waits(NcKernel *k, int inc)
             take(k, t, &t->wait, idx);
             nc_context_set_gpr(&t->ctx, NC_EAX, (uint32_t)idx);
             t->state = NC_T_READY;
-            boost(t, inc);
+            if (!boost(t, inc)) {
+                nc_ps_boost_spend(k, t, NC_WAIT_COST_NS);
+            }
         } else if (t->wait.hold) {
             /* a frame latency hold: until a flip, or its deadline; the
              * thread was between two instructions, its registers stay */
@@ -538,10 +621,11 @@ static uint64_t check_waits(NcKernel *k, int inc)
             if (t->state == NC_T_READY && t == g_flip_hold_thread) {
                 g_flip_hold_thread = NULL;
             }
-        } else if (t->wait.deadline_ns && now >= t->wait.deadline_ns) {
+        } else if (timeouts && t->wait.deadline_ns && now >= t->wait.deadline_ns) {
             /* A delay ends successfully; a wait times out. */
             nc_context_set_gpr(&t->ctx, NC_EAX, t->wait.count ? NC_STATUS_TIMEOUT : NC_STATUS_SUCCESS);
             t->state = NC_T_READY;
+            nc_ps_boost_spend(k, t, NC_WAIT_COST_NS);
         } else if (t->wait.deadline_ns && (!earliest || t->wait.deadline_ns < earliest)) {
             earliest = t->wait.deadline_ns;
         }
@@ -552,7 +636,11 @@ static uint64_t check_waits(NcKernel *k, int inc)
 
 uint64_t nc_ke_check_waits(NcKernel *k)
 {
-    return check_waits(k, 0);
+    const bool timeouts = !nc_intr_first(k, k->runs_waits);
+    if (timeouts) {
+        k->runs_waits = k->runs;
+    }
+    return check_waits(k, 0, timeouts);
 }
 
 uint32_t nc_ke_frame_holds_timed_out(void)
@@ -641,7 +729,7 @@ bool nc_ke_flip_hold(NcKernel *k, uint32_t seq, uint64_t max_ns)
  * and let a higher-priority thread that became ready run first. */
 static void signaled(NcKernel *k, int inc)
 {
-    check_waits(k, inc);
+    check_waits(k, inc, false);         /* (more may be signaled yet: the timeouts later) */
     for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
         if (k->threads[i].state == NC_T_READY && k->current &&
             nc_thread_prio(&k->threads[i]) > nc_thread_prio(k->current)) {
@@ -707,7 +795,10 @@ static void poll_spin(NcKernel *k)
  * entered from elsewhere too: Wallace & Gromit's command interpreter reads
  * each command there and loops while it is over 14, and every command's
  * code goes back to it with the next one, a few hundred times a frame.
- * Taken for passes, its commands waited a millisecond each (20 fps of 60). */
+ * Taken for passes, its commands waited a millisecond each (20 fps of 60).
+ * And before the host waits, the pass is worked out (nc_spin_goes_on): one
+ * that leaves the loop, called again and again with the same registers, has
+ * nothing to wait for. */
 /* nc_ke_spin's: the pass before (its EIP, registers, time), the wait's start,
  * and the logs (each spin-wait's EIP once, 16 of them; the refused) */
 static struct {
@@ -772,6 +863,18 @@ static bool delay_pass(NcKernel *k, NcFrame *f, uint32_t eip, const uint32_t gpr
     return true;
 }
 
+/* guest RAM for nc_spin_goes_on, by whole dwords: a byte at a page's end is
+ * read without the page after it */
+static uint32_t spin_read(void *vm, uint32_t va, unsigned n)
+{
+    const unsigned at = va & 3;
+    uint64_t v = nc_vm_rd32(vm, va - at);
+    if (at + n > 4) {
+        v |= (uint64_t)nc_vm_rd32(vm, va - at + 4) << 32;
+    }
+    return (uint32_t)(v >> 8 * at) & (n == 4 ? 0xFFFFFFFFu : (1u << 8 * n) - 1);
+}
+
 /* The spin-wait at eip ended with what it reads changed, its writer's note
  * (nc_irq_ram_written) come or not: true once ODD_WAITS in a row had none. A
  * wait that times out between the GPU's write and its note is one of those
@@ -830,6 +933,13 @@ void nc_ke_spin(NcKernel *k, NcFrame *f, uint32_t eip)
             pa[i] = nc_vm_phys(k->vm, ea[i]);
             wait = pa[i] != UINT32_MAX && pa[i] < k->vm->phys_end;
         }
+        /* (entered before the pass is worked out: a write after it is counted) */
+        const uint32_t writes = wait ? nc_irq_spin_enter(pa, n) : 0;
+        if (wait && !nc_spin_goes_on(eip, gpr, spin_read, k->vm)) {
+            nc_irq_spin_leave();
+            g_spin.eip = 0;
+            wait = false;
+        }
         if (wait) {
             bool seen = false;
             for (unsigned i = 0; i < g_spin.logged && i < 16; i++) {
@@ -847,14 +957,15 @@ void nc_ke_spin(NcKernel *k, NcFrame *f, uint32_t eip)
             if (slice && (!due || slice < due)) {
                 due = slice;
             }
-            const uint32_t writes = nc_irq_spin_enter(pa, n);
+            const uint64_t tick = nc_ke_next_tick_ns(now);      /* the tick count is read in many */
+            due = due && due < tick ? due : tick;
             uint32_t before[4];
             for (int i = 0; i < n; i++) {
                 before[i] = nc_vm_rd32(k->vm, ea[i]);
             }
             k->spin_waits++;
             bool written = false;
-            const uint32_t lines = nc_irq_spin_wait(due ? nc_ke_host_ns(due) : 0, 1000000, writes, &written);
+            const uint32_t lines = nc_irq_spin_wait(nc_ke_host_ns(due), 1000000, writes, &written);
             nc_ke_update_time(k);
             /* The GPU's semaphores and reports (the one Fable waits for many
              * times a frame, LOTR3's every draw batch) end the wait as they
@@ -929,7 +1040,7 @@ static uint32_t wait(NcKernel *k, const uint32_t *objs, unsigned count, bool wai
             }
             return count ? NC_STATUS_TIMEOUT : NC_STATUS_SUCCESS;
         }
-        w.deadline_ns = nc_ke_now_ns() + (uint64_t)rel_100ns * 100u;
+        w.deadline_ns = nc_ke_due_ns(nc_ke_due(to));
         if (!k->wait_due_ns || w.deadline_ns < k->wait_due_ns) {
             k->wait_due_ns = w.deadline_ns;
             nc_kernel_clock_arm(k);
@@ -1300,24 +1411,12 @@ static uint64_t NtReleaseMutant(NcKernel *k, NcFrame *f, const uint32_t *a)
  * writes of a file associated with the port queue them as they complete
  * (io.c), PostQueuedCompletionStatus with NtSetIoCompletion. The Thing
  * creates one as it boots, and stopped there. */
-#define PORT_PACKETS 512
-typedef struct PortPacket {
-    uint32_t key, ctx, status, info;
-} PortPacket;
-typedef struct Port {
-    uint32_t obj;
-    unsigned head, n;
-    PortPacket p[PORT_PACKETS];
-} Port;
-static Port *g_ports[64];
-static unsigned g_nports;
-/* A thread's NtRemoveIoCompletion: where its packet goes (KeyContext,
- * ApcContext, IoStatusBlock). Not in the thread's state: a savestate taken
- * while a thread waits on a port wakes it with nothing written. */
-static uint32_t g_port_out[NC_MAX_THREADS][3];
+static NcPort **g_ports;
+static unsigned g_nports, g_ports_cap;
+static uint32_t g_port_out[NC_MAX_THREADS][3];  /* nc_ke_port_out */
 static unsigned g_port_dropped;     /* packets dropped, the first 8 logged */
 
-static Port *port_of(uint32_t obj)
+static NcPort *port_of(uint32_t obj)
 {
     for (unsigned i = 0; i < g_nports; i++) {
         if (g_ports[i]->obj == obj) {
@@ -1327,16 +1426,67 @@ static Port *port_of(uint32_t obj)
     return NULL;
 }
 
+NcPort *nc_ke_port(unsigned i)
+{
+    return i < g_nports ? g_ports[i] : NULL;
+}
+
+NcPort *nc_ke_port_add(uint32_t obj)
+{
+    if (g_nports == g_ports_cap) {
+        const unsigned cap = g_ports_cap ? g_ports_cap * 2 : 16;
+        NcPort **more = realloc(g_ports, cap * sizeof(*more));
+        if (!more) {
+            return NULL;
+        }
+        g_ports = more;
+        g_ports_cap = cap;
+    }
+    NcPort *p = calloc(1, sizeof(*p));
+    if (p) {
+        p->obj = obj;
+        g_ports[g_nports++] = p;
+    }
+    return p;
+}
+
+void nc_ke_port_gone(uint32_t obj)
+{
+    for (unsigned i = 0; i < g_nports; i++) {
+        if (g_ports[i]->obj == obj) {
+            free(g_ports[i]);
+            g_ports[i] = g_ports[--g_nports];
+            return;
+        }
+    }
+}
+
+void nc_ke_ports_drop(void)
+{
+    for (unsigned i = 0; i < g_nports; i++) {
+        free(g_ports[i]);
+    }
+    free(g_ports);
+    g_ports = NULL;
+    g_nports = g_ports_cap = 0;
+    memset(g_port_out, 0, sizeof(g_port_out));
+}
+
+uint32_t *nc_ke_port_out(unsigned i)
+{
+    return g_port_out[i];
+}
+
 void nc_ke_port_queue(NcKernel *k, uint32_t obj, uint32_t key, uint32_t ctx, uint32_t status, uint32_t info)
 {
-    Port *p = port_of(obj);
-    if (!p || p->n == PORT_PACKETS) {
+    NcPort *p = port_of(obj);
+    if (!p || p->n == NC_PORT_PACKETS) {
         if (g_port_dropped++ < 8) {
             nc_log("xbased-native", "ke: completion port %08x %s: packet dropped", obj, p ? "full" : "unknown");
         }
         return;
     }
-    p->p[(p->head + p->n++) % PORT_PACKETS] = (PortPacket){key, ctx, status, info};
+    p->p[(p->head + p->n++) % NC_PORT_PACKETS] = (NcPortPacket){key, ctx, status, info};
     set_signal_state(k, obj, (int32_t)p->n);
     signaled(k, SIGNAL_INCREMENT);
 }
@@ -1344,12 +1494,12 @@ void nc_ke_port_queue(NcKernel *k, uint32_t obj, uint32_t key, uint32_t ctx, uin
 /* A wait on the port satisfied: its first packet to the thread. */
 static void port_take(NcKernel *k, const NcThread *t, uint32_t obj)
 {
-    Port *p = port_of(obj);
+    NcPort *p = port_of(obj);
     if (!p || !p->n) {
         return;
     }
-    const PortPacket pk = p->p[p->head];
-    p->head = (p->head + 1) % PORT_PACKETS;
+    const NcPortPacket pk = p->p[p->head];
+    p->head = (p->head + 1) % NC_PORT_PACKETS;
     p->n--;
     set_signal_state(k, obj, (int32_t)p->n);
     const uint32_t *out = g_port_out[t - k->threads];
@@ -1375,18 +1525,11 @@ static uint32_t port_handle(NcKernel *k, uint32_t handle)
 /* NtCreateIoCompletion(IoCompletionHandle, DesiredAccess, ObjectAttributes, Count) */
 static uint64_t NtCreateIoCompletion(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    if (g_nports == sizeof(g_ports) / sizeof(g_ports[0])) {
+    const uint32_t obj = nc_ob_create(k, NC_OB_IOCOMPLETION, NC_PORT_SIZE);
+    if (!obj || !nc_ke_port_add(obj)) {
         return NC_STATUS_INSUFFICIENT_RESOURCES;
     }
-    Port *p = calloc(1, sizeof(*p));
-    const uint32_t obj = p ? nc_ob_create(k, NC_OB_IOCOMPLETION, 0x28) : 0;
-    if (!obj) {
-        free(p);
-        return NC_STATUS_INSUFFICIENT_RESOURCES;
-    }
-    init_header(k, obj, OBJ_QUEUE, 10, 0);
-    p->obj = obj;
-    g_ports[g_nports++] = p;
+    init_header(k, obj, OBJ_QUEUE, NC_PORT_SIZE / 4, 0);
     const uint32_t h = nc_ob_handle(k, obj, NC_OB_IOCOMPLETION);
     if (!h) {
         return NC_STATUS_INSUFFICIENT_RESOURCES;  /* the handle table full */
@@ -1424,7 +1567,7 @@ static uint64_t NtSetIoCompletion(NcKernel *k, NcFrame *f, const uint32_t *a)
 static uint64_t NtQueryIoCompletion(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     const uint32_t obj = port_handle(k, a[0]);
-    const Port *p = obj ? port_of(obj) : NULL;
+    const NcPort *p = obj ? port_of(obj) : NULL;
     if (!p) {
         return NC_STATUS_INVALID_HANDLE;
     }
@@ -1601,11 +1744,26 @@ static uint64_t RtlEnterCriticalSection(NcKernel *k, NcFrame *f, const uint32_t 
     return 0;
 }
 
-/* RtlLeaveCriticalSection(CriticalSection) */
+/* RtlLeaveCriticalSection(CriticalSection)
+ * With nobody in it: left as it is. The console's kernel takes its LockCount
+ * to -2, and whoever enters next waits for good, so no game that runs there
+ * gets to do it: its speed keeps the threads in order. FIFA Soccer 2005 and
+ * FIFA 06 leave a match through one section that their main thread and the
+ * loading icon's share behind an unguarded flag; faster here, both left it,
+ * and the game stayed on its loading screen (#328, #243). */
 static uint64_t RtlLeaveCriticalSection(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     const uint32_t cs = a[0];
     uint32_t rec = nc_vm_rd32(k->vm, cs + CS_RECURSION) - 1;
+    if ((int32_t)rec < 0) {
+        static unsigned logged;
+        if (logged < 8) {
+            logged++;
+            nc_log("xbased-native", "ke: a critical section nobody is in (%08x) left by %08x: it stays free", cs,
+                   k->current->ethread);
+        }
+        return 0;
+    }
     nc_vm_wr32(k->vm, cs + CS_RECURSION, rec);
     int32_t lock = (int32_t)nc_vm_rd32(k->vm, cs + CS_LOCK_COUNT) - 1;
     nc_vm_wr32(k->vm, cs + CS_LOCK_COUNT, (uint32_t)lock);
@@ -2012,7 +2170,8 @@ void nc_ke_end(void)
     g_entry_ns = g_entry_coarse = 0;
     g_tseq = 0;
     g_tstill = false;
-    g_tstill_raw = g_off = 0;
+    g_tstill_raw = g_t0_raw = g_t0_guest = 0;
+    g_trate = NC_SPEED_OWN;
     g_hold_raw = g_held_out_ns = g_held_max_ns = 0;
     g_holds = 0;
     g_refreshes = 0;
@@ -2029,12 +2188,7 @@ void nc_ke_end(void)
     memset(g_odd, 0, sizeof(g_odd));
     memset(&g_delay, 0, sizeof(g_delay));
     g_semaphore_told = false;
-    for (unsigned i = 0; i < g_nports; i++) {
-        free(g_ports[i]);
-        g_ports[i] = NULL;
-    }
-    g_nports = 0;
-    memset(g_port_out, 0, sizeof(g_port_out));
+    nc_ke_ports_drop();
     g_port_dropped = 0;
 }
 

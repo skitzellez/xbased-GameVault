@@ -84,6 +84,18 @@ int main(void)
     CHECK(g_file_get_contents(path, &c, &len, NULL) && len == 5 && !strcmp(c, "hello"));
     g_free(c);
     remove(path);
+    /* (more than one of its pieces, and a part of one) */
+    const gsize big = 700001;
+    gchar *w = g_malloc(big);
+    for (gsize i = 0; i < big; i++) {
+        w[i] = (gchar)(i * 7 + (i >> 11));
+    }
+    c = NULL;
+    CHECK(g_file_set_contents(path, w, (gssize)big, NULL));
+    CHECK(g_file_get_contents(path, &c, &len, NULL) && len == big && !memcmp(c, w, big));
+    g_free(c);
+    g_free(w);
+    remove(path);
 
     printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail != 0;

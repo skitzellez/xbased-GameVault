@@ -1,6 +1,6 @@
 /*
  * xbased native core — an Xbox disc in a compatible optical drive, read
- * through GDOX's drive code (deps/gdox, CC0, https://gdox.korze.org): the
+ * through GDOX's drive code (deps/gdox, CC0, https://signalspike.games/tools/gdox/): the
  * exact drives it knows (model and firmware, its drives page), opened as
  * GDOX opens them (a reversible change in the drive's working memory, undone
  * when it's closed; no firmware written). The disc's game partition is read

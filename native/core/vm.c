@@ -42,7 +42,7 @@ static bool guest_ro(uint32_t va)
 #define MFD_CLOEXEC 1u
 #endif
 
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
 /* Hosts whose pages are larger than the guest's 4 KiB: 16 KiB (Apple
  * silicon, Asahi Linux, the Raspberry Pi 5's own kernel, newer Android
  * phones), 64 KiB. Each guest page keeps its own state as on any host (its
@@ -83,7 +83,8 @@ static bool grp_on(void)
 }
 
 /* Host page hb as its guest pages want it now. */
-/* per guest page, its window view while its host page isn't one block (nc_vm_grp_win) */
+/* per guest page, its window view while its host page isn't one block, or is
+ * closed for guest pages not mapped (nc_vm_grp_win) */
 static uint32_t *g_win;
 
 const uint32_t *nc_vm_grp_win(void)
@@ -96,8 +97,9 @@ uint32_t nc_vm_grp_win_at(uint64_t va)
     return g_win && va < (1ull << 32) ? __atomic_load_n(&g_win[va / NC_PAGE], __ATOMIC_RELAXED) : 0;
 }
 
-/* the window table's entries for host page hb: misfit, each page's view
- * where it is RAM open to loads and stores; else none */
+/* the window table's entries for host page hb: misfit (or closed for its
+ * pages not mapped), each page's view where it is RAM open to loads and
+ * stores; else none */
 static void win_set(const NcVm *vm, uint32_t hb, bool misfit)
 {
     if (!g_win) {
@@ -138,11 +140,13 @@ static void blk_make(NcVm *vm, uint32_t hb)
     /* a guest page not mapped: onto RAM kept for this host page (an access
      * there reaches pages no one else has), else every access faults (its
      * faults are the guest's) */
+    bool shut = false;
     for (uint32_t i = 0; fit && holes && i < g_nc_grp; i++) {
         const uint32_t p = base / NC_PAGE + i;
         if ((holes >> i & 1) && (base >= vm->ram_size || g_owner[base >> g_hshift] != hb + 1 ||
                                  !__atomic_load_n(&g_slack[p], __ATOMIC_ACQUIRE))) {
             prot = PROT_NONE;
+            shut = true;
         }
     }
     uint8_t *at = vm->base + ((uint64_t)hb << g_hshift);
@@ -175,7 +179,10 @@ static void blk_make(NcVm *vm, uint32_t hb)
         }
         return;
     }
-    win_set(vm, hb, false);
+    /* closed for the pages not mapped alone (RAM ran short and those kept for
+     * it were given back: a thread's stack's top page, say), its own pages
+     * have their views, as a misfit's do */
+    win_set(vm, hb, shut);
     if (g_bpa[hb] != base + 1) {
         if (mmap(at, hsz, prot, MAP_SHARED | MAP_FIXED, vm->ram_fd, base) != at) {
             nc_log("xbased-native", "vm: map of guest %08x onto RAM %08x failed: %s", hb << g_hshift, base,
@@ -304,8 +311,9 @@ bool nc_vm_grp_neighbour(const NcVm *vm, uint32_t va, bool write, uint32_t *at)
 
 /* What closes the host page of va, a letter per guest page: n no access
  * (an image newer than memory), t tracked (no store yet), r the title's
- * read-only, - not mapped, o open (for a log line); then the PROT_* each
- * has here and the host page's: out takes 2 * g_nc_grp + 4 */
+ * read-only, w written through another view and still read-only here, - not
+ * mapped, o open (for a log line); then the PROT_* each has here and the
+ * host page's: out takes 2 * g_nc_grp + 4 */
 void nc_vm_grp_why(NcVm *vm, uint32_t va, char *out)
 {
     const uint32_t hb = va >> g_hshift;
@@ -315,7 +323,8 @@ void nc_vm_grp_why(NcVm *vm, uint32_t va, char *out)
                : page >= vm->phys_end / NC_PAGE ? 'o'
                : g_na && g_na[page] ? 'n'
                : guest_ro(vp * NC_PAGE) ? 'r'
-               : vm->wp[page] == NC_WP_CLEAN ? 't' : 'o';
+               : vm->wp[page] == NC_WP_CLEAN ? 't'
+               : vm->wp[page] == NC_WP_WRITTEN && !(g_hw[vp] & PROT_WRITE) ? 'w' : 'o';
     }
     /* then the protection each was given here and the host page's (PROT_* bits) */
     out[g_nc_grp] = ' ';
@@ -329,20 +338,36 @@ void nc_vm_grp_why(NcVm *vm, uint32_t va, char *out)
 
 /* A store the host made for the guest at va (nc_vm_grp_fault): a host page
  * that takes them often (a tracked texture beside the title's own data)
- * gets its tracked pages counted written (stored), as a store to them would,
- * so it opens; tracking takes them again at their next use. */
-void nc_vm_grp_stored(NcVm *vm, uint32_t va, void (*stored)(uint32_t pa, uint32_t n))
+ * gets its tracked pages counted written (beside), as a store to them would,
+ * so it opens; tracking takes them again at their next use. Not with a page
+ * in it closed for an image newer than memory, which keeps it shut whatever
+ * is counted: Burnout 3's USB driver writes beside the 64 x 32 target its
+ * sky takes its light from, and with that target counted written the sky
+ * was read from memory that never had the picture, black (#840). */
+void nc_vm_grp_stored(NcVm *vm, uint32_t va, void (*beside)(uint32_t pa, uint32_t n))
 {
     const uint32_t hb = va >> g_hshift;
-    if (!stored || __atomic_add_fetch(&g_bhot[hb], 1, __ATOMIC_RELAXED) < 16) {
+    if (!beside || __atomic_add_fetch(&g_bhot[hb], 1, __ATOMIC_RELAXED) < 16) {
         return;
     }
     __atomic_store_n(&g_bhot[hb], 0, __ATOMIC_RELAXED);
     for (uint32_t i = 0; i < g_nc_grp; i++) {
+        const uint32_t e = vm->pte[hb * g_nc_grp + i];
+        if ((e & NC_PTE_VALID) && nc_vm_noaccess_has(vm, e & ~(NC_PAGE - 1))) {
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < g_nc_grp; i++) {
         const uint32_t vp = hb * g_nc_grp + i, e = vm->pte[vp];
-        if ((e & NC_PTE_VALID) && e / NC_PAGE < vm->phys_end / NC_PAGE && vm->wp[e / NC_PAGE] == NC_WP_CLEAN &&
-            !guest_ro(vp * NC_PAGE)) {
-            stored(e & ~(NC_PAGE - 1), 4);
+        if (!(e & NC_PTE_VALID) || e / NC_PAGE >= vm->phys_end / NC_PAGE || guest_ro(vp * NC_PAGE)) {
+            continue;
+        }
+        /* (a page written through another view is read-only in this one until
+         * a store of its own comes: one the title never stores to here, a
+         * thread's stack's far end, would keep the host page closed for good) */
+        const uint8_t wp = vm->wp[e / NC_PAGE];
+        if (wp == NC_WP_CLEAN || (wp == NC_WP_WRITTEN && !(g_hw[vp] & PROT_WRITE))) {
+            beside(e & ~(NC_PAGE - 1), 4);
         }
     }
 }
@@ -545,7 +570,7 @@ static void guest_protect(NcVm *vm, uint32_t va, size_t len, int prot)
 #ifdef _WIN32
     nc_vmos_protect(vm, va, (uint32_t)len, prot);
 #else
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (grp_on()) {
         grp_set(vm, va, len, prot, true);
         return;
@@ -716,7 +741,7 @@ bool nc_vm_init(NcVm *vm, uint32_t ram_size)
         return false;
     }
 
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (!grp_init(vm)) {
         return false;
     }
@@ -771,7 +796,7 @@ static bool map_at(NcVm *vm, uint32_t va, uint32_t pa, uint32_t at, uint32_t len
         return false;
     }
 #else
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (grp_on()) {
         /* (the host pages made once the pages' entries and protections are in) */
         grp_set(vm, va, len, PROT_READ | PROT_WRITE, false);
@@ -805,7 +830,7 @@ static bool map_at(NcVm *vm, uint32_t va, uint32_t pa, uint32_t at, uint32_t len
             }
             vm->rmap[page] = va + off;
         }
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
         if (grp_on()) {
             if ((g_na && g_na[page]) || vm->wp[page] == NC_WP_CLEAN || guest_ro(va + off)) {
                 grp_set(vm, va + off, NC_PAGE, g_na && g_na[page] ? PROT_NONE : PROT_READ, false);
@@ -819,7 +844,7 @@ static bool map_at(NcVm *vm, uint32_t va, uint32_t pa, uint32_t at, uint32_t len
             mprotect(vm->base + va + off, NC_PAGE, PROT_READ); /* still tracked, or the title's read-only */
         }
     }
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (grp_on()) {
         grp_apply_range(vm, va, len);
     }
@@ -842,7 +867,7 @@ void nc_vm_reprotect(NcVm *vm, uint32_t va, uint32_t len)
             continue;
         }
         const uint32_t page = e / NC_PAGE;
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
         if (grp_on()) {
             if ((g_na && g_na[page]) || vm->wp[page] == NC_WP_CLEAN || guest_ro(va + off)) {
                 grp_set(vm, va + off, NC_PAGE, g_na && g_na[page] ? PROT_NONE : PROT_READ, true);
@@ -1021,7 +1046,7 @@ bool nc_vm_unmap(NcVm *vm, uint32_t va, uint32_t len)
     }
 #else
     void *want = vm->base + va;
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (!grp_on() && mmap(want, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1,
                           0) != want) {
         return false;
@@ -1043,7 +1068,7 @@ bool nc_vm_unmap(NcVm *vm, uint32_t va, uint32_t len)
             __atomic_store_n(&g_ro[(va + off) / NC_PAGE], 0, __ATOMIC_RELEASE);
         }
     }
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (grp_on()) {
         grp_set(vm, va, len, PROT_NONE, true);
     }
@@ -1145,7 +1170,7 @@ static void check_unmapped(NcVm *vm, uint32_t p, uint32_t pages, void *ra)
     }
 }
 
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
 static uint32_t alloc_phys_ex(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, uint32_t align, bool top_down);
 
 /* (with the pages kept for host pages given back when there's no room otherwise) */
@@ -1228,7 +1253,7 @@ void nc_vm_free_phys(NcVm *vm, uint32_t pa, uint32_t len)
         }
         memset(vm->page_used + pa / NC_PAGE, 0, pages);
         memset(vm->pin + pa / NC_PAGE, 0, pages);
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
         if (grp_on()) {
             grp_freed(vm, pa, pages);
         }
@@ -1262,7 +1287,7 @@ void nc_vm_pin(NcVm *vm, uint32_t pa, bool known, int lock)
  * pages move too (relocate). */
 static bool movable(const NcVm *vm, uint32_t p)
 {
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (grp_on() && g_slack[p]) {
         return true;                    /* kept for a host page: goes with its block (grp_move_out) */
     }
@@ -1313,7 +1338,7 @@ static bool relocate(NcVm *vm, uint32_t q, uint32_t to)
     return true;
 }
 
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
 /* A guest host page whose pages aren't one block of RAM (a state saved on a
  * 4 KiB host, pages moved for a contiguous block): its pages moved onto a
  * free block of RAM, when none is held where it is. False if it can't be. */
@@ -1748,7 +1773,7 @@ uint32_t nc_vm_settle_low(NcVm *vm, uint32_t pa)
     if (pa >= vm->ram_size || !movable(vm, q)) {
         return pa;
     }
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (grp_on()) {
         return pa;                      /* (its host page's other pages stay: whole blocks move, grp_move_out) */
     }
@@ -1769,7 +1794,7 @@ uint32_t nc_vm_settle_low(NcVm *vm, uint32_t pa)
  * resort's (nc_vm_alloc_phys_compact_known) */
 static bool movable_known(const NcVm *vm, uint32_t p)
 {
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (grp_on() && g_slack[p]) {
         return true;
     }
@@ -1784,7 +1809,7 @@ static uint32_t compact(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, uint32
 
 uint32_t nc_vm_alloc_phys_compact(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, uint32_t align, uint32_t *moved)
 {
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     g_avoid_cuts = grp_on();
     uint32_t pa = compact(vm, len, lo, hi, align, moved, false);
     g_avoid_cuts = false;
@@ -1800,7 +1825,7 @@ uint32_t nc_vm_alloc_phys_compact(NcVm *vm, uint32_t len, uint32_t lo, uint32_t 
 uint32_t nc_vm_alloc_phys_compact_known(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, uint32_t align,
                                         uint32_t *moved)
 {
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     g_avoid_cuts = grp_on();
     uint32_t pa = compact(vm, len, lo, hi, align, moved, true);
     g_avoid_cuts = false;
@@ -1840,7 +1865,7 @@ static uint32_t compact(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, uint32
                 used++;
             }
         }
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
         uint32_t cut;
         if (ok && g_avoid_cuts && grp_cuts(vm, (uint32_t)s, pages, known_too, &cut)) {
             ok = false;
@@ -1860,7 +1885,7 @@ static uint32_t compact(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, uint32
      * mapped two addresses onto it: Blinx's model data). */
     const uint32_t ram_pages = vm->ram_size / NC_PAGE;
     uint32_t to = 0;
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (grp_on()) {
         if (!grp_move_out(vm, best, pages, false, known_too, moved)) {
             return UINT32_MAX;
@@ -1881,7 +1906,7 @@ static uint32_t compact(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, uint32
     }
     check_unmapped(vm, best, pages, __builtin_return_address(0));
     memset(vm->page_used + best, 1, pages);
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     grp_repack_split(vm);
 #endif
     return best * NC_PAGE;
@@ -1897,7 +1922,7 @@ static uint32_t compact(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, uint32
  * around them was freed they were stranded in the middle: Fable's new game
  * asks for 6.7 MiB with 15 MiB free, and a 56 KiB contiguous block and a
  * 24 KiB kernel block at 0x650000 left no window. */
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
 static uint32_t alloc_phys_top(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, uint32_t align, uint32_t *moved);
 
 uint32_t nc_vm_alloc_phys_top(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, uint32_t align, uint32_t *moved)
@@ -1947,7 +1972,7 @@ uint32_t nc_vm_alloc_phys_top(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, 
             }
         }
         if (i == 0) {
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
             uint32_t cut;
             if (!g_avoid_cuts || !grp_cuts(vm, p, pages, false, &cut)) {
                 break;
@@ -1970,7 +1995,7 @@ uint32_t nc_vm_alloc_phys_top(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, 
     const uint32_t below = NC_TOP_RESERVE / NC_PAGE < ram_pages ? ram_pages - NC_TOP_RESERVE / NC_PAGE : ram_pages;
     int64_t to = below;
     bool reserve = false;
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (grp_on()) {
         if (used && !grp_move_out(vm, p, pages, true, false, moved)) {
             return UINT32_MAX;
@@ -2002,7 +2027,7 @@ uint32_t nc_vm_alloc_phys_top(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, 
     }
     check_unmapped(vm, p, pages, __builtin_return_address(0));
     memset(vm->page_used + p, 1, pages);
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     grp_repack_split(vm);
 #endif
     return p * NC_PAGE;
@@ -2064,7 +2089,7 @@ uint32_t nc_vm_alloc_phys(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi)
     if (p == UINT32_MAX && !free_pages(vm) && nc_vm_short_hook && nc_vm_short_hook(vm, pages * NC_PAGE)) {
         p = smallest_run(vm, first, last, pages, &run);
     }
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (p == UINT32_MAX && grp_on() && grp_unslack(vm)) {
         p = smallest_run(vm, first, last, pages, &run);
     }
@@ -2309,7 +2334,7 @@ static uint32_t free_pages(const NcVm *vm)
 
 uint32_t nc_vm_free_bytes(const NcVm *vm)
 {
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     return (free_pages(vm) + g_nslack) * NC_PAGE;   /* (the pages kept for host pages are the guest's free ones) */
 #else
     return free_pages(vm) * NC_PAGE;
@@ -2361,7 +2386,7 @@ bool nc_vm_alloc_at(NcVm *vm, uint32_t va, uint32_t len, uint32_t *pa_out)
     const uint32_t ram_pages = vm->ram_size / NC_PAGE;
     for (uint32_t done = 0; done < len;) {
         uint32_t piece = len - done, pa = UINT32_MAX;
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
         if (grp_on() && !pa_out) {
             pa = nc_vm_alloc_phys_va(vm, va + done, piece, &piece);
         } else
@@ -2462,7 +2487,7 @@ void nc_vm_end(NcVm *vm)
     g_na = NULL;
     g_ro = NULL;
     g_twice_logged = g_unmapped_logged = g_freed_logged = 0;
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     free(g_hw);
     free(g_bpa);
     free(g_bprot);

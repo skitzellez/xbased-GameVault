@@ -8,7 +8,19 @@
 
 #include <stdint.h>
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(_WIN32)
+
+/* A moment (a microsecond or two), or until a store to *p. No WFE: nothing
+ * says Windows bounds one with the timer's event stream, and without it the
+ * next interrupt may be a millisecond away. */
+static inline void nc_wait_line(const volatile uint32_t *p, uint32_t seen)
+{
+    for (int i = 0; i < 64 && *p == seen; i++) {
+        __asm__ volatile("isb" ::: "memory");
+    }
+}
+
+#elif defined(__aarch64__)
 
 /* Low power until a store to *p's line, or a moment: WFE (the store clears
  * the exclusive monitor; the timer's event stream bounds it). */

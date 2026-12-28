@@ -8,7 +8,6 @@
 #include "native/kernel/kernel.h"
 #include "native/kernel/rtl_case.h"
 
-#include <ctype.h>
 
 static uint16_t str_len(NcKernel *k, uint32_t s)
 {
@@ -78,7 +77,7 @@ static int compare(NcKernel *k, uint32_t s1, uint32_t s2, bool nocase)
     const uint8_t *p1 = nc_vm_host(k->vm, str_buf(k, s1)), *p2 = nc_vm_host(k->vm, str_buf(k, s2));
     uint16_t n1 = str_len(k, s1), n2 = str_len(k, s2);
     for (uint16_t i = 0; i < n1 && i < n2; i++) {
-        int c1 = nocase ? toupper(p1[i]) : p1[i], c2 = nocase ? toupper(p2[i]) : p2[i];
+        int c1 = nocase ? nc_rtl_upper(p1[i]) : p1[i], c2 = nocase ? nc_rtl_upper(p2[i]) : p2[i];
         if (c1 != c2) {
             return c1 - c2;
         }
@@ -152,17 +151,15 @@ static uint64_t RtlMoveMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
     return 0;
 }
 
-/* RtlLowerChar(Character) / RtlUpperChar(Character): ASCII case only */
+/* RtlLowerChar(Character) / RtlUpperChar(Character) */
 static uint64_t RtlLowerChar(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    const uint8_t c = (uint8_t)a[0];
-    return c >= 'A' && c <= 'Z' ? c + 32u : c;
+    return nc_rtl_lower((uint8_t)a[0]);
 }
 
 static uint64_t RtlUpperChar(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    const uint8_t c = (uint8_t)a[0];
-    return c >= 'a' && c <= 'z' ? c - 32u : c;
+    return nc_rtl_upper((uint8_t)a[0]);
 }
 
 /* RtlUpcaseUnicodeChar(SourceCharacter) -> WCHAR (Midtown Madness 3, on its save names) */
@@ -221,7 +218,7 @@ static uint64_t RtlUpperString(NcKernel *k, NcFrame *f, const uint32_t *a)
     const uint8_t *src = nc_vm_host(k->vm, str_buf(k, a[1]));
     uint8_t *dst = nc_vm_host(k->vm, str_buf(k, a[0]));
     for (uint16_t i = 0; i < n; i++) {
-        dst[i] = (uint8_t)toupper(src[i]);
+        dst[i] = nc_rtl_upper(src[i]);
     }
     *(uint16_t *)nc_vm_host(k->vm, a[0]) = n;
     return 0;

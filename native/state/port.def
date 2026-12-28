@@ -1,0 +1,36 @@
+/* The I/O completion ports (native/kernel/ke.c, saved by
+ * native/kernel/kstate.c): how many ports, files and waits follow; each
+ * port with the packets nobody has taken yet, the first one first; each
+ * open file that has a port; where each thread that waits on one wants its
+ * packet written. Written only when there is a port: most titles never make
+ * one, and their states are as before it. */
+NC_SECTION(PORT)
+
+NC_REC(NcPortCount, 12)
+NC_F(NcPortCount, ports, U32, 1, 1, 0)
+NC_F(NcPortCount, files, U32, 1, 1, 0)
+NC_F(NcPortCount, waits, U32, 1, 1, 0)
+NC_END(NcPortCount)
+
+NC_REC(NcPortAt, 8)
+NC_F(NcPortAt, object, U32, 1, 1, 0)
+NC_F(NcPortAt, packets, U32, 1, 1, 0)
+NC_END(NcPortAt)
+
+NC_REC(NcPortPacket, 16)
+NC_F(NcPortPacket, key, U32, 1, 1, 0)
+NC_F(NcPortPacket, ctx, U32, 1, 1, 0)
+NC_F(NcPortPacket, status, U32, 1, 1, 0)
+NC_F(NcPortPacket, info, U32, 1, 1, 0)
+NC_END(NcPortPacket)
+
+NC_REC(NcPortFile, 12)
+NC_F(NcPortFile, slot, U32, 1, 1, 0)
+NC_F(NcPortFile, object, U32, 1, 1, 0)
+NC_F(NcPortFile, key, U32, 1, 1, 0)
+NC_END(NcPortFile)
+
+NC_REC(NcPortWait, 16)
+NC_F(NcPortWait, thread, U32, 1, 1, 0)
+NC_F(NcPortWait, out, U32, 3, 1, 0)
+NC_END(NcPortWait)

@@ -446,9 +446,35 @@ static const uint8_t k_xmv_wait[] = {0xFF, 0x51, 0x0C,              /* call [ecx
 
 #define XMV_STUB    (2 + 2 + 5 + 5 + 5 + 5 + 5)
 
-/* The stubs made, by the je's VA: a section loaded again reuses its own,
- * when its bytes are still the ones it would get (a savestate's load brings
- * the kernel area of the run that saved it). */
+/* XMV's player shows a picture once the vblanks since the movie's start say
+ * it is due:
+ *
+ *     lea eax, [ebp-24h]
+ *     push eax
+ *     call D3DDevice_GetDisplayFieldStatus
+ *     mov eax, [ebp-20h]           ; VBlankCount
+ *     sub eax, [esi+0B8h]          ; ... at the movie's start
+ *
+ * and reads the movie's next packet, a handful of pictures and their sound,
+ * as the sound of an earlier one ends. With the frame rate lifted a vblank
+ * comes as each frame is ready (nv2a.c wait_vblank): the count ran ahead of
+ * the sound, and a packet's pictures were all due by the time it was read.
+ * Samurai Warriors' movies at Up to 60 showed five pictures in as many
+ * refreshes, then the last of them for up to 290 ms (#454). The call goes by
+ * a stub that counts it, which tells the vblank's thread that a movie plays
+ * (nc_dev_nv2a_movie): the vblanks come at the console's rate meanwhile. The
+ * code is the same in every library from 5028 on; the ones before it time
+ * the pictures by the CPU's clock and the raster's line. */
+static const uint8_t k_xmv_clock[] = {0x8D, 0x45, 0xDC, 0x50, 0xE8};    /* lea ; push ; call */
+static const uint8_t k_xmv_clock_tail[] = {0x8B, 0x45, 0xE0, 0x2B, 0x86, 0xB8, 0x00, 0x00, 0x00};
+#define XMV_FIELD       4   /* call GetDisplayFieldStatus (rel32) */
+#define XMV_FIELD_TAIL  9   /* k_xmv_clock_tail */
+#define XMV_CLOCK_STUB  (6 + 5)
+#define XMV_READS       (NC_KERNEL_VA + 0xA300u)    /* the reads counted (kernel.c K_DATA_BIG) */
+
+/* The stubs made, by the VA of what jumps to them: a section loaded again
+ * reuses its own, when its bytes are still the ones it would get (a
+ * savestate's load brings the kernel area of the run that saved it). */
 static struct {
     uint32_t site, stub;
 } g_xmv_stubs[8];
@@ -469,7 +495,7 @@ static void put_rel(uint8_t *b, unsigned *n, uint8_t op, uint32_t from, uint32_t
 /* The stub for the loop at m (the call [ecx+0Ch]) at stub; the flags of the test still set:
  *   je np ; push 1 ; call Sleep ; call DirectSoundDoWork ; jmp m+21 (dec edi)
  *   np: call DirectSoundDoWork ; jmp m+22 (inc edi) */
-static void xmv_stub_bytes(NcKernel *k, uint32_t m, uint32_t stub, uint8_t b[XMV_STUB])
+static void xmv_wait_bytes(NcKernel *k, uint32_t m, uint32_t stub, uint8_t *b)
 {
     const uint32_t sleep = rel_target(k, m + XMV_SLEEP), dowork = rel_target(k, m + XMV_DOWORK);
     unsigned n = 0;
@@ -482,30 +508,42 @@ static void xmv_stub_bytes(NcKernel *k, uint32_t m, uint32_t stub, uint8_t b[XMV
     put_rel(b, &n, 0xE9, stub, m + XMV_NEXT);
 }
 
-static uint32_t xmv_stub(NcKernel *k, uint32_t m)
+/* The stub for the call at m: inc [XMV_READS] ; jmp GetDisplayFieldStatus */
+static void xmv_clock_bytes(NcKernel *k, uint32_t m, uint32_t stub, uint8_t *b)
 {
-    const uint32_t site = m + XMV_JE;
+    const uint32_t reads = XMV_READS;
+    unsigned n = 0;
+    b[n++] = 0xFF, b[n++] = 0x05;
+    memcpy(b + n, &reads, 4);
+    n += 4;
+    put_rel(b, &n, 0xE9, stub, rel_target(k, m));
+}
+
+/* The stub of len bytes that make() writes for the code at m, site what jumps to it; 0: no room. */
+static uint32_t xmv_stub(NcKernel *k, uint32_t site, uint32_t m,
+                         void (*make)(NcKernel *k, uint32_t m, uint32_t stub, uint8_t *b), unsigned len)
+{
     const unsigned slots = sizeof(g_xmv_stubs) / sizeof(g_xmv_stubs[0]);
     uint8_t b[XMV_STUB];
     unsigned slot = slots;
     for (unsigned i = 0; i < slots && slot == slots; i++) {
         if (g_xmv_stubs[i].site == site) {
             slot = i;
-            xmv_stub_bytes(k, m, g_xmv_stubs[i].stub, b);
-            if (!memcmp(nc_vm_host(k->vm, g_xmv_stubs[i].stub), b, XMV_STUB)) {
+            make(k, m, g_xmv_stubs[i].stub, b);
+            if (!memcmp(nc_vm_host(k->vm, g_xmv_stubs[i].stub), b, len)) {
                 return g_xmv_stubs[i].stub;
             }
         } else if (!g_xmv_stubs[i].site) {
             slot = i;
         }
     }
-    const uint32_t stub = nc_kernel_code_alloc(k, XMV_STUB);
+    const uint32_t stub = nc_kernel_code_alloc(k, len);
     if (!stub) {
-        nc_log("xbased-native", "fixups: XMV's stream wait at %08x left as it is (no room for its stub)", m);
+        nc_log("xbased-native", "fixups: XMV's code at %08x left as it is (no room for its stub)", m);
         return 0;
     }
-    xmv_stub_bytes(k, m, stub, b);
-    memcpy(nc_vm_host(k->vm, stub), b, XMV_STUB);
+    make(k, m, stub, b);
+    memcpy(nc_vm_host(k->vm, stub), b, len);
     if (slot < slots) {
         g_xmv_stubs[slot].site = site;
         g_xmv_stubs[slot].stub = stub;
@@ -591,7 +629,7 @@ static unsigned xmv_fixups(NcKernel *k, uint32_t va, uint32_t len, const char *n
     while ((p = memmem(p, (size_t)(end - p), k_xmv_wait, sizeof(k_xmv_wait))) != NULL) {
         const uint32_t m = va + (uint32_t)(p - base);
         if (end - p > XMV_NEXT && p[XMV_DOWORK] == 0xE8 && p[XMV_DEC] == 0x4F && p[XMV_NEXT] == 0x47) {
-            const uint32_t stub = xmv_stub(k, m);
+            const uint32_t stub = xmv_stub(k, m + XMV_JE, m, xmv_wait_bytes, XMV_STUB);
             if (stub) {
                 uint8_t *site = nc_vm_host(k->vm, m + XMV_JE);
                 const uint32_t rel = stub - (m + XMV_JE + 5);
@@ -608,10 +646,38 @@ static unsigned xmv_fixups(NcKernel *k, uint32_t va, uint32_t len, const char *n
     return patched;
 }
 
+/* The reads of XMV's clock in [va, va + len): how many were patched. */
+static unsigned xmv_clock_fixups(NcKernel *k, uint32_t va, uint32_t len, const char *name)
+{
+    unsigned patched = 0;
+    const uint8_t *base = nc_vm_host(k->vm, va), *end = base + len, *p = base;
+    while ((p = memmem(p, (size_t)(end - p), k_xmv_clock, sizeof(k_xmv_clock))) != NULL) {
+        const uint32_t m = va + (uint32_t)(p - base) + XMV_FIELD;
+        if (end - p >= XMV_FIELD_TAIL + (long)sizeof(k_xmv_clock_tail) &&
+            !memcmp(p + XMV_FIELD_TAIL, k_xmv_clock_tail, sizeof(k_xmv_clock_tail))) {
+            /* (a savestate's: patched when it was saved, its stub with it) */
+            const bool done = rel_target(k, m) - NC_KERNEL_VA < NC_KERNEL_SIZE;
+            const uint32_t stub = done ? 0 : xmv_stub(k, m, m, xmv_clock_bytes, XMV_CLOCK_STUB);
+            if (stub) {
+                const uint32_t rel = stub - (m + 5);
+                memcpy(nc_vm_host(k->vm, m + 1), &rel, 4);
+                patched++;
+                nc_log("xbased-native", "fixups: XMV's clock at %08x (%s) tells when a movie plays (stub %08x)",
+                       m, name, stub);
+            }
+            if (stub || done) {
+                nc_dev_nv2a_movie((const uint32_t *)nc_vm_host(k->vm, XMV_READS));
+            }
+        }
+        p += sizeof(k_xmv_clock);
+    }
+    return patched;
+}
+
 /* The library code patched as it loads, in [va, va + len): how many sites. */
 static unsigned section_fixups(NcKernel *k, uint32_t va, uint32_t len, const char *name)
 {
-    return xmv_fixups(k, va, len, name) + timer_fixups(k, va, len, name);
+    return xmv_fixups(k, va, len, name) + xmv_clock_fixups(k, va, len, name) + timer_fixups(k, va, len, name);
 }
 
 void nc_kernel_section_fixups(NcKernel *k, uint32_t va, uint32_t len, const char *name)

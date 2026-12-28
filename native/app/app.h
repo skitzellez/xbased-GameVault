@@ -18,6 +18,8 @@ bool nc_present_init(void);
 /* A game's run starting: the picture's settings back to their defaults
  * (each run sets its own), no frame of it shown yet, its counts afresh */
 void nc_present_run_reset(void);
+/* The window's rows, in pixels, left black over what is drawn in it (win_main.c win_size) */
+int nc_win_top(void);
 /* A game's run over: the overlay's changes no longer held for its next frame
  * (none comes: the way back to the dashboard stood still 50 ms) */
 void nc_present_run_end(void);
@@ -81,8 +83,13 @@ void nc_present_stats(float *fps, float *avg_ms, float *last_ms);
 /* A title frame has been on screen (any thread). */
 bool nc_present_shown(void);
 
-/* vsync.c — the panel's vsyncs to the emulated display's vblank clock. */
-void nc_vsync_start(void);
+/* vsync.c — the panel's vsyncs to the emulated display's vblank clock (hwnd:
+ * the window, on Windows: the display it is on). */
+void nc_vsync_start(void *hwnd);
+#if defined(_WIN32) && !defined(XBASED_UWP)
+/* The window may be on another display, or the display in another mode */
+void nc_vsync_look(void);
+#endif
 #ifdef XBASED_UWP
 /* A frame presented then (the Xbox: how long after its vblank, for the lead) */
 void nc_vsync_presented(uint64_t ns);

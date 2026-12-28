@@ -5,6 +5,7 @@
 #include "native/app/touch.h"
 #include "native/app/ui/config.h"
 #include "native/app/ui/i18n.h"
+#include "native/app/ui/input_map.h"
 #include "native/app/ui/ui.h"
 #include "native/compat/android/android_app.h"
 
@@ -47,7 +48,7 @@ static const TouchCtl k_ctl[] = {
     {"back", "BACK", TC_SMALL, NC_PAD_BACK, AX_C, AY_T, -120, 48, 48, FACE(0xE0, 0xE8, 0xDC)},
     {"start", "START", TC_SMALL, NC_PAD_START, AX_C, AY_T, 120, 48, 48, FACE(0xE0, 0xE8, 0xDC)},
     {"menu", "", TC_MENU, 0, AX_C, AY_T, 0, 48, 28, FACE(0xE0, 0xE8, 0xDC)},
-    /* the sticks' clicks as buttons of their own (touch.sticks=buttons) */
+    /* the sticks' clicks as buttons of their own (touch.sticks: not with tap) */
     {"l3", "L3", TC_CLICK, NC_PAD_LTHUMB, AX_L, AY_B, 190, 437, 34, FACE(0xE0, 0xE8, 0xDC)},
     {"r3", "R3", TC_CLICK, NC_PAD_RTHUMB, AX_R, AY_B, 440, 270, 34, FACE(0xE0, 0xE8, 0xDC)},
 };
@@ -57,7 +58,7 @@ static const TouchCtl k_ctl[] = {
 static struct {
     int mode;               /* TM_*: where it shows */
     int opacity;            /* 10..100 */
-    bool clicks;            /* touch.sticks=buttons: L3 and R3 on the screen, the sticks only steer */
+    bool clicks;            /* L3 and R3 on the screen, the sticks only steer (touch.sticks: not with tap) */
     float dx[NCTL], dy[NCTL], size[NCTL];   /* as the editor left them */
     /* the overlay's last frame: its size and place in the window */
     float uw, uh, scale, ox;
@@ -107,7 +108,7 @@ void touch_config(const char *mode, int opacity, const char *layout, const char 
                                          : TM_ALL;    /* (auto; "on" from a test build too) */
     g_tc.vibrate = !vibrate || !*vibrate ? 1 : !strcmp(vibrate, "always") ? 2 : atoi(vibrate) != 0;
     g_tc.opacity = opacity < 10 ? 10 : opacity > 100 ? 100 : opacity;
-    g_tc.clicks = sticks && !strcmp(sticks, "buttons");
+    g_tc.clicks = !sticks || strcmp(sticks, "tap") != 0;
     for (int i = 0; i < NCTL; i++) {
         g_tc.dx[i] = g_tc.dy[i] = 0;
         g_tc.size[i] = 100;
@@ -168,11 +169,12 @@ bool touch_shown(void)
 }
 
 /* a control left out here: the menu button in the menus outside a game, L3
- * and R3 while the sticks have their own clicks */
+ * and R3 while the sticks have their own clicks, and in the menus (over
+ * their rows, for nothing) */
 static bool hidden(int i)
 {
     if (k_ctl[i].kind == TC_CLICK) {
-        return !g_tc.clicks;
+        return !g_tc.clicks || (g_tc.menus && !g_tc.editing);
     }
     return k_ctl[i].kind == TC_MENU && g_tc.menus && !g_tc.menu_btn && !g_tc.editing;
 }
@@ -261,12 +263,11 @@ static void steer(int i, float x, float y)
     float vx = (x - cx) / r, vy = (y - cy) / r;
     const float len = sqrtf(vx * vx + vy * vy);
     if (k_ctl[i].kind == TC_STICK) {
-        if (len > 1) {
-            vx /= len;
-            vy /= len;
-        }
-        g_tc.s[i].vx = vx;
-        g_tc.s[i].vy = vy;
+        /* past its ring as far as a controller's stick goes on a diagonal
+         * (im_stick) */
+        const float k = len > IM_STICK_PAST ? IM_STICK_PAST / len : 1;
+        g_tc.s[i].vx = fmaxf(-1, fminf(1, vx * k));
+        g_tc.s[i].vy = fmaxf(-1, fminf(1, vy * k));
         return;
     }
     uint16_t d = 0;

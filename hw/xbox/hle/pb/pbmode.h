@@ -30,9 +30,12 @@ void hle_pb_boundary_request(uint64_t value);
 /* The guest wrote DMA_PUT (its vCPU thread): a kick, and the thread known to
  * the stutter / hang monitor (hitch.h) */
 void hle_pb_put(void);
-/* Whether the method after the one being decoded is SET_BEGIN_END prim on
- * the 3D object, in the push buffer given already (pbdraw.c joins strips). */
-bool hle_pb_next_begin(uint32_t prim);
+/* The primitive the next SET_BEGIN_END begins, where the methods between the
+ * one being decoded and it, all on the 3D object and in the push buffer given
+ * already, change nothing (pbdraw.c hle_pbd_same), else 0: pbdraw.c joins
+ * such draws. prim: the one being ended; cload: where the next constants go;
+ * *to: where that begin's word is in the push buffer, 0 with nothing between. */
+uint32_t hle_pb_next_begin(uint32_t prim, uint32_t cload, uint32_t *to);
 /* pbdraw.c: a frame swapped went to the display (its flip), for the frame
  * latency (pbmode.c fl_hold). Any thread. */
 void hle_pb_frame_flipped(void);
@@ -40,6 +43,12 @@ void hle_pb_frame_flipped(void);
  * frame (the frames swapped counting it) shown, swapped (its
  * FLIP_INCREMENT_WRITE decoded) at swap_ns: what a hold cost (pbmode.c) */
 void hle_pb_frame_shown(uint32_t frame, int64_t swap_ns);
+/* pbdraw.c, at a flip of the guest's: it runs in a software trap's handler
+ * (the decoder waits for it, its interrupt not cleared yet or PGRAPH's FIFO
+ * access not back); the flip came before its frame's FLIP_INCREMENT_WRITE
+ * (the read counter has caught up with the write one). */
+bool hle_pb_in_trap(void);
+bool hle_pb_flip_ahead(void);
 /* The title that boots (native/dev/nv2a.c nc_dev_nv2a_title_pace): its id
  * and its certificate's title, for what the frame latency hold does
  * differently for it (pbmode.c). */

@@ -66,6 +66,7 @@ public:
     size_t cur = 0;
     bool inv = false;           /* C is CF inverted */
     bool checked = false;       /* its accesses through the window table (jit.cpp grp_checked) */
+    bool own_check = false;     /* it looks at its guest code first (self_check) */
     X87State x87;
     X87State insn_x87;          /* the x87 state at the instruction's start */
     bool x87_block = false;     /* the block has x87 arithmetic (its precision checked at the start) */
@@ -137,6 +138,8 @@ public:
     void x87_writeback();
     void x87_top_reg();             /* RTOP loaded (once a block) */
     uint16_t x87_state_index(const X87State &s);
+
+    bool self_check();              /* after run(): the way into a block that looks at its guest code */
 
     /* instruction groups */
     enum Result { CONTINUE, END, FALLBACK, FAIL };

@@ -24,5 +24,7 @@ bool nc_win_mods_ips_fits(const char *exe_dir, int disc_fd, const char *dir, con
  * its header's notes and author into info) */
 struct JmpInfo;
 bool nc_win_mods_jmp_fits(int disc_fd, const char *path, struct JmpInfo *info, char *why, size_t wn);
+/* Whether the widescreen database has a patch for the disc's executable. */
+bool nc_win_mods_ws_fits(const char *exe_dir, int disc_fd, uint32_t title_id);
 
 #endif

@@ -17,16 +17,18 @@ uint32_t hle_draw_arena_alloc16(uint32_t len, uint8_t **ptr);
 void hle_draw_arena_hold(bool on);
 /* The run's end: no draw held */
 void hle_res_end(void);
-/* The texels of header words h5 (P8: palette pal, npal entries) defined as
+/* The texels of header words hdr (P8: palette pal, npal entries) defined as
  * object id's image (HLE_OP_TEX); id, or 0 if they can't be. *bytes: the
- * span of guest memory they came from. */
-uint32_t hle_draw_tex_define(uint32_t id, const uint32_t h5[5], const uint32_t *pal, uint32_t npal,
+ * span of guest memory they came from. The words: Common, Data, the signed
+ * channels' bits (hle_tex_sign_xor), Format, Size, and a linear texture's row
+ * pitch in bytes, which Size only holds in units of 64. */
+uint32_t hle_draw_tex_define(uint32_t id, const uint32_t hdr[6], const uint32_t *pal, uint32_t npal,
                              uint32_t *bytes);
-/* The span of guest memory header words h5's texels take (0: not a texture) */
-uint32_t hle_draw_tex_bytes(const uint32_t h5[5]);
-/* The video overlay's surface (header words h5, YUY2 / UYVY) as B8G8R8A8 in
+/* The span of guest memory header words hdr's texels take (0: not a texture) */
+uint32_t hle_draw_tex_bytes(const uint32_t hdr[6]);
+/* The video overlay's surface (header words hdr, YUY2 / UYVY) as B8G8R8A8 in
  * the arena: its offset, HLE_ARENA_FULL = none. */
-uint32_t hle_draw_overlay_upload(const uint32_t h5[5], uint32_t *w, uint32_t *h);
+uint32_t hle_draw_overlay_upload(const uint32_t hdr[6], uint32_t *w, uint32_t *h);
 /* NV2A / Xbox D3D primitive types (1 points .. 10 polygon): the Vulkan
  * topology they are drawn with, the index count after conversion, and the
  * converted indices (in NULL: 0..n-1; rebased by -base). */

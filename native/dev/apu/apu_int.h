@@ -137,7 +137,7 @@ void apu_out_end(void);
 /* the bytes queued */
 int apu_out_queued(void);
 /* the most bytes one callback asked for, past the device's first fills */
-int apu_out_asked_max(void);
+int apu_out_takes(void);
 /* one EP frame in (the frame thread: the only producer; there is room) */
 void apu_out_push(const void *frame, int bytes);
 /* debug (XBASED_APU_STATS): callbacks, and those that came up short, since

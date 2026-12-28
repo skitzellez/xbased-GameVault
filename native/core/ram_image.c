@@ -2,18 +2,15 @@
  * xbased native core — the game's image in memory (ram_image.h).
  */
 #include "native/core/ram_image.h"
+#include "native/core/hostmem.h"
 #include "native/core/nc.h"
+#include "native/core/xdvdfs.h"
 
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#ifdef _WIN32
-#include <windows.h>
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#endif
 
 #define CHUNK (8u << 20)
 #define SPARE (2ull << 30)      /* free memory left after it: the emulator's own, the system's */
@@ -59,38 +56,6 @@ static double now_s(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-/* the physical memory free now (0: unknown) */
-static uint64_t free_memory(void)
-{
-#ifdef _WIN32
-    MEMORYSTATUSEX ms = {.dwLength = sizeof(ms)};
-    return GlobalMemoryStatusEx(&ms) ? (uint64_t)ms.ullAvailPhys : 0;
-#elif defined(__APPLE__)
-    /* macOS: the pages free, inactive or purgeable (what Activity Monitor
-     * counts as available, near enough) */
-    vm_statistics64_data_t s;
-    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&s, &n) != KERN_SUCCESS) {
-        return 0;
-    }
-    return ((uint64_t)s.free_count + s.inactive_count + s.purgeable_count) * (uint64_t)vm_page_size;
-#else
-    FILE *f = fopen("/proc/meminfo", "r");
-    if (!f) {
-        return 0;
-    }
-    char line[128];
-    unsigned long long kb = 0;
-    while (fgets(line, sizeof(line), f)) {
-        if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
-            break;
-        }
-    }
-    fclose(f);
-    return (uint64_t)kb << 10;
-#endif
-}
-
 /* The load's pieces, taken in turn by its threads. */
 typedef struct Piece {
     uint8_t *to;
@@ -110,6 +75,7 @@ typedef struct Load {
 static void *load_thread(void *arg)
 {
     Load *l = arg;
+    nc_disc_run_thread();
     void *own = l->src->begin ? l->src->begin(l->fd) : NULL;
     for (;;) {
         const size_t i = __atomic_fetch_add(&l->next, 1, __ATOMIC_RELAXED);
@@ -117,7 +83,12 @@ static void *load_thread(void *arg)
             break;
         }
         const Piece *p = &l->pieces[i];
-        if (!l->src->read(own, l->fd, p->to, p->len, p->off)) {
+        const bool ok = !nc_disc_over() && l->src->read(own, l->fd, p->to, p->len, p->off);
+        if (!ok && nc_disc_over()) {
+            __atomic_store_n(&l->failed, true, __ATOMIC_RELAXED);
+            break;
+        }
+        if (!ok) {
             nc_log("xbased-native", "disc: reading it into memory failed at +0x%llx: read from the disc",
                    (unsigned long long)p->off);
             __atomic_store_n(&l->failed, true, __ATOMIC_RELAXED);
@@ -141,7 +112,7 @@ void nc_ram_image_load(int fd, const NcRamPart *parts, size_t n, const NcRamSour
     for (size_t i = 0; i < n; i++) {
         total += parts[i].len;
     }
-    const uint64_t avail = free_memory();
+    const uint64_t avail = nc_host_memory(NULL);
     const bool room = total && avail > SPARE && total <= avail - SPARE && total <= (uint64_t)SIZE_MAX;
     uint8_t *data = room ? malloc((size_t)total) : NULL;
     Part *v = data ? malloc(n * sizeof(*v)) : NULL;

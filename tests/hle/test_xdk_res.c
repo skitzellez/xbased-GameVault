@@ -84,18 +84,27 @@ static void test_linear_custom_pitch(void)
     HT_EQ_U32(back.pitch, 4096);
     hle_res_subresource(&back, 0, 0, &pitch);
     HT_EQ_U32(pitch, 4096);
-    /* A header pitch below the row (2496 < 640 * 4) is rejected. */
-    HT_CHECK(!hle_res_from_header(0x01040001, 0x00011221,
-                                  639 | (479u << 12) | (38u << 24), &back));
-    d.pitch = 3000;                             /* not a multiple of 64 */
-    HT_CHECK(!hle_res_info(&d, &ri));
-    d.pitch = 2496;                             /* below the minimum */
-    HT_CHECK(!hle_res_info(&d, &ri));
-    d.pitch = 16448;                            /* past Size[31:24] */
-    HT_CHECK(!hle_res_info(&d, &ri));
+    /* The texture unit's register holds any number of bytes: Legacy of Kain:
+     * Defiance's logo, 652 texels with its rows one after another (#832) */
+    HleResDesc logo = { .kind = HLE_RK_TEXTURE, .fmt = HLE_XFMT_LIN_A8R8G8B8,
+                        .w = 652, .h = 170, .d = 1, .pitch = 2608 };
+    HT_CHECK(hle_res_info(&logo, &ri));
+    HT_EQ_U32(ri.pitch, 2608);
+    HT_EQ_U32(ri.bytes, 2608 * 170);
+    HT_EQ_U32(hle_res_subresource(&logo, 0, 0, &pitch), 0);
+    HT_EQ_U32(pitch, 2608);
+    /* rows closer than they are long: the last one whole */
+    d.pitch = 2496;
+    HT_CHECK(hle_res_info(&d, &ri));
+    HT_EQ_U32(ri.pitch, 2496);
+    HT_EQ_U32(ri.bytes, 2496 * 479 + 2560);
     d.pitch = 16384;
     HT_CHECK(hle_res_info(&d, &ri));
     HT_EQ_U32(ri.size >> HLE_SIZE_PITCH_SHIFT, 255);
+    /* more than the largest console's memory: none */
+    d.h = 4096;
+    d.pitch = 65472;
+    HT_CHECK(!hle_res_info(&d, &ri));
     /* Swizzled formats have no Size pitch: the field is ignored. */
     HleResDesc s = { .kind = HLE_RK_TEXTURE, .fmt = HLE_XFMT_A8R8G8B8,
                      .w = 256, .h = 256, .d = 1, .levels = 1, .pitch = 4096 };

@@ -178,6 +178,7 @@ static uint64_t g_tds_logged;           /* the TDs at the last health log (frame
 static bool g_hold_armed;               /* a reset since the stack last started */
 static uint64_t g_hold_until;           /* control reads NAK until then */
 static int g_early_mask = -1;           /* nc_dev_ohci_set_pads before it: the boot's */
+static bool g_waited;                   /* transfers waited for the guest to take the done queue */
 
 static uint64_t now_ns(void)
 {
@@ -274,6 +275,7 @@ static void soft_reset(Ohci *o)
     o->frame_number = 0;
     o->pstart = 0;
     o->lst = 0x628;
+    g_waited = false;
     update_irq(o);
 }
 
@@ -575,10 +577,22 @@ static void service_iso(Ohci *o, uint32_t ed_pa, uint32_t ed[4])
     wr_words(o, ed_pa + 8, &ed[2], 1);
 }
 
-/* Walk an ED list; returns whether any ED had TDs queued. */
-static bool service_list(Ohci *o, uint32_t head, bool periodic)
+/* The guest hasn't taken the last done queue yet, its interrupt pending. A
+ * console takes it within microseconds; the host can hold the guest a second
+ * (a shader being built). The transfers finished meanwhile would be off
+ * their EDs and in no queue the guest was given, and one it cancels then, on
+ * neither, its stack doesn't find: none finishes till it has it. */
+static bool done_untaken(const Ohci *o)
+{
+    return (o->intr & INT_MIE) && (o->intr_status & o->intr & INT_WDH);
+}
+
+/* Walk an ED list (iso: its isochronous EDs too); returns whether any ED had
+ * TDs queued. */
+static bool service_list(Ohci *o, uint32_t head, bool periodic, bool iso)
 {
     bool active = false;
+    const bool untaken = done_untaken(o);
     unsigned guard = 0;
     for (uint32_t pa = head & PTR_MASK; pa && guard < 256; guard++) {
         uint32_t ed[4];
@@ -587,7 +601,7 @@ static bool service_list(Ohci *o, uint32_t head, bool periodic)
         }
         if (!(ed[0] & ED_K) && (ed[0] & ED_F)) {
             /* isochronous: in the periodic list, with the controller's isochronous enable */
-            if (periodic && (o->ctl & CTL_IE) && !(ed[2] & ED_H) && (ed[2] & PTR_MASK) != (ed[1] & PTR_MASK)) {
+            if (periodic && iso && (o->ctl & CTL_IE) && !(ed[2] & ED_H) && (ed[2] & PTR_MASK) != (ed[1] & PTR_MASK)) {
                 active = true;
                 service_iso(o, pa, ed);
             }
@@ -596,6 +610,10 @@ static bool service_list(Ohci *o, uint32_t head, bool periodic)
             while (!(ed[2] & ED_H) && (ed[2] & PTR_MASK) != (ed[1] & PTR_MASK) && tds < 64) {
                 active = true;
                 tds++;
+                if (untaken) {
+                    g_waited = true;
+                    break;
+                }
                 if (!service_td(o, pa, ed)) {
                     break;
                 }
@@ -607,6 +625,39 @@ static bool service_list(Ohci *o, uint32_t head, bool periodic)
         pa = ed[3] & PTR_MASK;
     }
     return active;
+}
+
+/* The lists, then the done queue. iso: a frame's, its isochronous packets
+ * too. */
+static void serve(Ohci *o, uint8_t *hcca, bool iso)
+{
+    if ((o->ctl & CTL_PLE) && hcca) {
+        service_list(o, nc_rd32(hcca + 4 * (o->frame_number & 31)), true, iso);
+    }
+    if ((o->ctl & CTL_CLE) && (o->status & CS_CLF)) {
+        if (!service_list(o, o->ctrl_head, false, iso)) {
+            o->ctrl_cur = 0;
+            o->status &= ~CS_CLF;
+        }
+    }
+    if ((o->ctl & CTL_BLE) && (o->status & CS_BLF)) {
+        if (!service_list(o, o->bulk_head, false, iso)) {
+            o->bulk_cur = 0;
+            o->status &= ~CS_BLF;
+        }
+    }
+
+    /* The done queue goes out when its delay runs down and the last one was taken. */
+    if (o->done && o->done_count == 0 && !(o->intr_status & INT_WDH) && hcca) {
+        uint32_t head = o->done;
+        if (o->intr_status & o->intr & ~INT_WDH) {
+            head |= 1;
+        }
+        nc_wr32(hcca + 0x84, head);
+        o->done = 0;
+        o->done_count = 7;
+        o->intr_status |= INT_WDH;
+    }
 }
 
 static void frame(Ohci *o)
@@ -630,34 +681,7 @@ static void frame(Ohci *o)
         o->intr_status |= INT_FNO;
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-
-    if ((o->ctl & CTL_PLE) && hcca) {
-        service_list(o, nc_rd32(hcca + 4 * (o->frame_number & 31)), true);
-    }
-    if ((o->ctl & CTL_CLE) && (o->status & CS_CLF)) {
-        if (!service_list(o, o->ctrl_head, false)) {
-            o->ctrl_cur = 0;
-            o->status &= ~CS_CLF;
-        }
-    }
-    if ((o->ctl & CTL_BLE) && (o->status & CS_BLF)) {
-        if (!service_list(o, o->bulk_head, false)) {
-            o->bulk_cur = 0;
-            o->status &= ~CS_BLF;
-        }
-    }
-
-    /* The done queue goes out when its delay runs down and the last one was taken. */
-    if (o->done && o->done_count == 0 && !(o->intr_status & INT_WDH) && hcca) {
-        uint32_t head = o->done;
-        if (o->intr_status & o->intr & ~INT_WDH) {
-            head |= 1;
-        }
-        nc_wr32(hcca + 0x84, head);
-        o->done = 0;
-        o->done_count = 7;
-        o->intr_status |= INT_WDH;
-    }
+    serve(o, hcca, true);
     if (o->done_count != 7 && o->done_count != 0) {
         o->done_count--;
     }
@@ -776,6 +800,16 @@ static void ohci_write(void *opaque, uint32_t off, uint64_t value, unsigned size
         break;
     case 0x0C:
         o->intr_status &= ~v;
+        if (g_waited && !(o->intr_status & INT_WDH)) {
+            /* The transfers that waited for this, now and not with the next
+             * frame: the title's waits on them may have run out while it was
+             * held, and they end before its timeouts are looked at
+             * (nc_intr_first). */
+            g_waited = false;
+            if ((o->ctl & CTL_HCFS) == HCFS_OPERATIONAL) {
+                serve(o, phys(o, o->hcca, 256), false);
+            }
+        }
         update_irq(o);
         break;
     case 0x10:
@@ -994,6 +1028,7 @@ void nc_dev_ohci_end(void)
     g_hold_armed = false;
     g_hold_until = 0;
     g_early_mask = -1;
+    g_waited = false;
     g_tds_logged = 0;
     g_stop = false;
     pthread_mutex_unlock(&o->lock);
@@ -1063,6 +1098,7 @@ bool nc_usb_state_load(NcRd *r, unsigned v)
     uint32_t fresh_port[ROOT_PORTS];
     memcpy(fresh_port, o->port, sizeof(fresh_port));
     nc_rec_get(r, &nc_rec_Ohci, o, v);
+    g_waited = false;
     unsigned changes = 0;
     for (unsigned i = 0; i < ROOT_PORTS && !r->fail; i++) {
         NcUsbDev *hub = o->dev[i];

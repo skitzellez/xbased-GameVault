@@ -66,12 +66,18 @@ static const char k_fs[] =
 /* HLE_OP_ZWRITE: a colour surface's 32-bit words a.r.g.b as D24S8 depth << 8 |
  * stencil; the depth is the top 24 bits (k_fs_zw), the stencil the low byte
  * (k_fs_zws: one pass per bit, each writing that bit where it is set, after
- * the stencil is cleared: no shader stencil export needed) */
+ * the stencil is cleared: no shader stencil export needed). Each image has a
+ * scale of its own (surf_scale): map.y the colour's, map.z the depth's */
+#define ZW_PIXEL_GLSL                                                                              \
+    "  ivec2 p = (ivec2(gl_FragCoord.xy) * int(pc.map.y) + int(pc.map.y) / 2) / int(pc.map.z);\n"
+
 static const char k_fs_zw[] =
     "#version 450\n"
     "layout(set = 0, binding = 0) uniform sampler2D ct;\n"
+    "layout(push_constant) uniform P { uvec4 map; } pc;\n"
     "void main() {\n"
-    "  uvec4 b = uvec4(clamp(texelFetch(ct, ivec2(gl_FragCoord.xy), 0), 0.0, 1.0) * 255.0 + 0.5);\n"
+    ZW_PIXEL_GLSL
+    "  uvec4 b = uvec4(clamp(texelFetch(ct, p, 0), 0.0, 1.0) * 255.0 + 0.5);\n"
     "  float d = float(b.a << 16 | b.r << 8 | b.g);\n"
     HLE_D24_STEP_GLSL("d", "gl_FragDepth")   /* the word's step exactly (ff.h) */
     "}\n";
@@ -97,7 +103,8 @@ static const char k_fs_zws[] =
     "layout(set = 0, binding = 0) uniform sampler2D ct;\n"
     "layout(push_constant) uniform P { uvec4 map; } pc;\n"
     "void main() {\n"
-    "  uint s = uint(clamp(texelFetch(ct, ivec2(gl_FragCoord.xy), 0).b, 0.0, 1.0) * 255.0 + 0.5);\n"
+    ZW_PIXEL_GLSL
+    "  uint s = uint(clamp(texelFetch(ct, p, 0).b, 0.0, 1.0) * 255.0 + 0.5);\n"
     "  if (((s >> pc.map.x) & 1u) == 0u) discard;\n"
     "}\n";
 
@@ -120,13 +127,7 @@ static VkShaderModule module(HleShaderStage st, const char *src)
 {
     size_t n = 0;
     uint32_t *spv = hle_glsl_compile(st, src, &n);
-    if (!spv) {
-        return VK_NULL_HANDLE;
-    }
-    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                    .codeSize = n * 4, .pCode = spv };
-    VkShaderModule m = VK_NULL_HANDLE;
-    T.vkCreateShaderModule(g_hvk.dev, &ci, NULL, &m);
+    VkShaderModule m = hle_vk_module(spv, n);
     g_free(spv);
     return m;
 }
@@ -399,7 +400,10 @@ const char *hle_zwrite_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, H
     }
     T.vkUpdateDescriptorSets(g_hvk.dev, 2, w, 0, NULL);
     hle_surf_transition(cb, dst, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    uint32_t fw = MIN(src->w, dst->w), fh = MIN(src->h, dst->h);
+    /* the part of the memory both have */
+    const uint32_t ss = MAX(src->scale, 1u), ds = MAX(dst->scale, 1u);
+    uint32_t fw = MIN(src->w / ss, dst->w / ds) * ds, fh = MIN(src->h / ss, dst->h / ds) * ds;
+    uint32_t pc[4] = { 0, ss, ds, 0 };
     VkRenderingAttachmentInfo za = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dst->view,
         .imageLayout = dst->layout, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
@@ -418,15 +422,16 @@ const char *hle_zwrite_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, H
     T.vkCmdSetViewport(cb, 0, 1, &vp);
     T.vkCmdSetScissor(cb, 0, 1, &sc);
     T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_zr.pl, 0, 1, &set, 0, NULL);
+    T.vkCmdPushConstants(cb, g_zr.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), pc);
     if (!stencil_only) {                /* (the depth attachment loaded and stored as it is) */
         T.vkCmdDraw(cb, 3, 1, 0, 0);
     }
     if (stencil) {
         T.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pb);
         for (uint32_t bit = 0; bit < 8; bit++) {
-            const uint32_t pcv[4] = { bit, 0, 0, 0 };
+            pc[0] = bit;
             T.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 1u << bit);
-            T.vkCmdPushConstants(cb, g_zr.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pcv), pcv);
+            T.vkCmdPushConstants(cb, g_zr.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), pc);
             T.vkCmdDraw(cb, 3, 1, 0, 0);
         }
     }

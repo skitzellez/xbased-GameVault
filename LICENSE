@@ -59,6 +59,10 @@ above:
   1.0.29 (https://libusb.info), built into the executable, GNU Lesser General
   Public License version 2.1 or later (licenses/libusb.license.txt). The Xbox
   package has none of it.
+- Network folders are read through libsmb2
+  (https://github.com/sahlberg/libsmb2) on Linux, macOS and Android, built
+  into the executable, GNU Lesser General Public License version 2.1 or
+  later (licenses/libsmb2.license.txt). Windows and the Xbox have their own.
 - The Android app loads GPU drivers of the user's own through libadrenotools
   by Billy Laws (https://github.com/bylaws/libadrenotools), with its
   linkernsbypass, BSD 2-Clause (licenses/libadrenotools.license.txt), as

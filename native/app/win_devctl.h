@@ -15,6 +15,8 @@
  *   shot <path>                    a picture of the next refresh (BMP)
  *   act <action>                   win_auto.h's actions: buttons, sticks,
  *                                  save N, load N, menu, prof N, vpad ...
+ *                                  In the dashboard its buttons, "type
+ *                                  <text>" and "key <SDL's name>"
  *   pause | resume | step <frames> the emulation held, let go, or let go for
  *                                  that many frames (the back end's swaps)
  *   mem read <va> <len>            hex; "pread" by physical address

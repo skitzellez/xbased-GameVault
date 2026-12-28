@@ -30,9 +30,15 @@ static uint64_t g_tsc_base, g_ns_base, g_tsc_mult; /* ns = base + (tsc - base) *
 
 static uint64_t rdtsc_now(void)
 {
+#if defined(__aarch64__)
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
     unsigned lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     return (uint64_t)hi << 32 | lo;
+#endif
 }
 
 static uint64_t qpc_ns(void)
@@ -46,6 +52,21 @@ static uint64_t qpc_ns(void)
     return (uint64_t)((unsigned __int128)c.QuadPart * 1000000000u / (uint64_t)f.QuadPart);
 }
 
+#if defined(__aarch64__)
+/* The processor's generic timer: one count for every core, its rate told */
+static void clock_init(void)
+{
+    uint64_t hz;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    if (!hz) {
+        return;
+    }
+    g_tsc_mult = (uint64_t)(((unsigned __int128)1000000000u << 32) / hz);
+    g_ns_base = qpc_ns();
+    g_tsc_base = rdtsc_now();
+    g_tsc_ok = true;
+}
+#else
 /* The TSC is used when it is invariant (CPUID 8000_0007h EDX bit 8: the
  * same rate in every power state, on every core), its rate measured against
  * QPC over 50 ms. */
@@ -74,6 +95,7 @@ static void clock_init(void)
     g_ns_base = n1;
     g_tsc_ok = true;
 }
+#endif
 
 /* KUSER_SHARED_DATA's InterruptTime (100 ns, since boot), stepped at the
  * clock interrupt (1 ms with timeBeginPeriod(1)), as Linux's coarse clock
@@ -410,8 +432,8 @@ int nc_open(const char *path, int flags, ...)
     const DWORD disp = flags & O_CREAT ? (flags & O_EXCL ? CREATE_NEW : flags & O_TRUNC ? CREATE_ALWAYS : OPEN_ALWAYS)
                        : flags & O_TRUNC ? TRUNCATE_EXISTING
                                          : OPEN_EXISTING;
-    HANDLE h = CreateFileA(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, disp,
-                           FILE_ATTRIBUTE_NORMAL, NULL);
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_DELETE | (flags & NC_O_ALONE ? 0 : FILE_SHARE_WRITE);
+    HANDLE h = CreateFileA(path, access, share, NULL, disp, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD e = GetLastError();
         errno = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_INVALID_NAME ? ENOENT
@@ -609,7 +631,7 @@ int nc_file_info(const char *path, NcEntryInfo *info)
 {
     WIN32_FILE_ATTRIBUTE_DATA fa;
     if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) {
-        errno = ENOENT;
+        errno = GetLastError() == ERROR_FILE_NOT_FOUND ? ENOENT : ENOTDIR;
         return -1;
     }
     entry_info(info, fa.dwFileAttributes, fa.nFileSizeHigh, fa.nFileSizeLow, fa.ftCreationTime, fa.ftLastAccessTime,
@@ -659,24 +681,6 @@ int nc_dir_each(const char *dir, void (*fn)(void *ud, const char *name, const Nc
         }
     } while (FindNextFileA(h, &fd));
     FindClose(h);
-    return 0;
-}
-
-int nc_stat_ns(const char *path, uint64_t *mtime_ns, uint64_t *ctime_ns)
-{
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) {
-        errno = ENOENT;
-        return -1;
-    }
-    const uint64_t w = ((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32 | fa.ftLastWriteTime.dwLowDateTime);
-    const uint64_t ns = w >= 116444736000000000ull ? (w - 116444736000000000ull) * 100 : 0;
-    if (mtime_ns) {
-        *mtime_ns = ns;
-    }
-    if (ctime_ns) {
-        *ctime_ns = ns;
-    }
     return 0;
 }
 

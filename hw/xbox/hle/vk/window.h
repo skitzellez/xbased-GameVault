@@ -13,6 +13,7 @@ typedef struct HleWindow {
     void *hwnd;
     void *sdl_window;   /* Linux: the SDL window (SDL_Vulkan_CreateSurface) */
     volatile int32_t width, height;
+    volatile int32_t top;   /* rows of the window over those, left black (a Mac's camera) */
 } HleWindow;
 
 #endif

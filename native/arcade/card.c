@@ -12,6 +12,7 @@
 #include "native/arcade/card.h"
 #include "native/arcade/arcstate.h"
 #include "native/arcade/chihiro.h"
+#include "native/arcade/iccard.h"
 #include "native/core/nc.h"
 #include "native/kernel/kernel.h"
 
@@ -456,8 +457,14 @@ int nc_card_tx(uint8_t *out, int cap)
     return n;
 }
 
+/* The front end's: the game's reader, whichever it has */
+
 void nc_card_insert(void)
 {
+    if (nc_iccard_present()) {
+        nc_iccard_insert();
+        return;
+    }
     pthread_mutex_lock(&g_lock);
     if (g.pos == POS_NONE) {
         g.pos = POS_SLOT;
@@ -468,6 +475,10 @@ void nc_card_insert(void)
 
 void nc_card_remove(void)
 {
+    if (nc_iccard_present()) {
+        nc_iccard_remove();
+        return;
+    }
     pthread_mutex_lock(&g_lock);
     give_back();
     g.pos = POS_NONE;
@@ -477,6 +488,9 @@ void nc_card_remove(void)
 
 bool nc_card_present(void)
 {
+    if (nc_iccard_present()) {
+        return true;
+    }
     pthread_mutex_lock(&g_lock);
     const bool r = g.seen;
     pthread_mutex_unlock(&g_lock);
@@ -485,6 +499,9 @@ bool nc_card_present(void)
 
 bool nc_card_inside(void)
 {
+    if (nc_iccard_present()) {
+        return nc_iccard_inside();
+    }
     pthread_mutex_lock(&g_lock);
     const bool r = g.pos != POS_NONE;
     pthread_mutex_unlock(&g_lock);

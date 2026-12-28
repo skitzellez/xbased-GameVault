@@ -203,6 +203,7 @@ bool nc_apc_queue(NcKernel *k, NcThread *t, const NcApc *a)
         /* The wait ends with STATUS_USER_APC once the APCs ran (one in an
          * APC routine too: its chain goes on after). */
         t->state = NC_T_READY;
+        nc_ps_boost_spend(k, t, NC_WAIT_COST_NS);
         begin_ctx(k, t);
         k->resched = true;
     }

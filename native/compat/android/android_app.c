@@ -367,3 +367,9 @@ void uwp_exit(void)
     fflush(NULL);
     activity_call("exitApp");
 }
+
+bool uwp_restart(void)
+{
+    fflush(NULL);
+    return activity_call("restartApp");
+}

@@ -4,15 +4,19 @@ param(
     [string]$Version = ""
 )
 # xbased's Windows release: the executable, its fonts, mods and shader presets, the docs
-# and licenses, in dist\xbased-<version>-windows-x64 and its .zip (the
-# version: XBASED_VERSION in native/cmake/app_win.cmake unless given).
+# and licenses, in dist\xbased-<version>-windows-<x64 or arm64> and its .zip (the
+# version: XBASED_VERSION in native/cmake/app_win.cmake unless given; the
+# processor: the one the executable is for).
 $ErrorActionPreference = "Stop"
 $repo = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 if (-not $Version) {
     $m = Select-String -Path (Join-Path $repo "native\cmake\app_win.cmake") -Pattern 'set\(XBASED_VERSION ([0-9.]+)\)'
     $Version = $m.Matches[0].Groups[1].Value
 }
-$name = "xbased-$Version-windows-x64"
+$pe = [IO.File]::ReadAllBytes((Join-Path (Resolve-Path $Build) "xbased.exe"))
+$machine = [BitConverter]::ToUInt16($pe, [BitConverter]::ToInt32($pe, 0x3C) + 4)
+$arch = switch ($machine) { 0x8664 { "x64" } 0xAA64 { "arm64" } default { throw "xbased.exe is for no known processor" } }
+$name = "xbased-$Version-windows-$arch"
 $dst = Join-Path $Out $name
 if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
 New-Item -ItemType Directory -Force $dst | Out-Null

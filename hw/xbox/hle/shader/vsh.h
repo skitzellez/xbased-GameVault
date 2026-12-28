@@ -22,6 +22,18 @@
 #define HLE_VSH_CONSTANTS 192
 #define HLE_VSH_CUR_REGS  16    /* current attribute values after the constants */
 
+/* ARL floors, but an index a program computes as a whole number (a bone's,
+ * from a byte attribute times 765: i / 255 * 765) can land a rounding error
+ * below it here where the NV2A lands on it: floored, the vertex took the
+ * bone's previous matrix row, and Azurik's model threw a few of its vertices
+ * into the ground. So a little is added first: twice what a byte converted
+ * two units of the last place short leaves at an index's size, and no more,
+ * as a fraction can be meant. Ed, Edd n Eddy takes a vertex's outline width
+ * from a table of 16 by its x's fraction: with 1/1024 the vertices at x =
+ * -0.000055 and -0.000017 (a nose, a chin) read past the table's end and
+ * stuck out as black pieces (#916). */
+#define HLE_ARL_OVER      "1.0 / 16384.0"
+
 typedef struct HleVshKey {
     uint32_t in_mask;           /* vertex attribute registers bound (bit per vN); bits
                                    16-31: of those, "3W" arrays (size 7, D3D's

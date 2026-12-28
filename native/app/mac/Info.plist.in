@@ -34,8 +34,12 @@
 	<true/>
 	<key>NSAppSleepDisabled</key>
 	<true/>
+	<key>NSPrefersDisplaySafeAreaCompatibilityMode</key>
+	<false/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>The Xbox Communicator uses the microphone while a game that supports it is running.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>For the games in network folders, and for System Link with the consoles on your network.</string>
 	<key>GCSupportsControllerUserInteraction</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>

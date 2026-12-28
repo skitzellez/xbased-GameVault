@@ -1,0 +1,20 @@
+section PORT
+record NcPortCount
+  ports U32 x1 since 1
+  files U32 x1 since 1
+  waits U32 x1 since 1
+record NcPortAt
+  object U32 x1 since 1
+  packets U32 x1 since 1
+record NcPortPacket
+  key U32 x1 since 1
+  ctx U32 x1 since 1
+  status U32 x1 since 1
+  info U32 x1 since 1
+record NcPortFile
+  slot U32 x1 since 1
+  object U32 x1 since 1
+  key U32 x1 since 1
+record NcPortWait
+  thread U32 x1 since 1
+  out U32 x3 since 1

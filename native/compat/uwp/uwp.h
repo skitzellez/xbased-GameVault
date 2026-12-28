@@ -38,6 +38,11 @@ void uwp_app_started(void);
 int uwp_next_run(const char *argv0, char ***argv);
 /* the app closes (CoreApplication's Exit; Android: the activity finished) */
 void uwp_exit(void);
+/* The app closes and the system starts it again (CoreApplication's
+ * RequestRestartAsync; Android: the activity asked for anew, the process
+ * then left to its caller to end). False: it can't be, the app goes on. The
+ * window's thread. */
+bool uwp_restart(void);
 #endif
 
 #ifdef XBASED_UWP
@@ -45,6 +50,12 @@ void uwp_exit(void);
  * AppMemoryUsageLimit): 1 GB with Dev Home's App type, 5 GB with Game; 0
  * unknown. Once the app runs (uwp_app_started). */
 unsigned long long uwp_mem_limit(void);
+/* What it uses of it now (AppMemoryUsage); 0 unknown. */
+unsigned long long uwp_mem_usage(void);
+/* A message over the app from a thread that isn't the window's (SDL's box
+ * pumps the window's events, which on another thread is a crash inside
+ * SDL), till it's closed or max_s seconds went by. */
+void uwp_message(const char *title, const char *msg, int max_s);
 /* the console user's languages, first the preferred, as tags ("es-ES"):
  * how many went in tags (up to max) */
 int uwp_user_languages(char tags[][16], int max);

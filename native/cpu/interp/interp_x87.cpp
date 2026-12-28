@@ -744,9 +744,13 @@ static bool fcmov(NcFrame *f, const Op *o)
     return true;
 }
 
+/* FFREE, and FFREEP (F_POP), that pops after it */
 static bool ffree(NcFrame *f, const Op *o)
 {
     f->ftw &= (uint8_t)~(1u << phys(f, o->a.reg));
+    if (o->imm & F_POP) {
+        pop(f);
+    }
     return true;
 }
 
@@ -1175,9 +1179,10 @@ bool decode_x87(const ZydisDecodedInstruction &in, const ZydisDecodedOperand *op
         op.aux = fcmov_cond(in.mnemonic);
         op.b = st_reg(nst ? sti[nst - 1] : 1);
         return true;
-    case ZYDIS_MNEMONIC_FFREE:
+    case ZYDIS_MNEMONIC_FFREE: case ZYDIS_MNEMONIC_FFREEP:
         op.fn = ffree;
         op.a = st_reg(nst ? sti[0] : 0);
+        op.imm = in.mnemonic == ZYDIS_MNEMONIC_FFREEP ? F_POP : 0;
         return true;
     case ZYDIS_MNEMONIC_FINCSTP: op.fn = fstp_move; op.aux = 1; return true;
     case ZYDIS_MNEMONIC_FDECSTP: op.fn = fstp_move; op.aux = 0; return true;
@@ -1197,6 +1202,8 @@ bool decode_x87(const ZydisDecodedInstruction &in, const ZydisDecodedOperand *op
     case ZYDIS_MNEMONIC_FBLD: op.fn = fbld; return mem && opnd(*mem, op.b);
     case ZYDIS_MNEMONIC_FBSTP: return memop(fbstp);
     case ZYDIS_MNEMONIC_FNOP: case ZYDIS_MNEMONIC_FWAIT:
+    /* the 8087's and the 287's own, nothing since */
+    case ZYDIS_MNEMONIC_FENI8087_NOP: case ZYDIS_MNEMONIC_FDISI8087_NOP: case ZYDIS_MNEMONIC_FSETPM287_NOP:
         op.fn = fnop;
         return true;
     default:

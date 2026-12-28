@@ -21,6 +21,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include "native/net/share.h"
+
 #ifndef O_BINARY
 #define O_BINARY 0
 #endif

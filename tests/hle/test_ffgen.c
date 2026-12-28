@@ -43,7 +43,7 @@ static void test_plain(void)
 /* no descriptor indexing: the bindless arrays as the draw set's places */
 static void test_fixed_slots(void)
 {
-    HleFfPsKey pk = { .two_d = 1 };     /* (with a texture's read in its text) */
+    HleFfPsKey pk = { 0 };
     size_t n = hle_ff_ps_glsl(&pk, buf, sizeof(buf));
     HT_CHECK(n > 0 && strstr(buf, "nonuniformEXT(") != NULL);
     size_t m = hle_glsl_fixed_slots(buf, sizeof(buf));
@@ -77,7 +77,7 @@ static void test_lod_bias(void)
     char s[64] = "uniform sampler uSmp[5];\n";         /* no room: 0, the text as it was */
     HT_EQ_INT(hle_glsl_lod_bias(s, sizeof(s)), 0);
     HT_EQ_STR(s, "uniform sampler uSmp[5];\n");
-    HleFfPsKey pk = { .two_d = 1 };
+    HleFfPsKey pk = { 0 };
     HT_CHECK(hle_ff_ps_glsl(&pk, buf, sizeof(buf)) > 0 && hle_glsl_fixed_slots(buf, sizeof(buf)) > 0);
     HT_CHECK(hle_glsl_lod_bias(buf, sizeof(buf)) == strlen(buf));
     HT_CHECK(strstr(buf, "uSmp[((si)) & 7u]") != NULL);
@@ -95,6 +95,34 @@ static void test_fog(void)
     dump("fog", "frag");
 }
 
+/* a fade in a 16-bit target in two passes (HLE_FADE_GLSL): the text, and
+ * what a GPU that rounds to the nearest step leaves of each pixel by each
+ * constant: the console's sum, cut (Burnout 3's trail, #637) */
+static void test_fade(void)
+{
+    static const char *const k_names[4] = { "fade5", "fade6", "fade7", "fade8" };
+    for (unsigned i = 0; i < 4; i++) {
+        HleFfPsKey pk = { .sblend = (uint8_t)(5 + i) };
+        HT_CHECK(hle_ff_ps_glsl(&pk, buf, sizeof(buf)) > 0);
+        HT_CHECK(strstr(buf, "oColor = vec4((0.5 - n / 512.0) / (n - 1.0), 0.0);") != NULL);
+        dump(k_names[i], "frag");
+    }
+    unsigned bad = 0, stuck = 0;
+    for (unsigned nb = 5; nb <= 6; nb++) {
+        const float n = (float)(1u << nb), less = (0.5f - n / 512.0f) / (n - 1.0f);
+        for (unsigned k = 0; k < 256; k++) {
+            for (unsigned d = 0; d < 1u << nb; d++) {
+                const float v = (float)d / (n - 1.0f) * ((float)k / 255.0f) - less;
+                const unsigned out = v <= 0.0f ? 0 : (unsigned)(v * (n - 1.0f) + 0.5f);
+                bad += out != (unsigned)((double)d * k / 255.0 + 0.5 * (1u << nb) / 256.0);
+                stuck += k < 0xD0 && d && out == d;
+            }
+        }
+    }
+    HT_EQ_INT(bad, 0);
+    HT_EQ_INT(stuck, 0);
+}
+
 /* a buffer too small fails instead of truncating */
 static void test_overflow(void)
 {
@@ -109,6 +137,7 @@ int main(void)
     HT_RUN(test_fixed_slots);
     HT_RUN(test_lod_bias);
     HT_RUN(test_fog);
+    HT_RUN(test_fade);
     HT_RUN(test_overflow);
     HT_DONE();
 }

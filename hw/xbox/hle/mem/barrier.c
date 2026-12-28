@@ -28,8 +28,8 @@ static void (*g_stale_fill)(uint32_t pa, uint32_t len);
 static uint32_t *g_cspan;
 static void (*g_catch_up)(void);
 static bool g_synced;               /* hle_barrier_set_synced (atomic) */
-static uint32_t g_synced_n;         /* the copies left unarmed for it (atomic) */
 static uint8_t *g_hot;              /* per page: hot beside guards (hle_mem_stale_neighbour; stale lock) */
+static uint8_t *g_inner;            /* per page: hle_mem_inner (atomic) */
 static uint16_t *g_nbr_n;           /* ... per page: accesses served since g_nbr_t (ms; stale lock) */
 static uint32_t *g_nbr_t;
 
@@ -81,6 +81,7 @@ void hle_barrier_init(uint64_t ram_size, uint64_t reserve)
     g_contended = g_new0(uint32_t, (ram_size >> 12) / 32 + 1);
     g_cspan = g_new0(uint32_t, ram_size >> 12);
     g_hot = g_new0(uint8_t, ram_size >> 12);
+    g_inner = g_new0(uint8_t, ram_size >> 12);
     g_wseq = g_new0(uint32_t, ram_size >> 12);
     g_bseq = g_new0(uint32_t, (ram_size >> (12 + WBLOCK_SHIFT)) + 1);
     g_nbr_n = g_new0(uint16_t, ram_size >> 12);
@@ -115,15 +116,9 @@ void hle_barrier_set_synced(bool on)
     __atomic_store_n(&g_synced, on, __ATOMIC_RELEASE);
 }
 
-uint32_t hle_barrier_synced_copies(void)
-{
-    return __atomic_load_n(&g_synced_n, __ATOMIC_RELAXED);
-}
-
 void hle_barrier_arm_copied(uint32_t pa, uint32_t len)
 {
     if (__atomic_load_n(&g_synced, __ATOMIC_ACQUIRE)) {
-        __atomic_fetch_add(&g_synced_n, 1, __ATOMIC_RELAXED);
         return;
     }
     if (!g_cspan || !__atomic_load_n(&g_catch_up, __ATOMIC_ACQUIRE) || !len ||
@@ -173,19 +168,23 @@ void hle_mem_mark_landed(uint32_t pa, uint32_t len)
     hle_host_mem_landed(hle_ram_addr_base() + pa, len);
 }
 
-uint64_t hle_mem_wseq_sum(uint32_t pa, uint32_t len, uint32_t *first, uint32_t *last)
+uint64_t hle_mem_wseq_sum(uint32_t pa, uint32_t len, uint32_t *first, uint32_t *last, uint32_t *each)
 {
     uint64_t s = 0;
     *first = *last = 0;
-    if (!g_wseq || !len || (uint64_t)pa + len > g_ram) {
+    if (!len) {
         return 0;
     }
     const uint32_t p0 = pa >> 12, p1 = (pa + len - 1) >> 12;
-    for (uint32_t p = p0; p <= p1; p++) {
-        const uint32_t w = __atomic_load_n(&g_wseq[p], __ATOMIC_ACQUIRE);
+    const bool counted = g_wseq && (uint64_t)pa + len <= g_ram;
+    for (uint32_t p = p0; (counted || each) && p <= p1; p++) {
+        const uint32_t w = counted ? __atomic_load_n(&g_wseq[p], __ATOMIC_ACQUIRE) : 0;
         s += w;
         *first = p == p0 ? w : *first;
         *last = w;
+        if (each) {
+            each[p - p0] = w;
+        }
     }
     return s;
 }
@@ -222,13 +221,14 @@ static void stale_unlock(void)
  * dear (Forza, 1.2 MB a range); given back at each swap, the
  * frames' were ~0.4 ms of every swap. Kept, a double-buffered title's two
  * frame buffers are protected after its first two swaps and no swap changes
- * any; a store into one no longer on screen just gives its access back (no
- * copy: a back buffer's memory as before, Bink movies drawn into it on the
- * CPU), so a title that does that pays a fault and one change a frame. A
- * read of one gets its image first, as the frame on screen's does.
+ * any. The guest's first access to one gets its image into its memory first,
+ * on screen or not any more: the console's back buffer holds the frame shown
+ * before it, and what the GPU drew there since. A title that writes its
+ * frames there on the CPU (Bink movies) pays a fault and one change a frame:
+ * the fill finds nothing of the GPU's to copy.
  * hle_barrier_guard's ranges share the table, each with its fill. */
 #define STALE_RANGES 4
-#define GUARD_RANGES 128
+#define GUARD_RANGES 512                        /* (as many as the targets: pb/pbdraw.c MAX_OBJS, MAX_SMALL_OBJS) */
 static struct {
     uint32_t pa, len;
     bool guard;                                 /* a target's (hle_barrier_guard); else a frame's */
@@ -547,8 +547,24 @@ void hle_barrier_freed(uint32_t pa, uint32_t len)
     for (uint32_t p = pa >> 12, last = (pa + len - 1) >> 12; p <= last; p++) {
         g_hot[p] = 0;
         g_nbr_n[p] = 0;
+        __atomic_store_n(&g_inner[p], 0, __ATOMIC_RELAXED);
     }
     stale_unlock();
+}
+
+void hle_mem_inner(uint32_t pa, uint32_t len, bool on)
+{
+    if (!g_inner || !len || (uint64_t)pa + len > g_ram) {
+        return;
+    }
+    for (uint32_t p = (pa >> 12) + 1, last = (pa + len - 1) >> 12; p < last; p++) {
+        __atomic_store_n(&g_inner[p], on, __ATOMIC_RELAXED);
+    }
+}
+
+bool hle_mem_inner_page(uint32_t pa)
+{
+    return g_inner && (uint64_t)pa < g_ram && __atomic_load_n(&g_inner[pa >> 12], __ATOMIC_RELAXED);
 }
 
 void hle_barrier_guard_stats(uint64_t *neighbours, uint64_t *hot)
@@ -887,18 +903,14 @@ void hle_mem_stale_access_rw(uint32_t pa, bool write)
         return;
     }
     na_drop((unsigned)i);
-    const uint64_t st = __atomic_load_n(&g_stale, __ATOMIC_ACQUIRE);
-    const bool shown = st == ((uint64_t)lo << 32 | len);
-    if (!shown && write) {
-        stale_unlock();                     /* a store into a frame no longer on screen: its access back only */
-        return;
-    }
-    /* A read of one no longer on screen gets its image as well: the console's
-     * back buffer holds the frame shown before it. Splinter Cell Double
-     * Agent copies its back buffer into a texture as a mission starts and
-     * persists it for the mission's loading screen; from the memory the GPU
-     * never wrote, that screen was an older frame, or garbage after a boot. */
-    if (shown) {
+    /* A frame no longer on screen as well: the console's back buffer holds the
+     * frame shown before it. Splinter Cell Double Agent copies it into a
+     * texture as a mission starts and persists it for the mission's loading
+     * screen; from the memory the GPU never wrote, that screen was an older
+     * frame, or garbage after a boot. Written there, over that memory, a
+     * loading bar or a line of text came up on a strip of an older picture
+     * (#529, #620, #705). */
+    if (__atomic_load_n(&g_stale, __ATOMIC_ACQUIRE) == ((uint64_t)lo << 32 | len)) {
         __atomic_store_n(&g_stale, 0, __ATOMIC_RELEASE);
     }
     stale_unlock();
@@ -1052,12 +1064,13 @@ void hle_barrier_end(void)
     g_free(g_contended);
     g_free(g_cspan);
     g_free(g_hot);
+    g_free(g_inner);
     g_free(g_wseq);
     g_free(g_bseq);
     g_free(g_nbr_n);
     g_free(g_nbr_t);
     g_contended = g_cspan = g_wseq = g_bseq = g_nbr_t = NULL;
-    g_hot = NULL;
+    g_hot = g_inner = NULL;
     g_nbr_n = NULL;
     g_ram = g_ram_cap = 0;
     __atomic_store_n(&g_flush, NULL, __ATOMIC_RELEASE);

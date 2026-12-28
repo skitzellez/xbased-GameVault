@@ -1,13 +1,16 @@
 /*
  * xbased native core — a host fault's signal frame on aarch64, the same view
- * on Linux (Android too) and macOS: the general registers, sp, pc and pstate
- * (NcA64Mc), the FP/SIMD registers and a data abort's syndrome.
+ * on Linux (Android too), macOS and Windows: the general registers, sp and pc
+ * (NcA64Mc), pstate, the FP/SIMD registers and a data abort's syndrome.
  *
  * Linux puts the general registers in sigcontext from regs on, and the
  * FP/SIMD ones in records behind them (fpsimd_context, esr_context). macOS
  * has them in the mcontext the ucontext points to: arm_thread_state64 (x29
  * and x30 as fp and lr, a 32-bit cpsr and its padding where Linux has
- * pstate), arm_neon_state64 and arm_exception_state64.
+ * pstate), arm_neon_state64 and arm_exception_state64. Windows' is the
+ * exception's CONTEXT: the CPSR before the general registers, the FP/SIMD
+ * ones after pc, no syndrome (the exception's record says a store:
+ * fault_win.c).
  *
  * Copyright (C) 2026 Daniel Martin <dmanlfc@gmail.com>
  * SPDX-License-Identifier: GPL-3.0-or-later
@@ -19,6 +22,8 @@
 #include <stdint.h>
 #if defined(__APPLE__)
 #include <sys/ucontext.h>
+#elif defined(_WIN32)
+#include <ucontext.h>
 #else
 #include <ucontext.h>
 #include <asm/sigcontext.h>
@@ -30,10 +35,47 @@
 #define NC_A64_ASSERT _Static_assert
 #endif
 
-/* x0..x30, sp, pc, pstate as both systems lay them out */
+/* x0..x30, sp, pc as every system lays them out, pstate behind them on Linux
+ * and macOS (nc_a64_pstate) */
 typedef struct {
-    unsigned long long regs[31], sp, pc, pstate;
+    unsigned long long regs[31], sp, pc;
+#ifndef _WIN32
+    unsigned long long pstate;
+#endif
 } NcA64Mc;
+
+#if defined(_WIN32)
+/* Windows' CONTEXT for ARM64, without <windows.h> (fault_win.c checks it) */
+typedef struct {
+    uint32_t flags, cpsr;
+    NcA64Mc mc;
+    __uint128_t v[32];
+    uint32_t fpcr, fpsr;
+} NcA64WinContext;
+
+static inline NcA64Mc *nc_a64_mc(const void *uc)
+{
+    return (NcA64Mc *)&((const NcA64WinContext *)uc)->mc;
+}
+
+static inline uint64_t nc_a64_pstate(const void *uc)
+{
+    return ((const NcA64WinContext *)uc)->cpsr;
+}
+
+/* v0..v31 */
+static inline __uint128_t *nc_a64_vregs(const void *uc)
+{
+    return (__uint128_t *)((const NcA64WinContext *)uc)->v;
+}
+#else
+static inline NcA64Mc *nc_a64_mc(const void *uc);
+
+static inline uint64_t nc_a64_pstate(const void *uc)
+{
+    return nc_a64_mc(uc)->pstate;
+}
+#endif
 
 #if defined(__APPLE__)
 NC_A64_ASSERT(offsetof(_STRUCT_ARM_THREAD_STATE64, __fp) == 29 * 8 && offsetof(_STRUCT_ARM_THREAD_STATE64, __lr) == 30 * 8 &&
@@ -58,7 +100,7 @@ static inline uint64_t nc_a64_esr(const void *uc)
 {
     return ((const ucontext_t *)uc)->uc_mcontext->__es.__esr;
 }
-#else
+#elif !defined(_WIN32)
 NC_A64_ASSERT(offsetof(struct sigcontext, sp) - offsetof(struct sigcontext, regs) == offsetof(NcA64Mc, sp) &&
                    offsetof(struct sigcontext, pc) - offsetof(struct sigcontext, regs) == offsetof(NcA64Mc, pc) &&
                    offsetof(struct sigcontext, pstate) - offsetof(struct sigcontext, regs) == offsetof(NcA64Mc, pstate),

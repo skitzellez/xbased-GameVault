@@ -16,10 +16,16 @@ void hle_pcache_init(void);
 /* A run's title: its pipeline cache, loaded from disk (empty if none or
  * rejected), and its SPIR-V pack. */
 void hle_pcache_title(void);
-/* The run's end (nothing builds any more): the title's cache written, it
- * and the title's pack let go of (VK_NULL_HANDLE till the next title). */
+/* The run's end (nothing builds any more): the title's cache on its way to
+ * the disk (not waited for), it and the title's pack let go of
+ * (VK_NULL_HANDLE till the next title). */
 void hle_pcache_title_end(void);
 VkPipelineCache hle_pcache_get(void);
+/* n builds of the run ending go on past it (their results let go of as they
+ * end, each with hle_pcache_orphan_done): its cache stays till the last.
+ * Before hle_pcache_title_end; any thread. */
+void hle_pcache_orphans(unsigned n);
+void hle_pcache_orphan_done(void);
 /* The interpreters' own caches (vk/draw.c g_ub), the process's, the same for
  * every title: their pipelines and SPIR-V in files of their own, named by
  * their texts (key); another version's files are removed. */
@@ -33,8 +39,11 @@ void hle_pcache_own_save(void);
 void hle_pcache_compiled(void);
 /* Writes the pipeline cache when pipelines were compiled since the last
  * write, at most once a minute unless forced. Back-end thread; forced, any
- * thread (the process about to end). */
+ * thread (the process about to end). The disk's part is a worker's. */
 void hle_pcache_save(bool force);
+/* The worker's writes on the disk, ms at most (the process about to end);
+ * false: not all. Any thread. */
+bool hle_pcache_writes_wait(int ms);
 
 /* SPIR-V for src (g_malloc'd, *nwords): from the disk cache, else compiled
  * with glslang and stored. NULL if it does not compile. */

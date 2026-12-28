@@ -18,6 +18,8 @@
 #include <strings.h>
 #include <unistd.h>
 
+#include "native/net/share.h"
+
 static char g_manifest[512];
 static NcVm *g_vm;
 static NcCpu *g_cpu;

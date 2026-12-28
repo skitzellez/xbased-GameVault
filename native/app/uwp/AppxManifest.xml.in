@@ -56,6 +56,9 @@
     <uap:Capability Name="removableStorage" />
     <rescap:Capability Name="broadFileSystemAccess" />
     <rescap:Capability Name="expandedResources" />
+    <!-- shared folders of the network (\\server\folder): a console in Developer
+         Mode refuses every such path to an app without this -->
+    <rescap:Capability Name="developmentModeNetwork" />
     <DeviceCapability Name="microphone" />
   </Capabilities>
   <!-- Game Vault: the games it copied from the network or unpacked live in its publisher folder "games", which this

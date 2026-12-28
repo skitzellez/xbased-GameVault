@@ -21,4 +21,8 @@ bool sc_make(const char *name, const char *game, const char *icon_png, const cha
  * as the dashboard starts. Nothing elsewhere. */
 void sc_repair(void);
 
+/* A game's title as a file's name: none of the characters Windows or the
+ * desktop refuse, a subtitle's ": " a " - ". none: its name when nothing is left. */
+void sc_file_name(const char *title, const char *none, char *out, size_t n);
+
 #endif

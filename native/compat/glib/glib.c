@@ -212,6 +212,7 @@ gboolean g_file_get_contents(const gchar *path, gchar **contents, gsize *length,
     return TRUE;
 }
 
+#define SET_PIECE ((size_t)256 << 10)
 gboolean g_file_set_contents(const gchar *path, const gchar *contents, gssize length, GError **error)
 {
     if (length < 0) {
@@ -219,7 +220,13 @@ gboolean g_file_set_contents(const gchar *path, const gchar *contents, gssize le
     }
     char *tmp = g_strdup_printf("%s.tmp%d", path, (int)getpid());
     FILE *f = fopen(tmp, "wb");
-    bool ok = f && fwrite(contents, 1, (size_t)length, f) == (size_t)length;
+    bool ok = f != NULL;
+    /* in pieces: the Xbox has held one write of 14 MB for minutes while
+     * the small ones went through (hw/xbox/hle/vk/pcache.c) */
+    for (size_t at = 0, n; ok && at < (size_t)length; at += n) {
+        n = (size_t)length - at < SET_PIECE ? (size_t)length - at : SET_PIECE;
+        ok = fwrite(contents + at, 1, n, f) == n;
+    }
     if (f) {
         ok = fclose(f) == 0 && ok;
     }

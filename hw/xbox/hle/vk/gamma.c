@@ -4,7 +4,8 @@
  * and maps each channel through the ramp (the NV2A DAC does this at
  * scanout). Identity ramps keep the blit (back.c). And the video overlay's
  * colour key: the overlay over the display image only where the frame's
- * pixel is the key (hle_overlay_key_pass).
+ * pixel is the key (hle_overlay_key_pass). And a 2D blit mixed with its
+ * destination (hle_mix_pass).
  */
 #include "hw/xbox/hle/base.h"
 #include "hw/xbox/hle/hle.h"
@@ -66,20 +67,15 @@ static VkShaderModule module(HleShaderStage st, const char *src)
 {
     size_t n = 0;
     uint32_t *spv = hle_glsl_compile(st, src, &n);
-    if (!spv) {
-        return VK_NULL_HANDLE;
-    }
-    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                    .codeSize = n * 4, .pCode = spv };
-    VkShaderModule m = VK_NULL_HANDLE;
-    T.vkCreateShaderModule(g_hvk.dev, &ci, NULL, &m);
+    VkShaderModule m = hle_vk_module(spv, n);
     g_free(spv);
     return m;
 }
 
-/* A fullscreen pass's pipeline (the display's RGBA8 images): k_vs, fragment
- * shader fs, layout pl */
-static VkPipeline make_pipe(VkPipelineLayout pl, const char *fs)
+/* A fullscreen pass's pipeline (images of format cf): k_vs, fragment shader
+ * fs, layout pl; mix: blended by the shader's alpha, the source's own taken
+ * as whole */
+static VkPipeline make_pipe(VkPipelineLayout pl, const char *fs, VkFormat cf, bool mix)
 {
     VkPipeline pipe = VK_NULL_HANDLE;
     VkShaderModule vm = module(HLE_SHADER_VERTEX, k_vs), fm = module(HLE_SHADER_FRAGMENT, fs);
@@ -105,7 +101,12 @@ static VkPipeline make_pipe(VkPipelineLayout pl, const char *fs)
         VkPipelineMultisampleStateCreateInfo ms = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
             .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
-        VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xF };
+        VkPipelineColorBlendAttachmentState cba = {
+            .blendEnable = mix, .colorBlendOp = VK_BLEND_OP_ADD, .alphaBlendOp = VK_BLEND_OP_ADD,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, .colorWriteMask = 0xF };
         VkPipelineColorBlendStateCreateInfo cb = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
             .attachmentCount = 1, .pAttachments = &cba };
@@ -113,7 +114,6 @@ static VkPipeline make_pipe(VkPipelineLayout pl, const char *fs)
         VkPipelineDynamicStateCreateInfo dy = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
             .dynamicStateCount = 2, .pDynamicStates = dyn };
-        VkFormat cf = VK_FORMAT_R8G8B8A8_UNORM;
         VkPipelineRenderingCreateInfo ri = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
             .colorAttachmentCount = 1, .pColorAttachmentFormats = &cf };
@@ -195,7 +195,7 @@ static bool init(void)
     if (T.vkAllocateDescriptorSets(g_hvk.dev, &dai, g_gm.set) != VK_SUCCESS) {
         return false;
     }
-    g_gm.pipe = make_pipe(g_gm.pl, k_fs);
+    g_gm.pipe = make_pipe(g_gm.pl, k_fs, VK_FORMAT_R8G8B8A8_UNORM, false);
     if (!g_gm.pipe) {
         hle_log("xbased-hle-back", "gamma: pipeline failed (ramps not applied)");
         return false;
@@ -358,7 +358,7 @@ static bool key_init(void)
                                         .descriptorPool = g_ok.pool,
                                         .descriptorSetCount = GM_SLOTS, .pSetLayouts = ls };
     if (T.vkAllocateDescriptorSets(g_hvk.dev, &dai, g_ok.set) != VK_SUCCESS ||
-        !(g_ok.pipe = make_pipe(g_ok.pl, k_key_fs))) {
+        !(g_ok.pipe = make_pipe(g_ok.pl, k_key_fs, VK_FORMAT_R8G8B8A8_UNORM, false))) {
         hle_log("xbased-hle-back", "overlay: colour key pipeline failed (drawn over the whole frame)");
         return false;
     }
@@ -422,4 +422,135 @@ bool hle_overlay_key_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *frame, u
     hle_img_barrier(cb, dst, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     return true;
+}
+
+/* ---- a 2D blit mixed with its destination ----
+ * Pixel px of the destination reads the source's texel at (px - d) * k + s
+ * (k: source pixels per destination pixel, their scales), blended by beta,
+ * times the texel's alpha when it counts. */
+#define MX_SETS 16                      /* passes in one command buffer */
+#define MX_PIPES 4                      /* the targets' formats: two or three */
+
+static const char k_mix_fs[] =
+    "#version 450\n"
+    "layout(set = 0, binding = 0) uniform sampler2D src;\n"
+    "layout(push_constant) uniform K { vec4 at; vec4 b; } k;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() {\n"
+    "  vec4 c = texelFetch(src, ivec2((gl_FragCoord.xy - k.at.xy) * k.b.z + k.at.zw), 0);\n"
+    "  o = vec4(c.rgb, k.b.x * mix(1.0, c.a, k.b.y));\n"
+    "}\n";
+
+static struct {
+    bool ready, failed;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout pl;
+    VkDescriptorPool pool;
+    VkDescriptorSet set[GM_SLOTS][MX_SETS];
+    uint32_t gen[GM_SLOTS], used[GM_SLOTS];     /* the recording each slot's sets are used in, how many */
+    struct {
+        VkFormat fmt;
+        VkPipeline pipe;
+    } pipe[MX_PIPES];
+    unsigned npipes;
+} g_mx;
+
+static bool mix_init(void)
+{
+    if (g_mx.ready || g_mx.failed) {
+        return g_mx.ready;
+    }
+    g_mx.failed = true;
+    if (!init()) {                      /* its sampler */
+        return false;
+    }
+    VkDescriptorSetLayoutBinding b = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT };
+    VkDescriptorSetLayoutCreateInfo dci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b };
+    VkPushConstantRange pr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 2 * 16 };
+    VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                       .setLayoutCount = 1, .pSetLayouts = &g_mx.dsl,
+                                       .pushConstantRangeCount = 1, .pPushConstantRanges = &pr };
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, GM_SLOTS * MX_SETS };
+    VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                       .maxSets = GM_SLOTS * MX_SETS, .poolSizeCount = 1, .pPoolSizes = &ps };
+    if (T.vkCreateDescriptorSetLayout(g_hvk.dev, &dci, NULL, &g_mx.dsl) != VK_SUCCESS ||
+        T.vkCreatePipelineLayout(g_hvk.dev, &pli, NULL, &g_mx.pl) != VK_SUCCESS ||
+        T.vkCreateDescriptorPool(g_hvk.dev, &dpi, NULL, &g_mx.pool) != VK_SUCCESS) {
+        return false;
+    }
+    VkDescriptorSetLayout ls[GM_SLOTS * MX_SETS];
+    for (unsigned i = 0; i < GM_SLOTS * MX_SETS; i++) {
+        ls[i] = g_mx.dsl;
+    }
+    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                        .descriptorPool = g_mx.pool,
+                                        .descriptorSetCount = GM_SLOTS * MX_SETS, .pSetLayouts = ls };
+    if (T.vkAllocateDescriptorSets(g_hvk.dev, &dai, &g_mx.set[0][0]) != VK_SUCCESS) {
+        return false;
+    }
+    g_mx.failed = false;
+    g_mx.ready = true;
+    return true;
+}
+
+static VkPipeline mix_pipe(VkFormat fmt)
+{
+    for (unsigned i = 0; i < g_mx.npipes; i++) {
+        if (g_mx.pipe[i].fmt == fmt) {
+            return g_mx.pipe[i].pipe;
+        }
+    }
+    if (g_mx.npipes == MX_PIPES) {
+        return VK_NULL_HANDLE;
+    }
+    g_mx.pipe[g_mx.npipes].fmt = fmt;
+    return g_mx.pipe[g_mx.npipes++].pipe = make_pipe(g_mx.pl, k_mix_fs, fmt, true);
+}
+
+const char *hle_mix_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *s, HleVkSurf *d, uint32_t n,
+                         const VkImageBlit2 *r, uint32_t mix)
+{
+    const VkPipeline pipe = mix_init() ? mix_pipe(d->fmt) : VK_NULL_HANDLE;
+    if (!pipe) {
+        return "no pipeline";
+    }
+    hle_surf_transition(cb, s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    slot %= GM_SLOTS;                   /* this frame slot's earlier use has completed */
+    if (g_mx.gen[slot] != s->rec_gen) {
+        g_mx.gen[slot] = s->rec_gen;
+        g_mx.used[slot] = 0;
+    }
+    if (g_mx.used[slot] == MX_SETS) {
+        return "too many in a submission";
+    }
+    const VkDescriptorSet set = g_mx.set[slot][g_mx.used[slot]++];
+    VkDescriptorImageInfo ii = { g_gm.smp, s->view, s->layout };        /* or GENERAL */
+    VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .descriptorCount = 1,
+                               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii };
+    T.vkUpdateDescriptorSets(g_hvk.dev, 1, &w, 0, NULL);
+    hle_surf_transition(cb, d, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo ca = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = d->view, .imageLayout = d->layout,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
+    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { d->w, d->h } },
+                           .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca };
+    VkViewport vp = { 0, 0, (float)d->w, (float)d->h, 0.0f, 1.0f };
+    T.vkCmdBeginRendering(cb, &ri);
+    T.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    hle_draw_state_lost();
+    T.vkCmdSetViewport(cb, 0, 1, &vp);
+    T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_mx.pl, 0, 1, &set, 0, NULL);
+    for (uint32_t i = 0; i < n; i++) {
+        const VkOffset3D *so = r[i].srcOffsets, *o = r[i].dstOffsets;
+        VkRect2D sc = { { o[0].x, o[0].y }, { (uint32_t)(o[1].x - o[0].x), (uint32_t)(o[1].y - o[0].y) } };
+        const float pc[8] = { (float)o[0].x, (float)o[0].y, (float)so[0].x, (float)so[0].y,
+                              (float)(mix & HLE_MIX_BETA) / 255.0f, mix & HLE_MIX_ALPHA ? 1.0f : 0.0f,
+                              (float)s->scale / (float)d->scale, 0.0f };
+        T.vkCmdSetScissor(cb, 0, 1, &sc);
+        T.vkCmdPushConstants(cb, g_mx.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), pc);
+        T.vkCmdDraw(cb, 3, 1, 0, 0);
+    }
+    T.vkCmdEndRendering(cb);
+    return NULL;
 }

@@ -20,6 +20,9 @@ bool xs_claim(const char *disc, const char *const *opts, int nopts);
  * front, disc then the game asked for ("" none), opts its options one a
  * line ("" none) */
 bool xs_raise_taken(char *disc, size_t dn, char *opts, size_t on);
+/* One of those asks is there: another xbased waits for this one to go, or to
+ * come to the front */
+bool xs_raise_asked(void);
 #ifndef _WIN32
 /* Wayland: this process's windows taken down, and the compositor having read
  * that, before its connection drops (an exit): GNOME's mutter 46 crashed

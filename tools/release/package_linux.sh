@@ -3,7 +3,8 @@
 # the docs and licenses, in dist/xbased-<version>-<arch>.AppImage.
 #   tools/release/package_linux.sh [build dir] [out dir] [version] [arch: x86_64 (default) or aarch64]
 # appimagetool is fetched once into the out dir (or taken from $APPIMAGETOOL), the
-# runtime for the arch likewise ($APPIMAGE_RUNTIME); $STRIP strips another arch's build.
+# runtime for the arch, which goes in the image, likewise ($APPIMAGE_RUNTIME): the
+# versions tried, checked against their SHA-256. $STRIP strips another arch's build.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 BUILD=${1:-$REPO/../build/linux}
@@ -58,14 +59,32 @@ exec "$HERE/usr/bin/xbased" "$@"
 EOF
 chmod 755 "$APPDIR/AppRun"
 
-TOOL=${APPIMAGETOOL:-$OUT/appimagetool-x86_64.AppImage}
+fetch() { # file, url, SHA-256
+  curl -fsSL -o "$1.part" "$2"
+  if ! echo "$3  $1.part" | sha256sum -c --quiet -; then
+    echo "$2 isn't the file expected: try the new one, then change its SHA-256 here"
+    exit 1
+  fi
+  mv "$1.part" "$1"
+}
+HOST=$(uname -m)
+TOOL=${APPIMAGETOOL:-$OUT/appimagetool-$HOST.AppImage}
 if [ ! -x "$TOOL" ]; then
-  curl -fL -o "$TOOL" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+  case "$HOST" in
+    x86_64) SHA=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 ;;
+    aarch64) SHA=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158 ;;
+    *) echo "no appimagetool for $HOST"; exit 1 ;;
+  esac
+  fetch "$TOOL" "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$HOST.AppImage" $SHA
   chmod 755 "$TOOL"
 fi
 RUNTIME=${APPIMAGE_RUNTIME:-$OUT/runtime-$ARCH}
 if [ ! -s "$RUNTIME" ]; then
-  curl -fL -o "$RUNTIME" "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$ARCH"
+  case "$ARCH" in
+    x86_64) SHA=617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46 ;;
+    aarch64) SHA=9a72a744d221576c9347ec074243acc5c3c7568896b12714e0e82e9f0bf47900 ;;
+  esac
+  fetch "$RUNTIME" "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$ARCH" $SHA
 fi
 IMG=$OUT/xbased-$VERSION-$ARCH.AppImage
 rm -f "$IMG"

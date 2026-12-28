@@ -10,7 +10,8 @@
 #include "hw/xbox/hle/host.h"
 #include "hw/xbox/hle/vk/vkdev.h"
 #include "hw/xbox/hle/shader/glsl_compile.h"
-#include "hw/xbox/hle/vk/back.h"
+#include "hw/xbox/hle/shader/spvmark.h"
+#include "hw/xbox/hle/vk/back_int.h"
 #include "hw/xbox/hle/vk/batch.h"
 #include "hw/xbox/hle/vk/compat.h"
 #include "hw/xbox/hle/vk/quirks.h"
@@ -92,6 +93,40 @@ void hle_vk_queue_lock(void)
 void hle_vk_queue_unlock(void)
 {
     hle_mutex_unlock(&g_queue_lock);
+}
+
+VkResult hle_vk_idle(uint64_t ns, const char *what)
+{
+    static VkSemaphore s_sem;           /* (a timeline's; both the lock's) */
+    static uint64_t s_at;
+    VkResult r = VK_SUCCESS;
+    hle_vk_queue_lock();
+    if (!s_sem) {
+        VkSemaphoreTypeCreateInfo ti = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                         .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE };
+        VkSemaphoreCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &ti };
+        r = g_hvk.t.vkCreateSemaphore(g_hvk.dev, &ci, NULL, &s_sem);
+    }
+    /* a mark behind all of it */
+    const uint64_t v = s_at + 1;
+    if (r == VK_SUCCESS) {
+        VkSemaphoreSubmitInfo sig = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = s_sem, .value = v,
+                                      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
+        VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .signalSemaphoreInfoCount = 1,
+                             .pSignalSemaphoreInfos = &sig };
+        r = g_hvk.t.vkQueueSubmit2(g_hvk.queue, 1, &si, VK_NULL_HANDLE);
+    }
+    s_at = r == VK_SUCCESS ? v : s_at;
+    hle_vk_queue_unlock();
+    if (r == VK_SUCCESS) {
+        do {
+            r = hle_tl_sem_wait(s_sem, v, ns ? ns : 100000000ull);
+        } while (r == VK_TIMEOUT && !ns && !hle_vk_lost());
+    }
+    if (r != VK_TIMEOUT) {
+        hle_vk_check(r, what);
+    }
+    return r;
 }
 
 int64_t hle_vk_queue_wait_ns(void)
@@ -189,16 +224,33 @@ static bool caps_off(const char *name)
  * #745, #762). Another program's user turned this one extension off on an HD
  * 630 (101.2141) and the black screen was gone, four others changed nothing,
  * and a UHD 620's (101.2145) saw the same; ANGLE never uses it there. The
- * drivers before 2021, which don't have it, draw the games right (#714).
- * Crash Bandicoot: The Wrath of Cortex has black crates on an Iris Xe with
- * 101.6460 and none on a UHD of the same generation with 101.7092: used from
- * that one on. The vertex layout is then the pipeline's, as on AMD's older
- * GPUs, whose driver has no such extension.
+ * drivers before 2021, which don't have it, draw the games right (#714), and
+ * another program's black rectangles are there with 101.7092 as before. The
+ * vertex layout is then the pipeline's, as on AMD's older GPUs, whose driver
+ * has no such extension, and no pipeline is linked from libraries (gpl.c).
+ *
+ * Those two together with reads of a target inside its own pass (dynamic
+ * rendering's local read, feedback loops): along the edges of translucent
+ * triangles, runs of 2x2 blocks have the shader's colour as it is, not
+ * blended (white and black dashes in Crash Bandicoot: The Wrath of Cortex,
+ * GTA San Andreas, Spyro: A Hero's Tail, dots in OutRun 2; 101.7092 and
+ * 101.7095, UHD of the 12th and 13th generations, #899, #880). The versions
+ * that linked no pipeline drew them right there, as do whole pipelines on the
+ * drivers without local read (#333, #714), and another program with linked
+ * ones lost the same dashes as its in-pass reads went off. Neither is used:
+ * what reads its own target has a copy of it.
  *
  * VK_EXT_extended_dynamic_state: before 100.9684 the vertex strides set with
- * it are wrong (ANGLE's notes, anglebug.com/42266992). */
+ * it are wrong (ANGLE's notes, anglebug.com/42266992).
+ *
+ * AMD's driver for Windows keeps no pipeline made with dynamic vertex input,
+ * neither in its own files nor in a VkPipelineCache (52 bytes, its header):
+ * each start compiled all of a title's again, 1100 of Dead or Alive 2's in 2
+ * seconds of every core of an 890M (26.x, 0x8001a0). With the layout in the
+ * pipeline they take 0.4 ms each from the second run on, 140 before.
+ * vids_uncached: that one, the extension itself right. */
 typedef struct DriverBans {
-    bool vids, eds1;
+    bool vids, eds1, vids_uncached, inpass;
 } DriverBans;
 
 static DriverBans driver_bans(const VkPhysicalDeviceProperties *p)
@@ -207,9 +259,10 @@ static DriverBans driver_bans(const VkPhysicalDeviceProperties *p)
 #ifdef _WIN32
     if (p->vendorID == 0x8086) {
         const uint32_t rel = p->driverVersion >> 14, build = p->driverVersion & 0x3FFFu;
-        b.vids = rel < 101 || (rel == 101 && build < 7092);
+        b.vids = b.inpass = true;
         b.eds1 = rel < 100 || (rel == 100 && build < 9684);
     }
+    b.vids_uncached = p->vendorID == 0x1002;
 #else
     (void)p;
 #endif
@@ -218,6 +271,8 @@ static DriverBans driver_bans(const VkPhysicalDeviceProperties *p)
     if (e) {
         b.vids = strstr(e, "vids") != NULL;
         b.eds1 = strstr(e, "eds1") != NULL;
+        b.vids_uncached = strstr(e, "uncached") != NULL;
+        b.inpass = strstr(e, "inpass") != NULL;
     }
     return b;
 }
@@ -240,6 +295,8 @@ static void caps_override(HleCaps *c)
         { "eds1", offsetof(HleCaps, eds1) },         { "eds2", offsetof(HleCaps, eds2) },
         { "fbloop", offsetof(HleCaps, fbloop) },     { "lodbias", offsetof(HleCaps, lod_bias) },
         { "eds3", offsetof(HleCaps, eds3) },         { "gpl", offsetof(HleCaps, gpl) },
+        { "zinv", offsetof(HleCaps, zinv) },
+        { "logicop", offsetof(HleCaps, logic_op) },
     };
     for (char *save = NULL, *t = strtok_r(v, ", ", &save); t; t = strtok_r(NULL, ", ", &save)) {
         const char *name = *t == '-' ? t + 1 : t;
@@ -266,6 +323,86 @@ int hle_vk_memtype(uint32_t bits, VkMemoryPropertyFlags want,
         }
     }
     return -1;
+}
+
+/* debug: debug.xbased.vram=<MiB>, no more room in the GPU's memory once that
+ * much went to images (what they give back isn't counted) */
+static bool vram_full(VkDeviceSize size)
+{
+    static uint64_t s_taken;
+    char v[NC_PROP_VALUE_MAX] = "";
+    return hle_prop_get("debug.xbased.vram", v) > 0 && atoi(v) > 0 &&
+           __atomic_add_fetch(&s_taken, size, __ATOMIC_RELAXED) > (uint64_t)atoi(v) << 20;
+}
+
+/* AMD's driver for Windows builds its shaders by what the device was made
+ * with: with VK_EXT_vertex_input_dynamic_state enabled their inputs have
+ * other registers. What it keeps of them on the disk, by the program's path,
+ * doesn't say how they were built. Since 1.4.7 leaves that extension off
+ * (driver_bans), a folder where an older version had run drew with those
+ * shaders, the menu too, all of it black (Vega and Polaris, driver 0x800117:
+ * #884, #920). With VK_EXT_graphics_pipeline_library in one run and not in the
+ * next, a Radeon 890M (driver 26.11.2) stopped responding at the first shader
+ * it had kept. The mark is of all that is enabled: with something else on,
+ * none of ours is one of those kept. */
+static uint32_t shader_mark(const char *const *exts, uint32_t nx, const VkPhysicalDeviceFeatures *f)
+{
+    uint32_t h = 2166136261u;           /* (FNV-1a) */
+    for (uint32_t i = 0; i < nx; i++) {
+        for (const char *p = exts[i]; *p; p++) {
+            h = (h ^ (uint8_t)*p) * 16777619u;
+        }
+    }
+    for (const uint8_t *p = (const uint8_t *)f, *end = p + sizeof(*f); p < end; p++) {
+        h = (h ^ *p) * 16777619u;
+    }
+    return h | 1u;                      /* (0: none) */
+}
+
+VkShaderModule hle_vk_module(const uint32_t *spv, size_t nw)
+{
+    if (!spv) {
+        return VK_NULL_HANDLE;
+    }
+    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                    .codeSize = nw * 4, .pCode = spv };
+    g_autofree uint32_t *own = g_hvk.shader_mark ? g_new(uint32_t, nw + HLE_SPV_MARK_WORDS) : NULL;
+    if (own && hle_spv_mark(own, spv, nw, g_hvk.shader_mark)) {
+        ci.codeSize += HLE_SPV_MARK_WORDS * 4;
+        ci.pCode = own;
+    }
+    VkShaderModule m = VK_NULL_HANDLE;
+    return g_hvk.t.vkCreateShaderModule(g_hvk.dev, &ci, NULL, &m) == VK_SUCCESS ? m : VK_NULL_HANDLE;
+}
+
+bool hle_vk_image_memory(VkImage img, VkDeviceMemory *mem, const char *what)
+{
+    VkMemoryRequirements req;
+    g_hvk.t.vkGetImageMemoryRequirements(g_hvk.dev, img, &req);
+    const int own = hle_vk_memtype(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    const int sys = hle_vk_memtype(req.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
+                                 .memoryTypeIndex = (uint32_t)own };
+    VkResult r = own < 0 || vram_full(req.size) ? VK_ERROR_OUT_OF_DEVICE_MEMORY :
+                                                  g_hvk.t.vkAllocateMemory(g_hvk.dev, &mai, NULL, mem);
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && sys >= 0) {
+        HLE_RUN_STATIC(bool, s_told, 0);
+        if (own >= 0 && !__atomic_exchange_n(&s_told, true, __ATOMIC_RELAXED)) {
+            hle_log("xbased-hle-back", "the GPU's memory is full: what else it needs goes into the system's, "
+                    "slower (a lower scale needs less)");
+        }
+        mai.memoryTypeIndex = (uint32_t)sys;
+        r = g_hvk.t.vkAllocateMemory(g_hvk.dev, &mai, NULL, mem);
+    }
+    if (r == VK_SUCCESS) {
+        r = g_hvk.t.vkBindImageMemory(g_hvk.dev, img, *mem, 0);
+        if (r == VK_SUCCESS) {
+            return true;
+        }
+        g_hvk.t.vkFreeMemory(g_hvk.dev, *mem, NULL);
+    }
+    *mem = VK_NULL_HANDLE;
+    return hle_vk_check(r, what);
 }
 
 /* What the player is told when no GPU takes Vulkan: the games ran with
@@ -331,6 +468,9 @@ static int vk_init_one(void)
     vkEnumerateInstanceExtensionProperties(NULL, &nie, iext);
     const char *iexts[8];
     uint32_t nix = 0;
+#ifdef PRESENT_WAIT
+    bool surface2 = false;          /* VK_KHR_get_surface_capabilities2 */
+#endif
 #ifndef _WIN32
     /* Linux: the window system's surface extensions as SDL asks for them
      * (X11's or Wayland's), when the instance has them all */
@@ -348,6 +488,12 @@ static int vk_init_one(void)
         has_ext(iext, nie, VK_KHR_WIN32_SURFACE_EXTENSION_NAME)) {
         iexts[nix++] = VK_KHR_SURFACE_EXTENSION_NAME;
         iexts[nix++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+#ifdef PRESENT_WAIT
+        if (has_ext(iext, nie, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) {
+            iexts[nix++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;    /* (present wait 2's) */
+            surface2 = true;
+        }
+#endif
     }
 #endif
     VkInstanceCreateFlags iflags = 0;
@@ -432,6 +578,12 @@ static int vk_init_one(void)
         e_vids = false;
         hle_log("xbased-hle-back", "vk: this driver's dynamic vertex input is wrong: the vertex layout in the pipelines");
     }
+    const bool vi_uncached = e_vids && bans.vids_uncached;
+    if (vi_uncached) {
+        e_vids = false;
+        hle_log("xbased-hle-back", "vk: this driver keeps no pipeline with dynamic vertex input: the vertex "
+                "layout in the pipelines");
+    }
     bool e_lva = e_vids && has_ext(ext, ne, HLE_LEGACY_VATTR_EXT);     /* (it needs the other) */
     bool e_eds2 = has_ext(ext, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
     bool e_cbc = has_ext(ext, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
@@ -442,10 +594,14 @@ static int vk_init_one(void)
     bool e_iu8k = has_ext(ext, ne, "VK_KHR_index_type_uint8");
     bool e_unu = has_ext(ext, ne, VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
     bool e_eds3 = has_ext(ext, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+    bool e_fsr = has_ext(ext, ne, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
     bool e_gpl = has_ext(ext, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
                  has_ext(ext, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
-    bool e_lr = has_ext(ext, ne, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
-    bool e_fbl = has_ext(ext, ne, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
+    bool e_lr = has_ext(ext, ne, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME) && !bans.inpass;
+    bool e_fbl = has_ext(ext, ne, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) && !bans.inpass;
+    if (bans.inpass) {
+        hle_log("xbased-hle-back", "vk: no reads of a target in its own pass with this driver");
+    }
     bool e_pd = has_ext(ext, ne, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     /* Below 1.3 (vk/compat.c): what 1.2 and 1.3 made core, from extensions;
      * a 1.2 device has 1.2's in its core (the structs are core 1.2's then) */
@@ -524,7 +680,7 @@ static int vk_init_one(void)
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
     VkPhysicalDevicePipelineCreationCacheControlFeatures q_pcc = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES };
-#ifdef __linux__
+#ifdef PRESENT_WAIT
     const bool e_pw = has_ext(ext, ne, VK_KHR_SWAPCHAIN_EXTENSION_NAME) &&
                       has_ext(ext, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
                       has_ext(ext, ne, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
@@ -532,6 +688,14 @@ static int vk_init_one(void)
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR };
     VkPhysicalDevicePresentWaitFeaturesKHR q_pw = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR };
+    /* the second version, which AMD's Windows driver has alone */
+    const bool e_pw2 = !e_pw && surface2 && has_ext(ext, ne, VK_KHR_SWAPCHAIN_EXTENSION_NAME) &&
+                       has_ext(ext, ne, VK_KHR_PRESENT_ID_2_EXTENSION_NAME) &&
+                       has_ext(ext, ne, VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
+    VkPhysicalDevicePresentId2FeaturesKHR q_pid2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR };
+    VkPhysicalDevicePresentWait2FeaturesKHR q_pw2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR };
 #endif
     VkBaseOutStructure *tail = v13 ? (VkBaseOutStructure *)&q13 : (VkBaseOutStructure *)&q;
     if (!v13) {
@@ -555,13 +719,20 @@ static int vk_init_one(void)
     VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT q_unu = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT };
     if (e_unu) chain(&tail, &q_unu);
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR q_fsr = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR };
+    if (e_fsr) chain(&tail, &q_fsr);
     if (e_gpl) chain(&tail, &q_gpl);
     if (e_lr) chain(&tail, &q_lr);
     if (e_fbl) chain(&tail, &q_fbl);
-#ifdef __linux__
+#ifdef PRESENT_WAIT
     if (e_pw) {
         chain(&tail, &q_pid);
         chain(&tail, &q_pw);
+    }
+    if (e_pw2) {
+        chain(&tail, &q_pid2);
+        chain(&tail, &q_pw2);
     }
 #endif
     vkGetPhysicalDeviceFeatures2(v->phys, &q);
@@ -612,8 +783,19 @@ static int vk_init_one(void)
     c->line_quads = !c->wide_lines && q.features.geometryShader;
 #else
     need(c, q.features.largePoints, "largePoints");
+    c->logic_op = q.features.logicOp;   /* (D3D12's are an integer target's only) */
 #endif
     c->depth_clamp = q.features.depthClamp;
+    /* NVIDIA's and AMD's GPUs, measured with their own drivers. Qualcomm's
+     * driver, MoltenVK and Mesa's Intel one are known to get such a viewport
+     * wrong, and D3D12 under Dozen has it as an option. */
+    c->zinv = p12.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+              p12.driverID == VK_DRIVER_ID_MESA_NVK ||
+              p12.driverID == VK_DRIVER_ID_AMD_PROPRIETARY ||
+              p12.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE ||
+              p12.driverID == VK_DRIVER_ID_MESA_RADV;
+    c->zsteps = 1;                      /* (until they are known: vk/zcheck.h) */
+    c->bias_unit = c->bias_unit16 = 1.0f;
     need(c, ok_tl, "timelineSemaphore");
     /* the bindless set: its arrays indexed nonuniformEXT, written while bound */
     c->bindless = ok_rda && ok_pb && ok_uab && ok_nui &&
@@ -702,7 +884,8 @@ static int vk_init_one(void)
               q_eds3.extendedDynamicState3ColorBlendEquation &&
               q_eds3.extendedDynamicState3ColorWriteMask &&
               q_eds3.extendedDynamicState3LogicOpEnable;
-    c->eds3_ub = c->eds3 && c->vids && c->eds1 && c->eds2 && c->fill_lines && c->depth_clamp &&
+    /* (vi_uncached: the interpreters read the arrays themselves, draw.c uber_setup) */
+    c->eds3_ub = c->eds3 && (c->vids || vi_uncached) && c->eds1 && c->eds2 && c->fill_lines && c->depth_clamp &&
                  q_eds3.extendedDynamicState3PolygonMode && q_eds3.extendedDynamicState3DepthClampEnable;
     c->unused_att = c->eds3_ub && e_unu && q_unu.dynamicRenderingUnusedAttachments;
     if (c->eds3_ub) {
@@ -712,6 +895,8 @@ static int vk_init_one(void)
         vkGetPhysicalDeviceProperties2(v->phys, &pp);
         c->any_topology = p3.dynamicPrimitiveTopologyUnrestricted;
     }
+    /* (two by two at one sample: every device with it has that rate) */
+    c->coarse = v13 && e_fsr && q_fsr.pipelineFragmentShadingRate && !caps_off("coarse");
     c->descriptor_buffer = has_ext(ext, ne, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
     c->maint5 = has_ext(ext, ne, "VK_KHR_maintenance5");
     /* local read is dynamic rendering's: 1.3 devices only */
@@ -725,14 +910,17 @@ static int vk_init_one(void)
                            : e_pcc && q_pcc.pipelineCreationCacheControl;
     c->occl_precise = q.features.occlusionQueryPrecise;
     c->swapchain = nix && has_ext(ext, ne, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-#ifdef __linux__
-    c->present_wait = c->swapchain && e_pw && q_pid.presentId && q_pw.presentWait && !nc_devenv("XBASED_HLE_NO_PRESENT_WAIT");
+#ifdef PRESENT_WAIT
+    if (c->swapchain && !nc_devenv("XBASED_HLE_NO_PRESENT_WAIT")) {
+        c->present_wait = e_pw && q_pid.presentId && q_pw.presentWait      ? 1
+                          : e_pw2 && q_pid2.presentId2 && q_pw2.presentWait2 ? 2 : 0;
+    }
 #endif
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(v->phys, VK_FORMAT_R16G16_SSCALED, &fp);
     c->sscaled = fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
     caps_override(c);
-    if (!c->eds3 || !c->vids || !c->eds1 || !c->eds2 || !c->depth_clamp) {     /* (what they need, turned off) */
+    if (!c->eds3 || !(c->vids || vi_uncached) || !c->eds1 || !c->eds2 || !c->depth_clamp) {     /* (what they need, turned off) */
         c->eds3_ub = c->unused_att = c->any_topology = false;
     }
     c->fbfetch = c->fbfetch && c->dyn_render;  /* local read is dynamic rendering's */
@@ -835,7 +1023,7 @@ static int vk_init_one(void)
 #endif
     f.features.depthClamp = c->depth_clamp;
     f.features.shaderSampledImageArrayDynamicIndexing = !c->bindless;
-    f.features.logicOp = q.features.logicOp;
+    f.features.logicOp = c->logic_op;
     f.features.dualSrcBlend = q.features.dualSrcBlend;
     f.features.textureCompressionBC = q.features.textureCompressionBC;
     f.features.samplerAnisotropy = c->aniso;
@@ -867,15 +1055,24 @@ static int vk_init_one(void)
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT,
         .dynamicRenderingUnusedAttachments = VK_TRUE };
     if (c->unused_att) chain(&tail, &f_unu);
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR f_fsr = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR,
+        .pipelineFragmentShadingRate = VK_TRUE };
+    if (c->coarse) chain(&tail, &f_fsr);
     if (c->gpl) chain(&tail, &f_gpl);
     if (c->fbfetch) chain(&tail, &f_lr);
     if (c->fbloop) chain(&tail, &f_fbl);
-#ifdef __linux__
+#ifdef PRESENT_WAIT
     VkPhysicalDevicePresentIdFeaturesKHR f_pid = { .sType = q_pid.sType, .presentId = VK_TRUE };
     VkPhysicalDevicePresentWaitFeaturesKHR f_pw = { .sType = q_pw.sType, .presentWait = VK_TRUE };
-    if (c->present_wait) {
+    VkPhysicalDevicePresentId2FeaturesKHR f_pid2 = { .sType = q_pid2.sType, .presentId2 = VK_TRUE };
+    VkPhysicalDevicePresentWait2FeaturesKHR f_pw2 = { .sType = q_pw2.sType, .presentWait2 = VK_TRUE };
+    if (c->present_wait == 1) {
         chain(&tail, &f_pid);
         chain(&tail, &f_pw);
+    } else if (c->present_wait == 2) {
+        chain(&tail, &f_pid2);
+        chain(&tail, &f_pw2);
     }
 #endif
 
@@ -915,6 +1112,7 @@ static int vk_init_one(void)
     if (u_iu8) exts[nx++] = e_iu8k ? "VK_KHR_index_type_uint8" : "VK_EXT_index_type_uint8";
     if (c->eds3) exts[nx++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
     if (c->unused_att) exts[nx++] = VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME;
+    if (c->coarse) exts[nx++] = VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;
     if (c->gpl) {
         exts[nx++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME;
         exts[nx++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
@@ -931,10 +1129,10 @@ static int vk_init_one(void)
     if (c->swapchain) {
         exts[nx++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     }
-#ifdef __linux__
+#ifdef PRESENT_WAIT
     if (c->present_wait) {
-        exts[nx++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
-        exts[nx++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+        exts[nx++] = c->present_wait == 1 ? VK_KHR_PRESENT_ID_EXTENSION_NAME : VK_KHR_PRESENT_ID_2_EXTENSION_NAME;
+        exts[nx++] = c->present_wait == 1 ? VK_KHR_PRESENT_WAIT_EXTENSION_NAME : VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME;
     }
 #endif
 #ifdef __APPLE__
@@ -943,14 +1141,28 @@ static int vk_init_one(void)
         exts[nx++] = VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME;
     }
 #endif
-    float prio = 1.0f;
+    /* The presents have a queue of their own where there is another in the
+     * family. A driver may hold vkQueuePresentKHR, and the queue it is called
+     * on with it: NVIDIA's holds each until its place comes, now and then with
+     * its panel as installed, always with a "Max Frame Rate" or "Low Latency
+     * Mode" there. A GeForce GTX 1660 SUPER's took 6 to 11 ms each at 60 Hz,
+     * up to 677 ms of a second. On the one queue the render thread waited for
+     * that to send the game's next work, and games that had run at 60 fps went
+     * at 23 to 58 (#938). */
+#ifdef PRESENT_WAIT
+    const bool own_present = c->swapchain && qf[v->qfam].queueCount > 1 && !nc_devenv("XBASED_ONE_QUEUE");
+#else
+    const bool own_present = false;
+#endif
+    const float prio[2] = { 1.0f, 1.0f };
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = v->qfam, .queueCount = 1, .pQueuePriorities = &prio };
+        .queueFamilyIndex = v->qfam, .queueCount = own_present ? 2 : 1, .pQueuePriorities = prio };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
         .enabledExtensionCount = nx, .ppEnabledExtensionNames = exts };
+    v->shader_mark = vi_uncached ? shader_mark(exts, nx, &f.features) : 0;
     VkResult r = vkCreateDevice(v->phys, &dci, NULL, &v->dev);
     if (r != VK_SUCCESS) {
         hle_log("xbased-hle-back", "vk: vkCreateDevice failed (%d)", r);
@@ -964,15 +1176,19 @@ static int vk_init_one(void)
     hle_batch_install(&v->t);           /* strip batching sees every recorded command */
     g_hle_glsl_vk11 = !c->vk13;
     v->t.vkGetDeviceQueue(v->dev, v->qfam, 0, &v->queue);
+    v->present = v->queue;
+    if (own_present) {
+        v->t.vkGetDeviceQueue(v->dev, v->qfam, 1, &v->present);
+    }
     hle_log("xbased-hle-back", "vk: device \"%s\" api %u.%u.%u driver 0x%x floor=ok "
             "plus: gpl=%d eds3=%d dbuf=%d m5=%d sscaled=%d local_read=%d fbfetch=%d fbloop=%d "
-            "cache_control=%d swapchain=%d legacy_vattr=%d present_wait=%d",
+            "cache_control=%d swapchain=%d legacy_vattr=%d present_wait=%d coarse=%d",
             v->props.deviceName, VK_API_VERSION_MAJOR(v->props.apiVersion),
             VK_API_VERSION_MINOR(v->props.apiVersion),
             VK_API_VERSION_PATCH(v->props.apiVersion), v->props.driverVersion,
             c->gpl, c->eds3, c->descriptor_buffer, c->maint5, c->sscaled,
             c->local_read, c->fbfetch, c->fbloop, c->cache_control, c->swapchain, c->legacy_vattr,
-            c->present_wait);
+            c->present_wait, c->coarse);
     hle_log("xbased-hle-back", "vk: bc=%d vids=%d push=%d push_desc=%d cbc=%d cbc_any=%d "
             "x4444=%d d24s8=%d vk13=%d dyn_render=%d sync2=%d eds1=%d eds2=%d "
 #ifdef XBASED_DOZEN

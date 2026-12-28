@@ -8,6 +8,7 @@
 #include "native/app/ui/dash_int.h"
 #include "native/app/ui/xbox_data.h"
 #include "native/app/ui/xemu_import.h"
+#include "native/kernel/kernel.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -262,6 +263,10 @@ void dash_mu_sync(void)
     } else if (!xi_find_toml(toml, sizeof(toml))) {
         toml[0] = 0;
     }
+    char img[1100];
+    if (xi_mu_linked(h, img, sizeof(img))) {
+        nc_io_closes_wait(-1);      /* (what the game just wrote on the unit) */
+    }
     XiReport r;
     memset(&r, 0, sizeof(r));
     if (xi_mu_sync(toml, h, &r)) {
@@ -354,19 +359,14 @@ void dash_import_poll(void)
         if (k > 0 && k < (int)sizeof(msg)) {
             if (r.no_keys) {
                 snprintf(msg + k, sizeof(msg) - (size_t)k, " %s", T(S_MU_NO_KEYS));
-            } else if (r.no_key) {
+            } else if (r.mu_out && r.no_key) {
                 msg[k++] = ' ';
-                snprintf(msg + k, sizeof(msg) - (size_t)k, T(r.mu_out ? S_MU_EXPORT_NOKEY : S_IMPORT_XEMU_NOKEY),
-                         r.no_key);
+                snprintf(msg + k, sizeof(msg) - (size_t)k, T(S_MU_EXPORT_NOKEY), r.no_key);
             }
         }
     } else {
-        int k = snprintf(msg, sizeof(msg), T(r.folder ? S_IMPORT_FOLDER_DONE : S_IMPORT_XEMU_DONE), r.titles, r.files,
-                         r.resigned);
-        if (r.no_key && k > 0 && k < (int)sizeof(msg)) {
-            msg[k++] = ' ';
-            k += snprintf(msg + k, sizeof(msg) - (size_t)k, T(S_IMPORT_XEMU_NOKEY), r.no_key);
-        }
+        snprintf(msg, sizeof(msg), T(r.folder ? S_IMPORT_FOLDER_DONE : S_IMPORT_XEMU_DONE), r.titles, r.files,
+                 r.resigned);
     }
     dash_toast(msg);
     g_loaded = false;   /* the list again */
@@ -545,7 +545,9 @@ static void load_titles(void)
         snprintf(e->id, sizeof(e->id), "%s", names[i]);
         char p[1300];
         snprintf(p, sizeof(p), "%s/TitleMeta.xbx", e->dir);
-        if (!meta_value(p, "TitleName", e->name, sizeof(e->name))) {
+        meta_value(p, "TitleName", e->name, sizeof(e->name));
+        lib_name_of_title((uint32_t)strtoul(names[i], NULL, 16), e->name, sizeof(e->name));
+        if (!e->name[0]) {
             snprintf(e->name, sizeof(e->name), "%s", names[i]);
         }
         snprintf(p, sizeof(p), "%s/TitleImage.xbx", e->dir);

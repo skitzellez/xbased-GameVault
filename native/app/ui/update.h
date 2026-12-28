@@ -30,8 +30,9 @@ bool upd_can_install(void);
 /* Downloads the release's package and installs it over this copy, on a
  * thread (UPD_INSTALLED or UPD_FAILED). */
 void upd_install_start(void);
-/* The package's percent here while it installs (-1: not known) */
-int upd_progress(void);
+/* The package's percent here while it downloads, then, installing, that of its
+ * files in place (-1: not known) */
+int upd_progress(bool *installing);
 /* Starts the installed version; the caller quits. */
 bool upd_relaunch(void);
 

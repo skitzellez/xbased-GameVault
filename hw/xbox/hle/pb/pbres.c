@@ -308,11 +308,11 @@ static void yuv_convert(const uint8_t *src, uint32_t pitch, uint32_t w, uint32_t
 /* A YUY2 / UYVY texture's texels converted to A8R8G8B8 into the arena as
  * object id's image (HLE_OP_TEX), sent as a linear A8R8G8B8 texture (texel
  * coordinates like the source); false if they can't be. */
-static bool yuv_define(uint32_t id, const uint32_t h5[5], const HleResDesc *d)
+static bool yuv_define(uint32_t id, const uint32_t hdr[6], const HleResDesc *d)
 {
     uint32_t pitch;
     uint32_t off0 = hle_res_subresource(d, 0, 0, &pitch);
-    const uint8_t *src = hle_pa_ptr(hle_res_data_pa(h5[1]) + off0, pitch * d->h);
+    const uint8_t *src = hle_pa_ptr(hle_res_data_pa(hdr[1]) + off0, pitch * d->h);
     if (!src || d->w < 2) {
         return false;
     }
@@ -360,17 +360,27 @@ static bool yuv_define(uint32_t id, const uint32_t h5[5], const HleResDesc *d)
     return true;
 }
 
-/* What header words h5 describe, when it is a kind of texture the back end
+/* The description of header words hdr, a linear one's pitch the exact one */
+static bool desc_of(const uint32_t hdr[6], HleResDesc *d, HleResInfo *ri)
+{
+    if (!hle_res_from_header(hdr[0], hdr[3], hdr[4], d)) {
+        return false;
+    }
+    d->pitch = hdr[5];
+    return hle_res_info(d, ri);
+}
+
+/* What header words hdr describe, when it is a kind of texture the back end
  * defines (else logged, the first few). */
-static bool tex_desc(const uint32_t h5[5], HleResDesc *dp, HleResInfo *rip)
+static bool tex_desc(const uint32_t hdr[6], HleResDesc *dp, HleResInfo *rip)
 {
     HleResDesc d;
     HleResInfo ri;
-    if (!hle_res_from_header(h5[0], h5[3], h5[4], &d) || !hle_res_info(&d, &ri)) {
+    if (!desc_of(hdr, &d, &ri)) {
         HLE_RUN_STATIC(unsigned, s_logged, 0)
         if (s_logged++ < 8) {
             hle_log("xbased-hle-front", "texture header not understood: %08x %08x %08x %08x "
-                    "%08x (not bound; first 8 logged)", h5[0], h5[1], h5[2], h5[3], h5[4]);
+                    "%08x (not bound; first 8 logged)", hdr[0], hdr[1], hdr[2], hdr[3], hdr[4]);
         }
         return false;
     }
@@ -380,7 +390,7 @@ static bool tex_desc(const uint32_t h5[5], HleResDesc *dp, HleResInfo *rip)
         if (!(s_kinds & (1u << (d.kind & 31)))) {
             s_kinds |= 1u << (d.kind & 31);
             hle_log("xbased-hle-front", "texture kind %u not bound (%08x %08x %08x %08x %08x)",
-                    d.kind, h5[0], h5[1], h5[2], h5[3], h5[4]);
+                    d.kind, hdr[0], hdr[1], hdr[2], hdr[3], hdr[4]);
         }
         return false;
     }
@@ -389,10 +399,10 @@ static bool tex_desc(const uint32_t h5[5], HleResDesc *dp, HleResInfo *rip)
     return true;
 }
 
-/* The texels of texture d (header words h5; P8: palette pal, npal entries)
+/* The texels of texture d (header words hdr; P8: palette pal, npal entries)
  * unswizzled or converted into the arena as object id's image (HLE_OP_TEX);
  * false if they can't be (format, memory, arena). */
-static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
+static bool tex_define(uint32_t id, const uint32_t hdr[6], const HleResDesc *dp,
                        const HleResInfo *rip, const uint32_t *pal, uint32_t npal)
 {
     const HleResDesc d = *dp;
@@ -415,7 +425,7 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
         }
         return false;
     }
-    const uint8_t *src = hle_pa_ptr(hle_res_data_pa(h5[1]), ri.bytes);
+    const uint8_t *src = hle_pa_ptr(hle_res_data_pa(hdr[1]), ri.bytes);
     if (!src) {
         return false;
     }
@@ -433,7 +443,7 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
     bool x4444 = (d.fmt == HLE_XFMT_A4R4G4B4 || d.fmt == HLE_XFMT_LIN_A4R4G4B4) &&
                  !g_hvk.caps.x4444;
     /* R6G5B5 (L6V5U5): no host format, A8R8G8B8 too (hle_tex_expand_r6g5b5), its signed
-     * channels as h5[2] says */
+     * channels as hdr[2] says */
     bool r655 = d.fmt == HLE_XFMT_R6G5B5 || d.fmt == HLE_XFMT_LIN_R6G5B5;
     bool x16 = x4444 || r655;           /* 16-bit texels expanded to 32 */
     uint32_t oxfmt = p8 || dxtd ? HLE_XFMT_A8R8G8B8 :
@@ -571,18 +581,18 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
                     memcpy(out + y * orow, s + y * sp, rb);
                 }
             }
-            if (h5[2] && !p8 && !dxtd && !x16 && !(fi->flags & HLE_FI_DXT)) {
+            if (hdr[2] && !p8 && !dxtd && !x16 && !(fi->flags & HLE_FI_DXT)) {
                 /* signed channels (hle_tex_sign_xor): their bytes flipped */
                 for (uint32_t y = 0; y < h * dd; y++) {
                     if (fi->bpp == 32) {
                         uint32_t *p = (uint32_t *)(out + (size_t)y * orow);
                         for (uint32_t x = 0; x < w; x++) {
-                            p[x] ^= h5[2];
+                            p[x] ^= hdr[2];
                         }
                     } else if (fi->bpp == 16) {
                         uint16_t *p = (uint16_t *)(out + (size_t)y * orow);
                         for (uint32_t x = 0; x < w; x++) {
-                            p[x] ^= (uint16_t)h5[2];
+                            p[x] ^= (uint16_t)hdr[2];
                         }
                     }
                 }
@@ -594,7 +604,7 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
                 if (x4444) {
                     expand_4444(i16, w, o32);
                 } else {
-                    hle_tex_expand_r6g5b5(i16, w, h5[2], o32);
+                    hle_tex_expand_r6g5b5(i16, w, hdr[2], o32);
                 }
 #else
                 hle_xg_unswizzle_rect_p8(s, sw, sh, &img, pal, dst + pos, row, 0, 0);
@@ -608,25 +618,25 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
                     memcpy(out + y * orow, s + y * sp, orow);
                 }
             }
-            if (h5[2] && !p8 && !dxtd && !x16 && !(fi->flags & HLE_FI_DXT)) {
+            if (hdr[2] && !p8 && !dxtd && !x16 && !(fi->flags & HLE_FI_DXT)) {
                 /* signed channels (hle_tex_sign_xor): their bytes flipped */
                 const size_t nt = (size_t)w * h * dd;
                 if (fi->bpp == 32) {
                     uint32_t *p = (uint32_t *)out;
                     for (size_t i = 0; i < nt; i++) {
-                        p[i] ^= h5[2];
+                        p[i] ^= hdr[2];
                     }
                 } else if (fi->bpp == 16) {
                     uint16_t *p = (uint16_t *)out;
                     for (size_t i = 0; i < nt; i++) {
-                        p[i] ^= (uint16_t)h5[2];
+                        p[i] ^= (uint16_t)hdr[2];
                     }
                 }
             }
             if (x4444) {
                 expand_4444((const uint16_t *)t16, (size_t)w * h * dd, (uint32_t *)(dst + pos));
             } else if (r655) {
-                hle_tex_expand_r6g5b5((const uint16_t *)t16, (size_t)w * h * dd, h5[2],
+                hle_tex_expand_r6g5b5((const uint16_t *)t16, (size_t)w * h * dd, hdr[2],
                                       (uint32_t *)(dst + pos));
 #endif
             }
@@ -681,41 +691,41 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
     return true;
 }
 
-uint32_t hle_draw_tex_bytes(const uint32_t h5[5])
+uint32_t hle_draw_tex_bytes(const uint32_t hdr[6])
 {
     HleResDesc d;
     HleResInfo ri;
-    return hle_res_from_header(h5[0], h5[3], h5[4], &d) && hle_res_info(&d, &ri) ? ri.bytes : 0;
+    return desc_of(hdr, &d, &ri) ? ri.bytes : 0;
 }
 
-uint32_t hle_draw_tex_define(uint32_t id, const uint32_t h5[5], const uint32_t *pal, uint32_t npal,
+uint32_t hle_draw_tex_define(uint32_t id, const uint32_t hdr[6], const uint32_t *pal, uint32_t npal,
                              uint32_t *bytes)
 {
     HleResDesc d;
     HleResInfo ri;
-    if (!tex_desc(h5, &d, &ri)) {
+    if (!tex_desc(hdr, &d, &ri)) {
         return 0;
     }
     *bytes = ri.bytes;
     if (d.fmt == HLE_XFMT_YUY2 || d.fmt == HLE_XFMT_UYVY) {
-        return yuv_define(id, h5, &d) ? id : 0;        /* movies: converted to A8R8G8B8 */
+        return yuv_define(id, hdr, &d) ? id : 0;        /* movies: converted to A8R8G8B8 */
     }
-    return tex_define(id, h5, &d, &ri, pal, npal) ? id : 0;
+    return tex_define(id, hdr, &d, &ri, pal, npal) ? id : 0;
 }
 
 /* The overlay is not a texture object: the video decoder rewrites it every
  * frame and the back end keeps its own image (HleCmdOverlay). */
-uint32_t hle_draw_overlay_upload(const uint32_t h5[5], uint32_t *w, uint32_t *h)
+uint32_t hle_draw_overlay_upload(const uint32_t hdr[6], uint32_t *w, uint32_t *h)
 {
     HleResDesc d;
     HleResInfo ri;
     uint32_t pitch;
-    if (!hle_res_from_header(h5[0], h5[3], h5[4], &d) || !hle_res_info(&d, &ri) ||
+    if (!desc_of(hdr, &d, &ri) ||
         (d.fmt != HLE_XFMT_YUY2 && d.fmt != HLE_XFMT_UYVY) || d.w < 2 || !d.h) {
         return HLE_ARENA_FULL;
     }
     uint32_t off0 = hle_res_subresource(&d, 0, 0, &pitch);
-    const uint8_t *src = hle_pa_ptr(hle_res_data_pa(h5[1]) + off0, pitch * d.h);
+    const uint8_t *src = hle_pa_ptr(hle_res_data_pa(hdr[1]) + off0, pitch * d.h);
     uint8_t *dst;
     uint32_t off = src ? arena_alloc(d.w * d.h * 4, 16, &dst) : HLE_ARENA_FULL;
     if (off != HLE_ARENA_FULL) {

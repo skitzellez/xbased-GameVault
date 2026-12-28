@@ -11,6 +11,7 @@
  * of 107: backing the whole image left it 4 MiB short in gameplay).
  */
 #include "native/core/xbe_load.h"
+#include "native/core/memfs.h"
 #include "native/core/mods.h"
 
 #include <fcntl.h>
@@ -18,6 +19,8 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include "native/net/share.h"
 
 #define XBE_SECTIONS     0x120
 #define XBE_TLS_DIR      0x12C
@@ -50,7 +53,7 @@ static char g_host[512];        /* the booted XBE's host file, when it has one *
 
 bool nc_xbe_host_read(int fd, uint64_t off, void *buf, size_t len)
 {
-    if (pread(fd, buf, len, (off_t)off) != (ssize_t)len) {
+    if (nc_fs_pread(fd, buf, len, (int64_t)off) != (ssize_t)len) {
         return false;
     }
     nc_mods_host_patch(g_host, off, buf, len);
@@ -60,7 +63,7 @@ bool nc_xbe_host_read(int fd, uint64_t off, void *buf, size_t len)
 /* The XBE's bytes: from its host file, or the disc. */
 static bool xbe_read(const NcDisc *disc, const NcXbe *x, uint64_t off, void *buf, size_t len)
 {
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (g_nc_grp > 1 && len) {
         /* (host pages larger than the guest's: one whose neighbour is closed
          * fails a read into it, a copy's stores are made by the host) */
@@ -92,8 +95,8 @@ bool nc_xbe_load(NcVm *vm, const NcDisc *disc, const char *path, NcKernel *k, Nc
     struct stat st;
     if (nc_io_host_file(path, host, sizeof(host))) {
         snprintf(g_host, sizeof(g_host), "%s", host);
-        out->fd = open(host, O_RDONLY | O_CLOEXEC);
-        if (out->fd < 0 || fstat(out->fd, &st) != 0 || st.st_size > UINT32_MAX) {
+        out->fd = nc_fs_open(host, O_RDONLY | O_CLOEXEC);
+        if (out->fd < 0 || nc_fs_fstat(out->fd, &st) != 0 || st.st_size > UINT32_MAX) {
             nc_log("xbased-native", "xbe: %s (%s) can't be opened", path, host);
             return false;
         }

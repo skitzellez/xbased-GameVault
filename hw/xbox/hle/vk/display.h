@@ -21,7 +21,8 @@
 void hle_disp_setup(void);
 /* Render thread. */
 int hle_disp_init(uint32_t w, uint32_t h);
-int hle_disp_begin_write(uint32_t swap_id, uint64_t value);
+/* pa: the frame's memory (HleCmdSwap.pa). */
+int hle_disp_begin_write(uint32_t swap_id, uint64_t value, uint32_t pa, bool movie);
 /* ... its copy submitted: the presenter may take the slot from now on (the
  * one queue puts its reads after the copy). Made front before that (a
  * flip handled while the render thread was still writing it), a slot
@@ -72,16 +73,22 @@ bool hle_disp_gamma(uint8_t rgb[3][256], bool *identity, uint32_t *gen);
 uint32_t hle_disp_gamma_seq(void);
 /* Identity again (between runs) */
 void hle_disp_gamma_reset(void);
-/* The front frame's generation and swap id, without taking it (the
- * presenter's look for a new frame); false: none. */
-bool hle_disp_front(uint32_t *gen, uint32_t *swap_id);
-/* Frames made front so far, and a wait of up to ms for one more than seen
- * (true: one came). The presenter's, to show a frame as it comes. */
-uint32_t hle_disp_fronts(void);
+/* The presenter's look for a new frame, without taking it: the front one's
+ * generation and swap id (false: none, or its picture still being written),
+ * and the frames made front so far with when the last of them came
+ * (CLOCK_MONOTONIC ns), all of one moment. */
+typedef struct HleDispLook {
+    uint32_t gen, swap_id;
+    uint32_t fronts;
+    uint64_t came_ns;
+} HleDispLook;
+bool hle_disp_front(HleDispLook *l);
 /* The presenter, at each look: frames are to come as they are written, not
  * as they are flipped, once the GPU ends each one ns or more after its flip
  * (display.c gpu_ended; 0: always as flipped). */
 void hle_disp_early_after(int64_t ns);
+/* A wait of up to ms for a frame made front after the first `seen` of them
+ * (true: one came), to show each as it comes. */
 bool hle_disp_wait_front(uint32_t seen, int ms);
 
 #endif

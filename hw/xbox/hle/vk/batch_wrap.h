@@ -225,6 +225,12 @@ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetDepthWriteEnable(VkCommandBuffer com
     R.vkCmdSetDepthWriteEnable(commandBuffer, depthWriteEnable);
 }
 
+static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetFragmentShadingRateKHR(VkCommandBuffer commandBuffer, const VkExtent2D* pFragmentSize, const VkFragmentShadingRateCombinerOpKHR combinerOps[2])
+{
+    batch_before(commandBuffer);
+    R.vkCmdSetFragmentShadingRateKHR(commandBuffer, pFragmentSize, combinerOps);
+}
+
 static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetFrontFace(VkCommandBuffer commandBuffer, VkFrontFace frontFace)
 {
     batch_before(commandBuffer);
@@ -415,6 +421,9 @@ static void wrap_table(struct VolkDeviceTable *t)
     }
     if (t->vkCmdSetDepthWriteEnable) {
         t->vkCmdSetDepthWriteEnable = w_vkCmdSetDepthWriteEnable;
+    }
+    if (t->vkCmdSetFragmentShadingRateKHR) {
+        t->vkCmdSetFragmentShadingRateKHR = w_vkCmdSetFragmentShadingRateKHR;
     }
     if (t->vkCmdSetFrontFace) {
         t->vkCmdSetFrontFace = w_vkCmdSetFrontFace;

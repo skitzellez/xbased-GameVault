@@ -15,7 +15,16 @@
  *   locked to that console; it comes out encrypted for this one's.
  *   Scarface (#646): 8 KiB blocks, each its data and its signature.
  *   007 Nightfire (#806): at 9, over [29, end).
- * And the folder import with no BIOS: the retail key (a stand-in here). */
+ *   Serious Sam II (#646): [0, 12) at 12, then blocks of the size at 4, each
+ *   with its signature after it.
+ *   Places none of the finders knows (#646): NASCAR Thunder 2004's, one at 13
+ *   over what follows it but the last 20 bytes, those the signature of the
+ *   first and what it covers; and one like Spy vs Spy's, at 4 over part of the rest.
+ *   A header's alone, under one that isn't found: the file as it was, for the
+ *   kernel to accept (save_sig_test.c).
+ * And the folder import with no BIOS: the retail key (a stand-in here), and
+ * the note of each title brought in; and a memory unit's image made and
+ * brought in, with names hosts don't take as they are (host_name.h). */
 #include "native/app/ui/xemu_import.c"
 
 #include <stdio.h>
@@ -41,6 +50,20 @@ bool xd_read_game(const char *path, XdGame *g)
 void xd_free_game(XdGame *g) { (void)g; }
 const char *cfg_data_dir(void) { return "./"; }
 void nc_cert_hmac(const uint8_t *data, size_t len, uint8_t out[20]) { nc_hmac_sha1(k_cert, 16, data, len, NULL, 0, out); }
+/* the last title noted, with the console's key or not */
+static struct { int n; uint32_t title; bool title_key, console; uint8_t hd[16]; char hdd[300]; } g_noted;
+bool nc_save_sig_note(const char *hdd, uint32_t title_id, const uint8_t *title_key, const uint8_t *hd)
+{
+    g_noted.n++;
+    g_noted.title = title_id;
+    g_noted.title_key = title_key != NULL;
+    g_noted.console = hd != NULL;
+    if (hd) {
+        memcpy(g_noted.hd, hd, 16);
+    }
+    snprintf(g_noted.hdd, sizeof(g_noted.hdd), "%s", hdd);
+    return true;
+}
 
 static int g_fail;
 #define CHECK(c, ...) do { if (!(c)) { g_fail++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -69,6 +92,14 @@ static void save(const char *path, const uint8_t *d, size_t n)
     FILE *f = fopen(path, "wb");
     fwrite(d, 1, n, f);
     fclose(f);
+}
+
+/* a date long gone (13 November 2004), and a path's */
+#define DATE ((time_t)1100304000)
+static time_t date_at(const char *path)
+{
+    SDL_PathInfo pi;
+    return SDL_GetPathInfo(path, &pi) ? date_of(&pi) : 0;
 }
 
 static uint8_t *read_all(const char *path, size_t *n)
@@ -179,6 +210,35 @@ int main(void)
         SDL_free(o);
         free(d);
     }
+    /* a header's signature [0, 12) at 12, the rest signed over it in a way
+     * the import doesn't know (its digest turned round here): as it was */
+    {
+        const uint32_t n = 4096;
+        uint8_t *d = calloc(1, n), s[20];
+        for (uint32_t i = 0; i < n; i++) {
+            d[i] = (uint8_t)(i * 11 + 9);
+        }
+        put_sig(d, 12, k_xemu, 0, 12);
+        hmac(k_xemu, 16, d, n - 20, s);
+        for (int i = 0; i < 20; i++) {
+            d[n - 20 + (uint32_t)i] = s[19 - i];
+        }
+        save("resign_test/UDATA/4d530004/000000000001/save", d, n);
+        run_resign(dir, "UDATA/4d530004/000000000001/save", 0x4d530004);
+        size_t m = 0;
+        uint8_t *o = read_all("resign_test/UDATA/4d530004/000000000001/save", &m);
+        CHECK(o && m == n && !memcmp(o, d, n), "a header's alone: the file as it was");
+        /* (an image for xemu has no such kernel: what is found, replaced) */
+        put_sig(d, 12, k_zero, 0, 12);
+        save("resign_test/UDATA/4d530004/000000000001/save", d, n);
+        XiReport rep = {0};
+        resign(&g_run, dir, &g_keys, &rep, true);
+        SDL_free(o);
+        o = read_all("resign_test/UDATA/4d530004/000000000001/save", &m);
+        CHECK(o && m == n && sig_ok(o, 12, k_xemu, 0, 12) && rep.resigned == 1, "a header's alone, for xemu");
+        SDL_free(o);
+        free(d);
+    }
     /* Conker: [0, 12) at 12, the whole before the end at the end */
     {
         const uint32_t n = 4096;
@@ -238,6 +298,74 @@ int main(void)
         size_t m = 0;
         uint8_t *o = read_all("resign_test/UDATA/4d530004/000000000001/save", &m);
         CHECK(o && m == n && sig_ok(o, 9, k_zero, 29, n), "Nightfire: its signature at 9");
+        SDL_free(o);
+    }
+    /* Serious Sam II: 98304 bytes, a 12-byte header and its signature, then 8 KiB blocks with theirs */
+    {
+        const uint32_t n = 98304, bs = 8192;
+        uint8_t *d = calloc(1, n);
+        for (uint32_t i = 0; i < n; i++) {
+            d[i] = (uint8_t)(i * 11 + 1);
+        }
+        wr32(d, 20), wr32(d + 4, bs), wr32(d + 8, 1);
+        put_sig(d, 12, k_xemu, 0, 12);
+        for (uint32_t a = 32; a < n; a += bs + 20) {
+            const uint32_t e = n - a > bs + 20 ? a + bs : n - 20;
+            put_sig(d, e, k_xemu, a, e);
+        }
+        save("resign_test/UDATA/4d530004/000000000001/save", d, n);
+        run_resign(dir, "UDATA/4d530004/000000000001/save", 0x4d530004);
+        size_t m = 0;
+        uint8_t *o = read_all("resign_test/UDATA/4d530004/000000000001/save", &m);
+        CHECK(o && m == n && sig_ok(o, 12, k_zero, 0, 12), "Serious Sam II: its header");
+        for (uint32_t a = 32; o && a < n; a += bs + 20) {
+            const uint32_t e = n - a > bs + 20 ? a + bs : n - 20;
+            CHECK(sig_ok(o, e, k_zero, a, e), "Serious Sam II: the block at %u", a);
+        }
+        SDL_free(o);
+        free(d);
+    }
+    /* NASCAR Thunder 2004: 9709 bytes, a 13-byte name, the signature of [33, end - 20), the last 20 that of [13, end - 20) */
+    {
+        const uint32_t n = 9709;
+        uint8_t *d = calloc(1, n);
+        for (uint32_t i = 0; i < 6000; i++) {
+            d[i] = (uint8_t)(i * 23 + 5);
+        }
+        put_sig(d, 13, k_xemu, 33, n - 20);
+        put_sig(d, n - 20, k_xemu, 13, n - 20);
+        save("resign_test/UDATA/4d530004/000000000001/save", d, n);
+        run_resign(dir, "UDATA/4d530004/000000000001/save", 0x4d530004);
+        size_t m = 0;
+        uint8_t *o = read_all("resign_test/UDATA/4d530004/000000000001/save", &m);
+        CHECK(o && m == n && sig_ok(o, 13, k_zero, 33, n - 20), "NASCAR: the signature at 13");
+        CHECK(o && m == n && sig_ok(o, n - 20, k_zero, 13, n - 20), "NASCAR: the last one, over the first");
+        SDL_free(o);
+        /* the two over the same bytes */
+        put_sig(d, 13, k_xemu, 33, n - 20);
+        put_sig(d, n - 20, k_xemu, 34, n - 20);
+        save("resign_test/UDATA/4d530004/000000000001/save", d, n);
+        run_resign(dir, "UDATA/4d530004/000000000001/save", 0x4d530004);
+        o = read_all("resign_test/UDATA/4d530004/000000000001/save", &m);
+        CHECK(o && m == n && sig_ok(o, 13, k_zero, 33, n - 20) && sig_ok(o, n - 20, k_zero, 34, n - 20),
+              "two signatures over nearly the same bytes");
+        SDL_free(o);
+        free(d);
+    }
+    /* Spy vs Spy: 4128 bytes, the length of its data, the signature at 4 of the 4096 from 24 on */
+    {
+        const uint32_t n = 4128;
+        uint8_t d[4128] = {0};
+        for (uint32_t i = 0; i < 1000; i++) {
+            d[i] = (uint8_t)(i * 31 + 17);
+        }
+        wr32(d, 4096);
+        put_sig(d, 4, k_xemu, 24, 24 + 4096);
+        save("resign_test/UDATA/4d530004/000000000001/save", d, n);
+        run_resign(dir, "UDATA/4d530004/000000000001/save", 0x4d530004);
+        size_t m = 0;
+        uint8_t *o = read_all("resign_test/UDATA/4d530004/000000000001/save", &m);
+        CHECK(o && m == n && sig_ok(o, 4, k_zero, 24, 24 + 4096), "Spy vs Spy: its signature at 4");
         SDL_free(o);
     }
     /* Neversoft (Tony Hawk): the whole 98304 bytes signed at 0, that place zeros while signed */
@@ -498,6 +626,8 @@ int main(void)
                            "flashrom_path = 'resign_test/bios.bin'\n";
         save("resign_test/xemu.toml", (const uint8_t *)toml, strlen(toml));
         SDL_CreateDirectory("resign_test/hdd");
+        set_date("resign_test/saves/UDATA/4d530004/000000000001/save", DATE);
+        set_date("resign_test/saves/UDATA/4d530004/000000000001", DATE + 60);
         xi_start_folder("resign_test/saves/UDATA", "resign_test/xemu.toml", "resign_test/hdd");
         XiReport rep = {0};
         for (int i = 0; i < 1000 && !xi_take_report(&rep); i++) {
@@ -514,7 +644,13 @@ int main(void)
         size_t n2 = 0;
         void *copied = SDL_LoadFile("resign_test/hdd/Partition1/UDATA/4d530004/000000000001/save", &n2);
         CHECK(copied && n2 == 4, "the save copied");
+        CHECK(date_at("resign_test/hdd/Partition1/UDATA/4d530004/000000000001/save") == DATE &&
+                  date_at("resign_test/hdd/Partition1/UDATA/4d530004/000000000001") == DATE + 60,
+              "the save's date and its folder's");
         SDL_free(copied);
+        CHECK(g_noted.n == 1 && g_noted.title == 0x4d530004 && !g_noted.title_key && g_noted.console &&
+                  !memcmp(g_noted.hd, hd, 16) && !strcmp(g_noted.hdd, "resign_test/hdd"),
+              "its note: the EEPROM's console");
     }
     /* A folder import without xemu (#487, #806): a save signed with another
      * key (an Xbox's, an Xbox 360's) is tried with the retail one: signed
@@ -554,6 +690,8 @@ int main(void)
                                                   &n2);
         CHECK(copied && n2 == sizeof(sv) && !memcmp(copied, sv, sizeof(sv)), "the save copied as it was");
         SDL_free(copied);
+        CHECK(g_noted.n == 2 && g_noted.title == 0x4d530053 && !g_noted.title_key && !g_noted.console,
+              "its note: a console not known");
         /* its game in the library: signed with the retail key, signed again as xbased signs */
         uint8_t auth[20];
         nc_cert_hmac(k_title, 16, auth);
@@ -611,6 +749,82 @@ int main(void)
                                  "xemu's settings the boot ROM mcpx_1.0.bin can't be read)"),
               "xemu's boot ROM gone");
         SDL_free(log);
+    }
+    {
+        static const char f[] = "UDATA/4d530053/=20/donn=E9es du jeu";
+        char p[200];
+        XiReport rep = {0};
+        SDL_CreateDirectory("resign_test/unit/mu/UDATA/4d530053/=20");
+        SDL_CreateDirectory("resign_test/unit/hdd");
+        SDL_CreateDirectory("resign_test/unit2/hdd");
+        snprintf(p, sizeof(p), "resign_test/unit/mu/%s", f);
+        save(p, (const uint8_t *)"a save", 6);
+        set_date(p, DATE);
+        set_date("resign_test/unit/mu/UDATA/4d530053/=20", DATE + 60);
+        xi_start_mu_export("resign_test/unit/u.img", NULL, "resign_test/unit/hdd");
+        for (int i = 0; i < 1000 && !xi_take_report(&rep); i++) {
+            SDL_Delay(10);
+        }
+        CHECK(rep.ok, "a memory unit's image made: %s", rep.error);
+        size_t n = 0;
+        uint8_t *img = SDL_LoadFile("resign_test/unit/u.img", &n);
+        static const char entry[] = "\x0E\0donn\xE9" "es du jeu";    /* its length, a file, its name */
+        bool found = false;
+        for (size_t i = 0; img && i + 16 <= n && !found; i++) {
+            found = !memcmp(img + i, entry, 16);
+        }
+        CHECK(found, "the console's own name in it");
+        SDL_free(img);
+        memset(&rep, 0, sizeof(rep));
+        xi_start_mu_import("resign_test/unit/u.img", NULL, "resign_test/unit2/hdd");
+        for (int i = 0; i < 1000 && !xi_take_report(&rep); i++) {
+            SDL_Delay(10);
+        }
+        snprintf(p, sizeof(p), "resign_test/unit2/mu/%s", f);
+        char *back = SDL_LoadFile(p, &n);
+        CHECK(rep.ok && back && n == 6 && !memcmp(back, "a save", 6), "and brought in: %s", rep.error);
+        CHECK(date_at(p) == DATE && date_at("resign_test/unit2/mu/UDATA/4d530053/=20") == DATE + 60,
+              "with its date and its folder's");
+        SDL_free(back);
+    }
+    /* downloads copied in by hand (#633): signed with their folder's title,
+     * whatever the one their header names, and marked as installed; one
+     * title's, then every title's */
+    {
+        static const char *const k_dirs[3] = {"5345000f/$c/5345000F00000001", "5345000F/$C/5345000F00000002",
+                                              "4d530064/$u/4D53006400000001"};
+        static const uint32_t k_named[3] = {0x5345000f, 0x12345678, 0x4d530064}, k_of[3] = {0x5345000f, 0x5345000f, 0x4d530064};
+        const uint8_t hd[16] = {'0', '0', '0', '0', '0', '0', '0', '0', '0', '1', 0x00, 0x50, 0xF2, 0x00, 0x00, 0x01};
+        uint8_t d[200];
+        char p[300];
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < 3; i++) {
+                memset(d, 0x5a, sizeof(d));
+                memcpy(d + 0x14, "XCSF", 4);
+                wr32(d + 0x18, 0x90);
+                wr32(d + 0x20, i);                      /* (the first as it is on a disc) */
+                wr32(d + 0x24, k_named[i]);
+                snprintf(p, sizeof(p), "resign_test/dl/Partition1/TDATA/%s", k_dirs[i]);
+                SDL_CreateDirectory(p);
+                snprintf(p, sizeof(p), "resign_test/dl/Partition1/TDATA/%s/ContentMeta.xbx", k_dirs[i]);
+                save(p, d, sizeof(d));
+            }
+            CHECK(xi_resign_downloads("resign_test/dl", pass ? 0 : 0x5345000f) == (pass ? 3 : 2), "how many were signed (%d)",
+                  pass);
+            for (int i = 0; i < 3; i++) {
+                snprintf(p, sizeof(p), "resign_test/dl/Partition1/TDATA/%s/ContentMeta.xbx", k_dirs[i]);
+                size_t n = 0;
+                uint8_t *o = read_all(p, &n), id[4], ck[20], sig[20];
+                wr32(id, k_of[i]);
+                nc_hmac_sha1(hd, 16, id, 4, NULL, 0, ck);
+                nc_hmac_sha1(ck, 20, o + 0x14, 0x90 - 0x14, NULL, 0, sig);
+                CHECK(n == sizeof(d) && (memcmp(o, sig, 20) == 0) == (pass || i < 2), "download %d, pass %d", i, pass);
+                CHECK(o[0x20] == (pass || i < 2 ? i | 1 : i), "installed (%d, pass %d): %02x", i, pass, o[0x20]);
+                CHECK(o[0x21] == 0 && o[0x28] == 0x5a && o[0x90] == 0x5a && o[n - 1] == 0x5a, "the rest as it was");
+                SDL_free(o);
+            }
+            CHECK(xi_resign_downloads("resign_test/dl", pass ? 0 : 0x5345000f) == 0, "signed already (%d)", pass);
+        }
     }
     printf("%s\n", g_fail ? "xemu_resign_test: FAILED" : "xemu_resign_test: ok");
     return g_fail != 0;

@@ -11,6 +11,7 @@
 #include <roapi.h>
 #include <winstring.h>
 #include <initguid.h>
+#include <windows.applicationmodel.core.h>
 #include <windows.ui.core.h>
 #include <windows.system.userprofile.h>
 
@@ -72,7 +73,7 @@ typedef struct {
     ULONG(STDMETHODCALLTYPE *AddRef)(Insp *);
     ULONG(STDMETHODCALLTYPE *Release)(Insp *);
     void *GetIids, *GetRuntimeClassName, *GetTrustLevel;
-    void *m[8];     /* the interface's own */
+    void *m[10];    /* the interface's own */
 } InspVtbl;
 struct Insp {
     const InspVtbl *v;
@@ -105,6 +106,94 @@ void uwp_exit(void)
         ((HRESULT(STDMETHODCALLTYPE *)(Insp *))e->v->m[0])(e);    /* Exit */
         e->v->Release(e);
     }
+}
+
+/* Windows.UI.Popups.IMessageDialogFactory */
+static const GUID k_iid_message = {0x2d161777, 0xa66f, 0x4ea5, {0xbb, 0x87, 0x79, 0x3f, 0xfa, 0x49, 0x41, 0xf2}};
+
+static HSTRING hstring(const char *s)
+{
+    wchar_t w[512];
+    HSTRING h = NULL;
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, w, sizeof(w) / sizeof(w[0]));
+    return n > 0 && SUCCEEDED(WindowsCreateString(w, (UINT32)n - 1, &h)) ? h : NULL;
+}
+
+void uwp_message(const char *title, const char *msg, int max_s)
+{
+    static const wchar_t name[] = L"Windows.UI.Popups.MessageDialog";
+    HSTRING_HEADER hh;
+    HSTRING hs, ht = hstring(title), hm = hstring(msg);
+    Insp *f = NULL, *d = NULL, *op = NULL;
+    IAsyncInfo *i = NULL;
+    const HRESULT ro = RoInitialize(RO_INIT_MULTITHREADED);
+    HRESULT hr = WindowsCreateStringReference(name, (UINT32)(sizeof(name) / sizeof(name[0]) - 1), &hh, &hs);
+    if (SUCCEEDED(hr)) {
+        hr = RoGetActivationFactory(hs, &k_iid_message, (void **)&f);
+    }
+    if (SUCCEEDED(hr)) {                /* CreateWithTitle */
+        hr = ((HRESULT(STDMETHODCALLTYPE *)(Insp *, HSTRING, HSTRING, Insp **))f->v->m[1])(f, hm, ht, &d);
+    }
+    if (SUCCEEDED(hr)) {                /* ShowAsync */
+        hr = ((HRESULT(STDMETHODCALLTYPE *)(Insp *, Insp **))d->v->m[9])(d, &op);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = op->v->QueryInterface(op, &IID_IAsyncInfo, (void **)&i);
+    }
+    AsyncStatus st = Started;
+    for (int n = 0; SUCCEEDED(hr) && n < max_s * 20 && st == Started; n++) {
+        SDL_Delay(50);
+        hr = i->lpVtbl->get_Status(i, &st);
+    }
+    nc_log("xbased-app", "the message: %08lx, status %d", (unsigned long)hr, (int)st);
+    if (i) {
+        i->lpVtbl->Release(i);
+    }
+    Insp *const o[] = {op, d, f};
+    for (int n = 0; n < 3; n++) {
+        if (o[n]) {
+            o[n]->v->Release(o[n]);
+        }
+    }
+    WindowsDeleteString(ht);
+    WindowsDeleteString(hm);
+    if (SUCCEEDED(ro)) {
+        RoUninitialize();
+    }
+}
+
+bool uwp_restart(void)
+{
+    __x_ABI_CWindows_CApplicationModel_CCore_CICoreApplication3 *a =
+        (void *)core_app(&IID___x_ABI_CWindows_CApplicationModel_CCore_CICoreApplication3);
+    __FIAsyncOperation_1_AppRestartFailureReason *op = NULL;
+    HRESULT hr = a ? a->lpVtbl->RequestRestartAsync(a, NULL, &op) : E_NOINTERFACE;
+    if (SUCCEEDED(hr) && op) {
+        /* it ends this process; an answer is why it didn't */
+        IAsyncInfo *i = NULL;
+        AsyncStatus st = Started;
+        hr = op->lpVtbl->QueryInterface(op, &IID_IAsyncInfo, (void **)&i);
+        for (int n = 0; n < 500 && i && st == Started; n++) {
+            SDL_PumpEvents();
+            SDL_Delay(10);
+            i->lpVtbl->get_Status(i, &st);
+        }
+        __x_ABI_CWindows_CApplicationModel_CCore_CAppRestartFailureReason why = AppRestartFailureReason_Other;
+        if (st == Completed) {
+            op->lpVtbl->GetResults(op, &why);
+        }
+        nc_log("xbased-app", "the console didn't start the app again (status %d, reason %d)", (int)st, (int)why);
+        if (i) {
+            i->lpVtbl->Release(i);
+        }
+        op->lpVtbl->Release(op);
+    } else {
+        nc_log("xbased-app", "the console can't start the app again: %08lx", (unsigned long)hr);
+    }
+    if (a) {
+        a->lpVtbl->Release(a);
+    }
+    return false;
 }
 
 int uwp_user_languages(char tags[][16], int max)
@@ -283,6 +372,17 @@ unsigned long long uwp_mem_limit(void)
         }
     }
     return s_lim;
+}
+
+unsigned long long uwp_mem_usage(void)
+{
+    UINT64 used = 0;
+    Insp *m = mem_manager();
+    if (m) {
+        ((HRESULT(STDMETHODCALLTYPE *)(Insp *, UINT64 *))m->v->m[0])(m, &used);
+        m->v->Release(m);
+    }
+    return used;
 }
 
 /* LocalState without the Windows Runtime: an app container's LOCALAPPDATA

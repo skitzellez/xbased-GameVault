@@ -125,10 +125,11 @@ static_assert(JS_PF >= -256, "the private state within the unscaled forms' reach
 static_assert(offsetof(JitState, af_aux) == offsetof(JitState, pf_res) + 4, "pf_res, af_aux are a pair");
 
 /* Why generated code left for the C side (exit_info). */
-/* EXIT_REFCW_BYPASS: a bypass translation (a hook skipped once) made for
+/* EXIT_STALE(_BYPASS): the block's guest code isn't what it was made from
+ * (Translator::self_check). EXIT_REFCW_BYPASS: a bypass translation (a hook skipped once) made for
  * another x87 precision. EXIT_UNMMX(_BYPASS): an x87 block found registers
  * holding MMX values (a state loaded, FRSTOR): made x87 values first. */
-enum { EXIT_NONE, EXIT_INTERP, EXIT_REFCW, EXIT_REFCW_BYPASS, EXIT_UNMMX, EXIT_UNMMX_BYPASS };
+enum { EXIT_NONE, EXIT_INTERP, EXIT_REFCW, EXIT_REFCW_BYPASS, EXIT_UNMMX, EXIT_UNMMX_BYPASS, EXIT_STALE, EXIT_STALE_BYPASS };
 
 /* The x87 cache's state at a point: TOP's change since the block's start,
  * the slots in d8-d15 (relative to the entry TOP) and which changed, the
@@ -173,6 +174,7 @@ struct Exit {
 struct Block {
     uint32_t eip = 0, end = 0;
     uint32_t *code = nullptr, *code_end = nullptr;
+    uint32_t *entry = nullptr;      /* where it's run from: code, or the look at its guest code first (self_check) */
     bool bypass = false, dead = false, probe = false;
     bool checked = false;   /* made with its accesses through the window table (grp_checked) */
     uint16_t slow = 0;      /* its accesses the host made for it (nc_cpu_grp_slow) */
@@ -206,6 +208,10 @@ Block *translate_block(NcCpu *cpu, uint32_t eip, bool bypass);
 
 /* The block at eip made with its accesses through the window table (jit.cpp) */
 bool grp_checked(NcCpu *cpu, uint32_t eip);
+
+/* Whether the blocks on guest page p look at their own code each time they
+ * run (jit.cpp; NcCpuConfig code_page, asked for the page's first one) */
+bool page_checked(NcCpu *cpu, uint32_t p);
 
 /* What translate.cpp needs from the runtime (jit.cpp). */
 struct Runtime {

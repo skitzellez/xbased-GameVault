@@ -11,37 +11,39 @@
  * key, data), the title key being HMAC-SHA1(certificate key, the XBE
  * certificate's signature key)[0:16]; locked to the console = HMAC-SHA1(HD
  * key, roamable). Downloaded content's ContentMeta.xbx: HMAC-SHA1(HMAC-SHA1
- * (HD key, title id), its header). xbased's kernel signs as a console whose
+ * (HD key, its folder's title id), its header). xbased's kernel signs as a console whose
  * title keys are zero and whose HD key is its EEPROM's (native/kernel/ex.c,
  * nc_kernel_set_hd_key). A signature is looked for where games put it (the
  * start, 4, the end, the end before padding, a .sig file beside) and
- * replaced only when it checks with xemu's keys; a file whose signature
- * isn't found stays as it was.
+ * replaced only when it checks with xemu's keys. Every game has its own
+ * places, so a file whose signatures aren't found (or its header's alone,
+ * with others over it perhaps) stays as it was, and the kernel accepts it as
+ * the game checks it (native/kernel/save_sig.c), by the note each title
+ * brought in gets (note_saves).
  *
  * The certificate key comes from the BIOS's 2BL (RC4 under the boot ROM's
  * key at 0x1A5; the 24 KiB below the flash's last 512 bytes), found by the
- * EEPROM key before it (its HMAC midstates); the HD key from the EEPROM's
- * encrypted section. Neither is kept.
+ * EEPROM key before it (its HMAC midstates), and isn't kept; the HD key, in
+ * the note, from the EEPROM's encrypted section.
  */
 #include "native/app/ui/xemu_import.h"
 #include "native/app/ui/config.h"
 #include "native/app/ui/library.h"
 #include "native/core/nc.h"
+#include "native/kernel/host_name.h"
 #include "native/kernel/save_mac.h"
+#include "native/kernel/save_sig.h"
 #include "native/kernel/xc_crypto.h"
 
 #include <SDL3/SDL.h>
 #include <ctype.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
-#ifdef _WIN32
-#include <sys/utime.h>
-#else
-#include <utime.h>
-#endif
 
 /* raw deflate, for a qcow2 image's compressed clusters */
 #define STB_IMAGE_IMPLEMENTATION
@@ -697,7 +699,10 @@ static FxEntry *fatx_list(Fatx *f, uint32_t first, int *n)
             e->attr = buf[o + 1];
             e->first = rd32le(buf + o + 0x2C);
             e->size = rd32le(buf + o + 0x30);
-            e->written = rd32le(buf + o + 0x34);
+            e->written = rd32le(buf + o + 0x38);    /* 0x34 is when it was made */
+            if (!e->written) {
+                e->written = rd32le(buf + o + 0x34);
+            }
         }
     }
 done:
@@ -769,13 +774,19 @@ static void add_title(Run *r, uint32_t id)
     }
 }
 
-static void set_time(const char *path, uint32_t fat)
+/* A file's date, or a folder's once its contents are in: a title lists its
+ * saves by their folders' (#646) */
+static void set_date(const char *path, time_t t)
 {
-    const time_t t = fat_time(fat);
     if (t > 0) {
-        struct utimbuf u = {t, t};
-        utime(path, &u);
+        const struct timespec ts[2] = {{.tv_sec = t}, {.tv_sec = t}};
+        utimensat(AT_FDCWD, path, ts, 0);
     }
+}
+
+static time_t date_of(const SDL_PathInfo *pi)
+{
+    return (time_t)(pi->modify_time / 1000000000);
 }
 
 /* A FATX tree (dir's first cluster) into host folder to; rel the path from
@@ -793,11 +804,13 @@ static void copy_tree(Run *r, uint32_t first, const char *to, const char *rel, i
         if (!name_ok(e[i].name)) {
             continue;
         }
-        char p[1300], rp[300];
-        snprintf(p, sizeof(p), "%s/%s", to, e[i].name);
-        snprintf(rp, sizeof(rp), "%s/%s", rel, e[i].name);
+        char name[3 * sizeof(e->name)], p[1300], rp[300];
+        nc_name_to_host(e[i].name, name, sizeof(name));
+        snprintf(p, sizeof(p), "%s/%s", to, name);
+        snprintf(rp, sizeof(rp), "%s/%s", rel, name);
         if (e[i].attr & 0x10) {
             copy_tree(r, e[i].first, p, rp, depth + 1);
+            set_date(p, fat_time(e[i].written));
             continue;
         }
         SDL_IOStream *out = SDL_IOFromFile(p, "wb");
@@ -819,7 +832,7 @@ static void copy_tree(Run *r, uint32_t first, const char *to, const char *rel, i
             left -= k;
         }
         SDL_CloseIO(out);
-        set_time(p, e[i].written);
+        set_date(p, fat_time(e[i].written));
         if (r->nfiles < MAX_FILES) {
             snprintf(r->files[r->nfiles++], sizeof(r->files[0]), "%s", rp);
         } else {
@@ -1157,9 +1170,7 @@ static void write_bytes(const char *p, uint32_t off, const uint8_t *b, size_t le
         SDL_CloseIO(io);
     }
     if (dated) {
-        const time_t t = (time_t)(pi.modify_time / 1000000000);
-        struct utimbuf u = {t, t};
-        utime(p, &u);
+        set_date(p, date_of(&pi));
     }
 }
 
@@ -1168,25 +1179,30 @@ static void write_at(const char *p, uint32_t off, const uint8_t sig[20])
     write_bytes(p, off, sig, 20);
 }
 
-/* ContentMeta.xbx: its header [0x14, header size) signed at 0 with
- * HMAC(HMAC(HD key, title id at 0x24), header). */
-static bool resign_content(const char *p, const uint8_t *d, size_t n, const Keys *k, bool to_xemu)
+/* A download's signature (its ContentMeta.xbx's first 20 bytes): its header
+ * [0x14, header size) under HMAC(HD key, title id). The title is its TDATA
+ * folder's, which a game and the console's dashboard check it with; the one
+ * its header names (0x24) can be another. False: no header there. */
+static bool content_sig(const uint8_t hd[16], uint32_t title, const uint8_t *d, size_t n, uint8_t sig[20])
 {
-    if (n < 0x28) {
-        return false;
-    }
-    const uint32_t size = rd32le(d + 0x18);
+    const uint32_t size = n >= 0x28 ? rd32le(d + 0x18) : 0;
     if (size <= 0x14 || size > n) {
         return false;
     }
-    uint8_t ck[20], sig[20];
-    hmac(to_xemu ? k->dst_hd : k->src_hd, 16, d + 0x24, 4, ck);
+    const uint8_t id[4] = {(uint8_t)title, (uint8_t)(title >> 8), (uint8_t)(title >> 16), (uint8_t)(title >> 24)};
+    uint8_t ck[20];
+    hmac(hd, 16, id, 4, ck);
     hmac(ck, 20, d + 0x14, size - 0x14, sig);
-    if (memcmp(d, sig, 20)) {
+    return true;
+}
+
+static bool resign_content(const char *p, const uint8_t *d, size_t n, uint32_t title, const Keys *k, bool to_xemu)
+{
+    uint8_t sig[20];
+    if (!content_sig(to_xemu ? k->dst_hd : k->src_hd, title, d, n, sig) || memcmp(d, sig, 20)) {
         return false;
     }
-    hmac(to_xemu ? k->src_hd : k->dst_hd, 16, d + 0x24, 4, ck);
-    hmac(ck, 20, d + 0x14, size - 0x14, sig);
+    content_sig(to_xemu ? k->src_hd : k->dst_hd, title, d, n, sig);
     write_at(p, 0, sig);
     return true;
 }
@@ -1336,47 +1352,171 @@ static bool find_sig_zeroed(int fi, const uint8_t *d, uint32_t n, const uint8_t 
     return found;
 }
 
-/* A save in blocks of a power of two, each its data and then its signature
- * over it, the last one shorter (Scarface: 8 KiB blocks, its profile
- * "damaged" after the import, #646). The first block's tells the size; each
- * block whose signature is there is one hit. Into *hits (grown); how many. */
+/* A save in blocks, from at on: each len bytes of data and then the
+ * signature over them, the last block shorter. Each whose signature is there
+ * is one hit, none when the first one's isn't. Into *hits (grown); how many. */
+static int find_blocks_at(int fi, const uint8_t *d, uint32_t n, const uint8_t auth[16], const uint8_t hd[16],
+                          uint32_t at, uint32_t len, Hit **hits, int nh, int *cap)
+{
+    uint8_t sig[2][20];
+    if (at >= n || len < 4 || len > n - at || n - at - len < 20) {
+        return 0;
+    }
+    hmac(auth, 16, d + at, len, sig[ROAM]);
+    hmac(hd, 16, sig[ROAM], 20, sig[NOROAM]);
+    if (memcmp(d + at + len, sig[ROAM], 20) && memcmp(d + at + len, sig[NOROAM], 20)) {
+        return 0;
+    }
+    const uint32_t bs = len + 20;
+    const int blocks = (int)((n - at + bs - 1) / bs);
+    Hit *t = realloc(*hits, (size_t)(*cap + blocks) * sizeof(Hit));     /* (the room there was is the other files') */
+    if (!t) {
+        return 0;
+    }
+    *hits = t;
+    *cap += blocks;
+    int k = 0;
+    for (uint32_t a = at; a < n; a += bs) {
+        const uint32_t e = n - a > bs ? a + bs : n;
+        if (e - a <= 20) {
+            break;
+        }
+        hmac(auth, 16, d + a, e - 20 - a, sig[ROAM]);
+        hmac(hd, 16, sig[ROAM], 20, sig[NOROAM]);
+        for (int kind = 0; kind < 2; kind++) {
+            if (!memcmp(d + e - 20, sig[kind], 20)) {
+                (*hits)[nh + k++] = (Hit){fi, a, e - 20, kind, -1, e - 20};
+                break;
+            }
+        }
+    }
+    return k;
+}
+
+/* Blocks of a power of two with their signatures from the file's start
+ * (Scarface: 8 KiB, its profile "damaged" after the import, #646) */
 static int find_block_chain(int fi, const uint8_t *d, uint32_t n, const uint8_t auth[16], const uint8_t hd[16],
                             Hit **hits, int nh, int *cap)
 {
     for (uint32_t bs = 256; bs <= (1u << 16) && bs < n; bs <<= 1) {
-        uint8_t sig[2][20];
-        hmac(auth, 16, d, bs - 20, sig[ROAM]);
-        hmac(hd, 16, sig[ROAM], 20, sig[NOROAM]);
-        if (memcmp(d + bs - 20, sig[ROAM], 20) && memcmp(d + bs - 20, sig[NOROAM], 20)) {
-            continue;
+        const int k = find_blocks_at(fi, d, n, auth, hd, 0, bs - 20, hits, nh, cap);
+        if (k) {
+            return k;
         }
-        const int blocks = (int)((n + bs - 1) / bs);
-        if (nh + blocks > *cap) {
-            Hit *t = realloc(*hits, (size_t)(nh + blocks + *cap) * sizeof(Hit));
-            if (!t) {
-                return 0;
+    }
+    return 0;
+}
+
+/* Blocks after a header signed at hdr, of a size it holds (Serious Sam II:
+ * 12 bytes, 8192 one of its words, their signature, then blocks of 8192 with
+ * theirs after each: the header's alone was replaced, the save "damaged",
+ * #646) */
+static int find_header_chain(int fi, const uint8_t *d, uint32_t n, const uint8_t auth[16], const uint8_t hd[16],
+                             uint32_t hdr, Hit **hits, int nh, int *cap)
+{
+    for (uint32_t o = 0; o + 4 <= hdr; o += 4) {
+        const uint32_t v = rd32le(d + o);
+        const int k = v >= 64 ? find_blocks_at(fi, d, n, auth, hd, hdr + 20, v, hits, nh, cap) : 0;
+        if (k) {
+            return k;
+        }
+    }
+    return 0;
+}
+
+/* The last look, when no place above holds one (NASCAR Thunder 2004's saves,
+ * Spy vs Spy's and Gotcha!'s among those left the other console's, #646): a
+ * signature anywhere in the file over data that starts in its first 64 bytes
+ * and ends at any 4-byte step, or in a file over 64 KiB at a 512-byte one, a
+ * length its first bytes hold, or near its end. The data is hashed once from
+ * each start, the signature worked out at every end from there and looked
+ * for among the file's bytes. *left: bytes an import may still hash so. Into
+ * hits (up to max); how many. */
+#define DEEP_FILE  (1u << 20)
+#define DEEP_BYTES (2ull << 30)
+static int find_sig_deep(int fi, const uint8_t *d, uint32_t n, const uint8_t auth[16], const uint8_t hd[16], Hit *hits,
+                         int max, uint64_t *left)
+{
+    if (n < 44 || n > DEEP_FILE) {
+        return 0;
+    }
+    /* where each 4 bytes are: chains by their hash */
+    enum { HB = 16 };
+    int32_t *head = malloc(sizeof(int32_t) << HB), *next = malloc(sizeof(int32_t) * n);
+    if (!head || !next) {
+        free(head);
+        free(next);
+        return 0;
+    }
+    memset(head, 0xFF, sizeof(int32_t) << HB);
+    for (uint32_t i = 0; i + 20 <= n; i++) {
+        const uint32_t h = rd32le(d + i) * 2654435761u >> (32 - HB);
+        next[i] = head[h];
+        head[h] = (int32_t)i;
+    }
+    NcSha1 in, out, hin, hout;          /* the two keys' first blocks */
+    uint8_t pad[4][64];
+    for (int i = 0; i < 64; i++) {
+        const uint8_t a = i < 16 ? auth[i] : 0, h = i < 16 ? hd[i] : 0;
+        pad[0][i] = a ^ 0x36, pad[1][i] = a ^ 0x5C, pad[2][i] = h ^ 0x36, pad[3][i] = h ^ 0x5C;
+    }
+    NcSha1 *const ks[4] = {&in, &out, &hin, &hout};
+    for (int i = 0; i < 4; i++) {
+        nc_sha1_init(ks[i]);
+        nc_sha1_update(ks[i], pad[i], 64);
+    }
+    const bool small = n <= (1u << 16);
+    int k = 0;
+    for (uint32_t a = 0; a < 64 && k < max; a += n <= (1u << 14) ? 1 : 4) {
+        NcSha1 run = in;
+        uint32_t at = a;
+        for (uint32_t e = a + 4; e <= n && k < max; e++) {
+            bool cut = n - e <= 64 || (small ? !(e & 3) || !((n - e) & 3) : !(e & 511) || !((e - a) & 511));
+            for (uint32_t o = 0; !cut && !small && o < 64; o += 4) {
+                const uint32_t v = rd32le(d + o);
+                cut = e == v || e - a == v || (e > o + 4 && e - o - 4 == v);
             }
-            *hits = t;
-            *cap += nh + blocks;
-        }
-        int k = 0;
-        for (uint32_t a = 0; a < n; a += bs) {
-            const uint32_t e = n - a > bs ? a + bs : n;
-            if (e - a <= 20) {
+            if (!cut) {
+                continue;
+            }
+            const uint64_t cost = (e - at) + 320;
+            if (*left < cost) {
+                a = 64;
                 break;
             }
-            hmac(auth, 16, d + a, e - 20 - a, sig[ROAM]);
-            hmac(hd, 16, sig[ROAM], 20, sig[NOROAM]);
-            for (int kind = 0; kind < 2; kind++) {
-                if (!memcmp(d + e - 20, sig[kind], 20)) {
-                    (*hits)[nh + k++] = (Hit){fi, a, e - 20, kind, -1, e - 20};
+            *left -= cost;
+            nc_sha1_update(&run, d + at, e - at);
+            at = e;
+            uint8_t sig[2][20];
+            NcSha1 t = run, u = out;
+            nc_sha1_final(&t, sig[ROAM]);
+            nc_sha1_update(&u, sig[ROAM], 20);
+            nc_sha1_final(&u, sig[ROAM]);
+            t = hin, u = hout;
+            nc_sha1_update(&t, sig[ROAM], 20);
+            nc_sha1_final(&t, sig[NOROAM]);
+            nc_sha1_update(&u, sig[NOROAM], 20);
+            nc_sha1_final(&u, sig[NOROAM]);
+            for (int kind = 0; kind < 2 && k < max; kind++) {
+                for (int32_t i = head[rd32le(sig[kind]) * 2654435761u >> (32 - HB)]; i >= 0; i = next[i]) {
+                    bool taken = (uint32_t)i + 20 > a && (uint32_t)i < e;
+                    if (memcmp(d + i, sig[kind], 20) || taken) {
+                        continue;
+                    }
+                    for (int j = 0; j < k; j++) {
+                        taken |= hits[j].off == (uint32_t)i;
+                    }
+                    if (!taken) {
+                        hits[k++] = (Hit){fi, a, e, kind, -1, (uint32_t)i};
+                    }
                     break;
                 }
             }
         }
-        return k;
     }
-    return 0;
+    free(head);
+    free(next);
+    return k;
 }
 
 /* Hit h's data signed under key (its roaming signature): [a, b) of d, and
@@ -1479,6 +1619,7 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
     int cap = r->nfiles * 6 + 1;
     Hit *hits = calloc((size_t)cap, sizeof(Hit));
     int nh = 0;
+    uint64_t deep = DEEP_BYTES;
     bool nokey[MAX_TITLES] = {0};
     for (int fi = 0; hits && fi < r->nfiles; fi++) {
         if (r->again && !r->nosig[fi]) {
@@ -1509,7 +1650,7 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
             continue;
         }
         if (!SDL_strcasecmp(base_name(rel), "ContentMeta.xbx")) {
-            if (resign_content(p, d, n, k, to_xemu)) {
+            if (resign_content(p, d, n, tid, k, to_xemu)) {
                 rep->resigned++;
                 LOG("%s: content signature replaced\n", rel);
             } else {
@@ -1534,6 +1675,7 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
         Hit h;
         const uint8_t *auth = to_xemu ? xb_auth(k, ti) : k->auth[ti], *hd = to_xemu ? k->dst_hd : k->src_hd;
         bool found = find_sig(r, root, fi, d, (uint32_t)n, auth, hd, &h);
+        const int heads = nh;
         const int nhead = find_header_sigs(fi, d, (uint32_t)n, auth, hd, found ? &h : NULL, hits + nh);
         for (int i = 0; i < nhead; i++) {
             hits[nh + i].title = ti;
@@ -1572,14 +1714,49 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
         }
         nerf += nblk;
         nh += nblk;
+        int nchain = 0;
+        for (int i = 0; i < nhead && !nchain; i++) {
+            nchain = find_header_chain(fi, d, (uint32_t)n, auth, hd, hits[heads + i].off, &hits, nh, &cap);
+        }
+        for (int i = 0; i < nchain; i++) {
+            hits[nh + i].title = ti;
+        }
+        if (nchain) {
+            LOG("%s: %s signatures of %d blocks of %u bytes after its header\n", rel,
+                hits[nh].kind == NOROAM ? "console" : "roaming", nchain, hits[nh].b - hits[nh].a + 20);
+        }
+        nh += nchain;
         if (!found && !nhead && !nerf) {
             found = find_sig_zeroed(fi, d, (uint32_t)n, auth, hd, &h) || find_sig_wide(fi, d, (uint32_t)n, auth, hd, &h);
             h.title = ti;
+        }
+        if (!found && !nerf && nh == heads + nhead) {   /* (or its header's alone) */
+            const int nd = find_sig_deep(fi, d, (uint32_t)n, auth, hd, hits + nh, 4, &deep);
+            for (int i = 0, at = nh; i < nd; i++) {
+                bool have = false;
+                for (int j = heads; j < heads + nhead; j++) {
+                    have |= hits[j].off == hits[at + i].off;
+                }
+                if (have) {
+                    continue;
+                }
+                hits[nh] = hits[at + i];
+                hits[nh].title = ti;
+                LOG("%s: %s signature of [%u, %u) at %u\n", rel, hits[nh].kind == NOROAM ? "console" : "roaming",
+                    hits[nh].a, hits[nh].b, hits[nh].off);
+                nh++;
+                nerf++;
+            }
         }
         if (found) {
             hits[nh++] = h;
             LOG("%s: %s signature of [%u, %u) at %s+%u%s\n", rel, h.kind == NOROAM ? "console" : "roaming", h.a, h.b,
                 h.holder >= 0 ? r->files[h.holder] : "itself", h.off, h.zeroed ? " (its place zeros)" : "");
+        } else if (nhead && nh == heads + nhead && !to_xemu) {
+            /* one over what follows may cover the header's, and be wrong
+             * with that one changed: the kernel takes them as they are */
+            nh = heads;
+            LOG("%s: only its header's found, left as it was\n", rel);
         } else if (!nhead && !nerf) {
             rep->unsigned_files++;
             r->nosig[fi] = true;
@@ -1659,6 +1836,20 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
     free(ord);
     free(placed);
     free(hits);
+}
+
+/* The titles brought in noted, with the console they come from (its HD key
+ * known or not): the signatures left as they were are accepted as the games
+ * check them (native/kernel/save_sig.c). */
+static void note_saves(const Run *r, const Keys *k, const char *hdd, bool console)
+{
+    for (int i = 0; i < r->ntitles; i++) {
+        const uint8_t *title_key = NULL;
+        for (int j = 0; j < k->n && k->have_cert && !k->retail; j++) {
+            title_key = k->ids[j] == r->titles[i] && k->have[j] ? k->auth[j] : title_key;
+        }
+        nc_save_sig_note(hdd, r->titles[i], title_key, console ? k->src_hd : NULL);
+    }
 }
 
 /* ------------------------------------------------------------ xemu.toml */
@@ -1865,6 +2056,7 @@ static int import_thread(void *arg)
         k->retail ? "the retail one, not read from the BIOS: " : "found", k->retail ? k->why : "");
     title_keys(r, k);
     resign(r, p1, k, &rep, false);
+    note_saves(r, k, g_hdd, true);
     LOG("%d files of %d titles, %d signatures replaced, %d files without one found, %d titles without their game\n",
         rep.files, rep.titles, rep.resigned, rep.unsigned_files, rep.no_key);
     if (r->titles_full || r->files_full) {
@@ -1952,6 +2144,7 @@ static void copy_host_tree(Run *r, const char *from, const char *to, const char 
         }
         if (pi.type == SDL_PATHTYPE_DIRECTORY) {
             copy_host_tree(r, src, dst, rp, depth + 1);
+            set_date(dst, date_of(&pi));
             continue;
         }
         if (pi.type != SDL_PATHTYPE_FILE || pi.size > MAX_FILE) {
@@ -1967,9 +2160,7 @@ static void copy_host_tree(Run *r, const char *from, const char *to, const char 
             snprintf(r->err, sizeof(r->err), "%s can't be written", dst);
         }
         SDL_free(d);
-        const time_t t = (time_t)(pi.modify_time / 1000000000);
-        struct utimbuf u = {t, t};
-        utime(dst, &u);
+        set_date(dst, date_of(&pi));
         if (r->nfiles < MAX_FILES) {
             snprintf(r->files[r->nfiles++], sizeof(r->files[0]), "%s", rp);
         } else {
@@ -2154,6 +2345,7 @@ static int folder_thread(void *arg)
         rep.unsigned_files = again.unsigned_files;
         rep.no_key = again.no_key;
     }
+    note_saves(r, k, g_hdd, own_eeprom || xemu_eeprom);
     LOG("%d files of %d titles, %d signatures replaced, %d files without one found, %d titles without their game\n",
         rep.files, rep.titles, rep.resigned, rep.unsigned_files, rep.no_key);
     if (r->titles_full || r->files_full) {
@@ -2280,6 +2472,7 @@ static void copy_content_tree(Run *r, const char *from, const char *to, int dept
         }
         if (pi.type == SDL_PATHTYPE_DIRECTORY) {
             copy_content_tree(r, src, dst, depth + 1);
+            set_date(dst, date_of(&pi));
             continue;
         }
         if (pi.type != SDL_PATHTYPE_FILE) {
@@ -2290,9 +2483,7 @@ static void copy_content_tree(Run *r, const char *from, const char *to, int dept
             snprintf(r->err, sizeof(r->err), "%s can't be written", dst);
             break;
         }
-        const time_t t = (time_t)(pi.modify_time / 1000000000);
-        struct utimbuf u = {t, t};
-        utime(dst, &u);
+        set_date(dst, date_of(&pi));
         r->nfiles++;
     }
     SDL_free(names);
@@ -2478,64 +2669,63 @@ bool xi_take_report(XiReport *out)
 
 /* ------------------------------------------------------------ downloads */
 
-/* ContentMeta.xbx files under dir, depth levels down: each one signed for
- * this console (HMAC(HMAC(HD key, its title id at 0x24), its header) at 0),
- * re-signed where it isn't. */
-static int resign_tree(const char *dir, int depth, const uint8_t hd[16])
+typedef struct {
+    uint8_t hd[16];
+    uint32_t only, title;   /* the title asked for (0: every one's); the one being signed */
+    int depth, done;        /* folders still to go down; how many were re-signed */
+} Signing;
+
+/* a title's folder in TDATA: each ContentMeta.xbx in it, three folders down
+ * at most, signed for this console where it isn't, and marked as installed
+ * (0x20), as the console leaves one it installs. A download taken from the
+ * disc it came on isn't: signed so, the dashboard showed ToeJam & Earl III's
+ * with an arrow instead of a tick, and the game refused them (#633). */
+static SDL_EnumerationResult SDLCALL sign_in(void *ud, const char *dir, const char *name)
 {
-    int done = 0, n = 0;
-    char **names = SDL_GlobDirectory(dir, NULL, 0, &n);
-    for (int i = 0; names && i < n; i++) {
-        char p[1400];
-        snprintf(p, sizeof(p), "%s/%s", dir, names[i]);
-        SDL_PathInfo pi;
-        if (!SDL_GetPathInfo(p, &pi)) {
-            continue;
-        }
-        if (pi.type == SDL_PATHTYPE_DIRECTORY && depth > 0) {
-            done += resign_tree(p, depth - 1, hd);
-            continue;
-        }
-        if (pi.type != SDL_PATHTYPE_FILE || SDL_strcasecmp(names[i], "ContentMeta.xbx")) {
-            continue;
-        }
+    Signing *s = ud;
+    char p[1400];
+    snprintf(p, sizeof(p), "%s%s", dir, name);
+    if (!SDL_strcasecmp(name, "ContentMeta.xbx")) {
         size_t len = 0;
-        uint8_t *d = load(p, &len);
-        const uint32_t size = d && len >= 0x28 ? rd32le(d + 0x18) : 0;
-        if (size > 0x14 && size <= len) {
-            uint8_t ck[20], sig[20];
-            hmac(hd, 16, d + 0x24, 4, ck);
-            hmac(ck, 20, d + 0x14, size - 0x14, sig);
-            if (memcmp(d, sig, 20)) {
-                write_at(p, 0, sig);
-                done++;
-            }
+        uint8_t *d = load(p, &len), sig[20];
+        if (d && len >= 0x24 && !memcmp(d + 0x14, "XCSF", 4)) {
+            d[0x20] |= 1;
+        }
+        if (d && content_sig(s->hd, s->title, d, len, sig) && memcmp(d, sig, 20)) {
+            memcpy(d, sig, 20);
+            write_bytes(p, 0, d, 0x24);
+            s->done++;
         }
         SDL_free(d);
+    } else if (s->depth > 0 && is_dir(p)) {
+        s->depth--;
+        SDL_EnumerateDirectory(p, sign_in, s);
+        s->depth++;
     }
-    SDL_free(names);
-    return done;
+    return SDL_ENUM_CONTINUE;
+}
+
+static SDL_EnumerationResult SDLCALL sign_title(void *ud, const char *dir, const char *name)
+{
+    Signing *s = ud;
+    s->title = hex8(name) ? (uint32_t)strtoul(name, NULL, 16) : 0;     /* (its letters in either case) */
+    if (s->title && (!s->only || s->title == s->only)) {
+        char p[1300];
+        snprintf(p, sizeof(p), "%s%s", dir, name);
+        s->depth = 3;
+        SDL_EnumerateDirectory(p, sign_in, s);
+    }
+    return SDL_ENUM_CONTINUE;
 }
 
 int xi_resign_downloads(const char *hdd, uint32_t title_id)
 {
     char tdata[1200];
     snprintf(tdata, sizeof(tdata), "%s/Partition1/TDATA", hdd);
-    char want[16];
-    snprintf(want, sizeof(want), "%08x", title_id);
-    uint8_t hd[16];
-    native_hd_key(hdd, hd);
-    int done = 0, n = 0;
-    char **names = SDL_GlobDirectory(tdata, NULL, 0, &n);
-    for (int i = 0; names && i < n; i++) {
-        if (!SDL_strcasecmp(names[i], want)) {     /* the folder's name in either case */
-            char p[1300];
-            snprintf(p, sizeof(p), "%s/%s", tdata, names[i]);
-            done += resign_tree(p, 3, hd);
-        }
-    }
-    SDL_free(names);
-    return done;
+    Signing s = {.only = title_id};
+    native_hd_key(hdd, s.hd);
+    SDL_EnumerateDirectory(tdata, sign_title, &s);
+    return s.done;
 }
 
 /* ------------------------------------------------------------ memory unit */
@@ -2736,6 +2926,7 @@ static XiReport mu_import_do(void)
         LOG("keys: none (no xemu settings or EEPROM): the signatures left as they were\n");
         rep.no_keys = true;
     }
+    note_saves(r, k, g_hdd, !rep.no_keys);
     LOG("%d files of %d titles, %d signatures replaced, %d files without one found, %d titles without their game\n",
         rep.files, rep.titles, rep.resigned, rep.unsigned_files, rep.no_key);
     if (r->titles_full || r->files_full) {
@@ -2815,8 +3006,10 @@ static uint32_t mi_dir(MuImg *m, const char *dir, int depth)
 {
     int n = 0, count = 0;
     char **names = SDL_GlobDirectory(dir, NULL, 0, &n);
+    char name[256];                     /* as the console has it */
     for (int i = 0; names && i < n; i++) {
-        count += name_ok(names[i]) && strlen(names[i]) <= 42;
+        nc_name_from_host(names[i], name, sizeof(name));
+        count += name_ok(names[i]) && strlen(name) <= 42;
     }
     const uint32_t nc = count ? (uint32_t)(count + 255) / 256 : 1;
     const uint32_t first = mi_alloc(m, nc);
@@ -2829,7 +3022,8 @@ static uint32_t mi_dir(MuImg *m, const char *dir, int depth)
     }
     int e = 0;
     for (int i = 0; names && i < n && !m->full; i++) {
-        const size_t len = strlen(names[i]);
+        nc_name_from_host(names[i], name, sizeof(name));
+        const size_t len = strlen(name);
         if (!name_ok(names[i]) || len > 42) {
             continue;
         }
@@ -2866,7 +3060,7 @@ static uint32_t mi_dir(MuImg *m, const char *dir, int depth)
         memset(de, 0xFF, 64);
         de[0] = (uint8_t)len;
         de[1] = attr;
-        memcpy(de + 2, names[i], len);
+        memcpy(de + 2, name, len);
         wr32le(de + 0x2C, at);
         wr32le(de + 0x30, size);
         const uint32_t made = fat_stamp(pi.create_time), wrote = fat_stamp(pi.modify_time);

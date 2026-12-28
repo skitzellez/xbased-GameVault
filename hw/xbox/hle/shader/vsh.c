@@ -93,7 +93,8 @@ static void op_expr(Buf *b, const Nv2aVshOperation *o)
     case NV2AOP_MUL: put(b, "mulz("); I(0); put(b, ", "); I(1); put(b, ")"); break;
     case NV2AOP_ADD: put(b, "("); I(0); put(b, " + "); I(1); put(b, ")"); break;
     case NV2AOP_MAD:
-        put(b, "(mulz("); I(0); put(b, ", "); I(1); put(b, ") + "); I(2); put(b, ")");
+        put(b, g_hle_glsl_mulz_min ? "(madz(" : "(mulz("); I(0); put(b, ", "); I(1);
+        put(b, g_hle_glsl_mulz_min ? ", " : ") + "); I(2); put(b, g_hle_glsl_mulz_min ? "))" : ")");
         break;
     /* the dot products rounded once (ff.h HLE_NVDOT_GLSL) */
     case NV2AOP_DP3: put(b, "vec4(nvdot(vec4(("); I(0); put(b, ").xyz, 0.0), vec4(("); I(1);
@@ -150,13 +151,7 @@ static void out_write(Buf *b, const Nv2aVshOutput *o, const char *val, bool *fog
         }
         break;
     case NV2ART_ADDRESS:
-        /* ARL floors, but an index the program computes as a whole number
-         * (a bone's, from a byte attribute times 765: i / 255 * 765) can land
-         * a rounding error below it here where the NV2A lands on it: floored,
-         * the vertex took the bone's previous matrix row, and Azurik's model
-         * threw a few of its vertices into the ground. A bias far above fp32's
-         * error at these magnitudes, far below an intended fraction's. */
-        put(b, "    A0 = int(floor(%s.x + 1.0 / 1024.0));\n", val);
+        put(b, "    A0 = int(floor(%s.x + " HLE_ARL_OVER "));\n", val);
         break;
     default:                            /* CONTEXT writes: state programs only */
         break;
@@ -164,12 +159,6 @@ static void out_write(Buf *b, const Nv2aVshOutput *o, const char *val, bool *fog
 }
 
 static const char k_lib[] =
-    HLE_NVDOT_GLSL
-    "vec4 mulz(vec4 a, vec4 b) {\n"
-    "  vec4 r = a * b;\n"
-    "  vec4 z = vec4(equal(a, vec4(0.0))) + vec4(equal(b, vec4(0.0)));\n"
-    "  return mix(r, vec4(0.0), greaterThan(z, vec4(0.0)));\n"
-    "}\n"
     "vec4 dst4(vec4 a, vec4 b) { return vec4(1.0, a.y * b.y, a.z, b.w); }\n"
     "vec4 rcp4(float x) { return vec4(x == 0.0 ? uintBitsToFloat(0x7F800000u) : 1.0 / x); }\n"
     "vec4 rcc4(float x) {\n"
@@ -226,8 +215,8 @@ static void head(Buf *bp, const HleVshKey *k)
     if (k->wbuf) {      /* W-buffering: perspective-correct w for the depth */
         put(&b, "layout(location = 9) out float vW;\n");
     }
-    put(&b, "%s", k_lib);
-    put(&b, "void main() {\n  vSnap = vec4(0.0);\n  vKey = vec4(0.0);\n");
+    put(&b, "%s%s%s", HLE_NVDOT_GLSL, hle_mulz_glsl(), k_lib);
+    put(&b, "void main() {\n  vSnap = vec2(0.0);\n  vKey = vec3(0.0);\n");
     for (unsigned i = 0; i < 16; i++) {
         if (k->in_mask & (1u << i) && (k->cmp_mask >> i) & 1) {
             /* fetched as two 16-bit halves: the dword is often only 2-byte aligned */
@@ -719,17 +708,20 @@ static void tail(Buf *bp, const HleVshKey *k, bool fogw, bool carry, bool points
              * would make w +inf and drop the primitive */
             "  if (isinf(w)) w = w > 0.0 ? uintBitsToFloat(0x5F800000u) : uintBitsToFloat(0xDF800000u);\n"
             "  vec2 scr = oPos.xy;\n"
-            HLE_SUBPIXEL_GLSL("scr")
+            HLE_SUBPIXEL_GLSL("scr", "w")
             HLE_TEXEL_EDGE_GLSL("scr")
             "  vec2 ndc = scr * pc.vp + vec2(-1.0, 1.0);\n");
     /* The NV2A clips on the depth it tests: under W-buffering that is w (the
      * pixel stage's), and without a depth test nothing. The program's z then
      * must not clip the primitive (Forza's sky dome past the far plane, its
-     * minimap at z far below 0), so the clip z only keeps w >= 0. */
+     * minimap at z far below 0): the clip z keeps w >= 0 alone (what is nearer
+     * than the draw's own range the pixel stage leaves out, ff.h
+     * HLE_WBUF_STORE_GLSL). */
     if (!k->wbuf && !k->zfree) {
-        put(&b, HLE_ZNORM_GLSL("oPos.z", "zN") HLE_ZRANGE_GLSL("zN") HLE_ZCLIP_GLSL("zN", "w", "zC"));
+        put(&b, HLE_ZNORM_GLSL("oPos.z", "zN") HLE_ZRANGE_GLSL("zN") "%s",
+            g_hle_glsl_zinv ? HLE_ZCLIP_INV_GLSL("zN", "w", "zC") : HLE_ZCLIP_GLSL("zN", "w", "zC"));
     }
-    put(&b, "  gl_Position = vec4(ndc * w, %s, w);\n", k->wbuf || k->zfree ? "0.0" : "zC");
+    put(&b, "  gl_Position = vec4(ndc * w, %s, w);\n", k->zfree || k->wbuf ? "0.0" : "zC");
     if (k->zclamp && g_hle_glsl_zclamp) {
         put(&b, HLE_ZCLAMP_GLSL);
     }

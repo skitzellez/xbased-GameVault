@@ -13,9 +13,11 @@
  * caller's thread, a completion port's packet to its port.
  */
 #include "native/kernel/kernel.h"
+#include "native/kernel/host_name.h"
 #include "native/arcade/chihiro.h"
 #include "native/core/devenv.h"
 #include "native/core/irq.h"
+#include "native/core/memfs.h"
 #include "native/core/xdvdfs.h"
 
 #include <ctype.h>
@@ -108,6 +110,7 @@ typedef struct NcFile {
      * it takes no part (attributes only). */
     uint8_t share_granted, share_allowed;
     bool wrote;          /* written through this handle: synced when it closes */
+    uint64_t wrote_ns;   /* the last time, in the guest's time (file_wrote) */
     /* its size as last read (file_size), good while g_size_gen is size_gen:
      * a read asked the host each time, a trip to the server from a network
      * folder (#770) */
@@ -197,6 +200,9 @@ static uint8_t share_granted(uint32_t access)
 #define FCB_FATX_CLUSTER 0x1Cu
 
 static NcFile g_files[MAX_FILES];
+/* past the last one of them used since the run or its state began: a walk
+ * over the open files goes no further */
+static int g_files_end;
 /* Moved on by every write and size change of a hard disk file, on any
  * thread: the sizes the handles keep (NcFile.size_cache) are read again */
 static uint32_t g_size_gen = 1;
@@ -214,16 +220,30 @@ static struct FsCache {
 } g_fs_cache[MAX_FILES];
 /* Each open file's I/O completion port (FileCompletionInformation): its
  * object and key, where its reads and writes queue a packet as they
- * complete; not kept in states. */
-static struct FilePort {
-    uint32_t port, key;
-} g_file_port[MAX_FILES];
+ * complete; in a state with the ports (PORT). */
+static NcFilePort g_file_port[MAX_FILES];
+
+NcFilePort *nc_io_file_port(unsigned i)
+{
+    return i < MAX_FILES ? &g_file_port[i] : NULL;
+}
+
+int nc_io_async_slot(NcKernel *k, uint32_t object)
+{
+    const uint32_t i = nc_vm_rd32(k->vm, object + FO_INDEX);
+    return i < MAX_FILES && g_files[i].used && g_files[i].async ? (int)i : -1;
+}
+
 typedef struct NcLink {
     char name[64];
     char target[256];
 } NcLink;
 
 static NcLink g_links[MAX_LINKS];
+/* The links a title may make for itself, there before it does (the console has
+ * none till then): its own takes their place. Not in the states: titles make
+ * them as they start. */
+static bool g_link_ours[MAX_LINKS];
 /* Kept for the process: the app sets it (nc_io_set_hdd_root), not a run. */
 static char g_hdd_root[256] = "/data/local/tmp/native/hdd";
 
@@ -284,6 +304,14 @@ static bool mu_on(void)
     return g_mu_on;
 }
 
+/* The folder a partition's folder and its raw head are in: the hard disk's,
+ * or the memory's for the cache drives' (X, Y and Z, the partitions 3 to 5:
+ * core/memfs.h). */
+const char *nc_io_part_root(int part)
+{
+    return part >= 3 && part <= 5 ? NC_MEM_ROOT : g_hdd_root;
+}
+
 /* A partition's folder (Partition<n> in the hard disk's), or the memory
  * unit's. */
 static void part_dir(int part, char *out, size_t cap)
@@ -291,7 +319,7 @@ static void part_dir(int part, char *out, size_t cap)
     if (part == PART_MU) {
         snprintf(out, cap, "%s/../mu", g_hdd_root);
     } else {
-        snprintf(out, cap, "%s/Partition%d", g_hdd_root, part);
+        snprintf(out, cap, "%s/Partition%d", nc_io_part_root(part), part);
     }
 }
 
@@ -397,8 +425,18 @@ static bool link_set(const char *name, const char *target)
     }
     snprintf(g_links[i].name, sizeof(g_links[i].name), "%s", name);
     snprintf(g_links[i].target, sizeof(g_links[i].target), "%s", target);
+    g_link_ours[i] = false;
     nc_log("xbased-native-io", "link %s -> %s", name, target);
     return true;
+}
+
+static void link_ours(const char *name, const char *target)
+{
+    link_set(name, target);
+    const int i = link_find(name);
+    if (i >= 0) {
+        g_link_ours[i] = true;
+    }
 }
 
 /* Canonical device path: '\' separators, no duplicate separators, '.' and
@@ -522,7 +560,7 @@ bool nc_io_host_file(const char *xbox_path, char *out, size_t n)
     }
     const int part = device_of(path, &rel);
     struct stat st;
-    return part >= 1 && part <= 5 && *rel && host_path(part, rel, out, n) == 1 && stat(out, &st) == 0 &&
+    return part >= 1 && part <= 5 && *rel && host_path(part, rel, out, n) == 1 && nc_fs_stat(out, &st) == 0 &&
            S_ISREG(st.st_mode);
 }
 
@@ -571,75 +609,11 @@ static bool mkdirs(const char *path)
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = 0;
-            mkdir(tmp, 0775);
+            nc_fs_mkdir(tmp);
             *p = '/';
         }
     }
-    return mkdir(tmp, 0775) == 0 || errno == EEXIST;
-}
-
-/* Names the console's FATX takes that a Windows host can't hold: one
- * ending in spaces or dots (Windows drops them, and the name becomes
- * another) and the device names (CON, NUL, COM1 and the like, with or
- * without an extension). On the host those characters are kept as =XX
- * (hex), and '=', which FATX doesn't take, as =3D, on every host alike so
- * a hard disk folder moves between them. RalliSport Challenge makes a
- * folder named " " in its save folder for each profile: on Windows that
- * was the save folder itself, the create failed, and the game said the
- * console had no free blocks to save. */
-static bool dos_device(const char *n)
-{
-    static const char *const devs[] = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"};
-    const size_t len = strcspn(n, ".");
-    for (size_t i = 0; i < sizeof(devs) / sizeof(devs[0]); i++) {
-        if (len == strlen(devs[i]) && !strncasecmp(n, devs[i], len)) {
-            return true;
-        }
-    }
-    return len == 4 && (!strncasecmp(n, "COM", 3) || !strncasecmp(n, "LPT", 3)) && n[3] >= '0' && n[3] <= '9';
-}
-
-static void name_to_host(const char *g, char *h, size_t cap)
-{
-    const size_t n = strlen(g);
-    if (!strcmp(g, ".") || !strcmp(g, "..")) {
-        snprintf(h, cap, "%s", g);
-        return;
-    }
-    size_t keep = n, o = 0;
-    while (keep && (g[keep - 1] == ' ' || g[keep - 1] == '.')) {
-        keep--;
-    }
-    const bool dev = dos_device(g);
-    for (size_t i = 0; i < n && o + 4 < cap; i++) {
-        const unsigned char c = (unsigned char)g[i];
-        if (c == '=' || i >= keep || (i == 0 && dev)) {
-            o += (size_t)snprintf(h + o, cap - o, "=%02X", c);
-        } else {
-            h[o++] = (char)c;
-        }
-    }
-    h[o] = 0;
-}
-
-static int hex_digit(char c)
-{
-    return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-}
-
-static void name_from_host(const char *h, char *g, size_t cap)
-{
-    size_t o = 0;
-    for (size_t i = 0; h[i] && o + 1 < cap; i++) {
-        int hi, lo;
-        if (h[i] == '=' && (hi = hex_digit(h[i + 1])) >= 0 && (lo = hex_digit(h[i + 2])) >= 0) {
-            g[o++] = (char)(hi << 4 | lo);
-            i += 2;
-        } else {
-            g[o++] = h[i];
-        }
-    }
-    g[o] = 0;
+    return nc_fs_mkdir(tmp) == 0 || errno == EEXIST;
 }
 
 /* The partitions' folders as made, once for each hard disk root (each open
@@ -666,6 +640,10 @@ static void part_made(int part, const char *dir)
         return;
     }
     snprintf(g_parts.made[part], sizeof(g_parts.made[part]), "%s", dir);
+    if (nc_mem_path(dir)) {
+        g_parts.ci[part] = true;
+        return;
+    }
 #if defined(_WIN32) && !defined(XBASED_UWP)
     /* the folder's own name in the other case found: its file system
      * ignores case (NTFS, a NAS's share as Windows shares are) */
@@ -683,7 +661,7 @@ static void part_made(int part, const char *dir)
 }
 
 /* Host path for a path inside partition part, matching existing names
- * case-insensitively (as the guest names them: name_to_host). Returns 1 if
+ * case-insensitively (as the guest names them: host_name.h). Returns 1 if
  * it exists, 0 if only the last component is missing, -1 if a parent is
  * missing; *dir (if given) 1 for a folder, 0 a file, -1 not known. */
 static int host_path_dir(int part, const char *rel, char *out, size_t cap, int *dir)
@@ -706,34 +684,43 @@ static int host_path_dir(int part, const char *rel, char *out, size_t cap, int *
         const bool last = !save || !*save;
         const char *match = NULL;
         char guest[512], enc[512];
-        name_to_host(tok, enc, sizeof(enc));
-        bool scan = true;
+        nc_name_to_host(tok, enc, sizeof(enc));
+        char real[512];
+        NcMemInfo mi;
+        const bool mem = nc_mem_path(out);
+        bool scan = !mem;
+        if (mem && nc_mem_find(out, enc, real, sizeof(real), &mi)) {
+            match = real;
+            if (last && dir) {
+                *dir = mi.dir;
+            }
+        }
 #if defined(_WIN32) && !defined(XBASED_UWP)
         /* the name itself asked for, one query, where a listing of the
          * whole folder took several and its every name (#770); a name found
-         * as another one (a short 8.3 name) or not found where case counts
-         * goes to the listing still */
-        char real[512];
+         * as another one (a short 8.3 name), or not found where case counts
+         * or with characters the host has as others (host_name.h), goes to
+         * the listing still */
         NcEntryInfo ei;
-        const int r = nc_find_entry(out, enc, real, sizeof(real), &ei);
+        const int r = mem ? -1 : nc_find_entry(out, enc, real, sizeof(real), &ei);
         if (r == 1) {
-            name_from_host(real, guest, sizeof(guest));
-            if (strcasecmp(guest, tok) == 0) {
+            nc_name_from_host(real, guest, sizeof(guest));
+            if (nc_name_same(guest, tok)) {
                 match = real;
                 scan = false;
                 if (last && dir) {
                     *dir = ei.dir;
                 }
             }
-        } else if (r == 0 && ci) {
+        } else if (r == 0 && ci && !strchr(enc, '=')) {
             scan = false;
         }
 #endif
         DIR *d = scan ? opendir(out) : NULL;
         struct dirent *de;
         while (d && (de = readdir(d))) {
-            name_from_host(de->d_name, guest, sizeof(guest));
-            if (strcasecmp(guest, tok) == 0) {
+            nc_name_from_host(de->d_name, guest, sizeof(guest));
+            if (nc_name_same(guest, tok)) {
                 match = de->d_name;
                 break;
             }
@@ -771,9 +758,10 @@ static NcFile *file_new(void)
         if (!g_files[i].used) {
             memset(&g_files[i], 0, sizeof(g_files[i]));
             g_fs_cache[i] = (struct FsCache){0};
-            g_file_port[i] = (struct FilePort){0};
+            g_file_port[i] = (NcFilePort){0};
             g_files[i].used = true;
             g_files[i].fd = -1;
+            g_files_end = i + 1 > g_files_end ? i + 1 : g_files_end;
             return &g_files[i];
         }
     }
@@ -792,7 +780,7 @@ static NcFile *share_conflict(const char *host, uint8_t granted, uint8_t allowed
     if (!granted) {
         return NULL;
     }
-    for (int i = 0; i < MAX_FILES; i++) {
+    for (int i = 0; i < g_files_end; i++) {
         NcFile *o = &g_files[i];
         if (o->used && o->kind == F_HOST && !o->is_dir && o->share_granted && !strcmp(o->host, host) &&
             ((granted & ~o->share_allowed) || (o->share_granted & ~allowed))) {
@@ -806,7 +794,7 @@ static NcFile *share_conflict(const char *host, uint8_t granted, uint8_t allowed
  * deleted it. */
 static NcFile *file_other(const NcFile *nf, const char *host, bool del)
 {
-    for (int i = 0; i < MAX_FILES; i++) {
+    for (int i = 0; i < g_files_end; i++) {
         NcFile *o = &g_files[i];
         if (o != nf && o->used && o->kind == F_HOST && !o->is_dir && (o->del || !del) &&
             !strcmp(o->host, host)) {
@@ -870,7 +858,7 @@ static uint32_t file_handle(NcKernel *k, NcFile *nf)
     } else if (nf->kind == F_HOST && !nf->is_dir) {
         /* Host files have no clusters: the inode orders them stably. */
         struct stat st;
-        nc_vm_wr32(k->vm, fcb + FCB_FATX_CLUSTER, stat(nf->host, &st) == 0 ? (uint32_t)st.st_ino : 0);
+        nc_vm_wr32(k->vm, fcb + FCB_FATX_CLUSTER, nc_fs_stat(nf->host, &st) == 0 ? (uint32_t)st.st_ino : 0);
     } else {
         nc_vm_wr32(k->vm, fcb + FCB_FATX_FLAGS, 1);
     }
@@ -913,24 +901,27 @@ static struct {
     unsigned cap, head, n;
     bool started;
     bool stop;           /* the run's end (nc_io_stop): the thread goes once the queue is done */
+    bool drives;         /* ... and has the cache drives kept then (nc_io_cache_drives_end) */
+    bool done;           /* it has gone (nc_io_closes_wait) */
     pthread_t thread;
 } g_closer = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER};
 
 static void remove_tree(const char *path, bool self);
+static void drives_keep(void);
 
 static void close_now(const CloseJob *j)
 {
     if (j->fd >= 0) {
-        if (j->sync && fsync(j->fd) != 0) {
+        if (j->sync && nc_fs_fsync(j->fd) != 0) {
             nc_log("xbased-native-io", "sync %s: %s", j->path, strerror(errno));
         }
-        close(j->fd);
+        nc_fs_close(j->fd);
     }
     if (j->old_path[0]) {
         if (j->tree) {
             remove_tree(j->old_path, true);
         } else {
-            unlink(j->old_path);
+            nc_fs_unlink(j->old_path);
         }
     }
 }
@@ -952,8 +943,45 @@ static void *closer_thread(void *arg)
         close_now(&j);
         pthread_mutex_lock(&g_closer.mu);
     }
+    while (g_closer.drives) {
+        g_closer.drives = false;
+        pthread_mutex_unlock(&g_closer.mu);
+        drives_keep();
+        pthread_mutex_lock(&g_closer.mu);
+    }
+    g_closer.done = true;
+    pthread_cond_broadcast(&g_closer.cv);
     pthread_mutex_unlock(&g_closer.mu);
     return NULL;
+}
+
+/* The closes the last run's end left to the thread (nc_io_stop) all done, ms
+ * at most (-1: however long): the next run starts after them, and xbased
+ * closes after them. */
+void nc_io_closes_wait(int ms)
+{
+    pthread_mutex_lock(&g_closer.mu);
+    if (!g_closer.started || !g_closer.stop) {
+        pthread_mutex_unlock(&g_closer.mu);
+        return;                         /* (none, or a run's going on) */
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    while (!g_closer.done) {
+        if (ms < 0) {
+            pthread_cond_wait(&g_closer.cv, &g_closer.mu);
+        } else if (pthread_cond_timedwait(&g_closer.cv, &g_closer.mu, &ts) != 0) {
+            pthread_mutex_unlock(&g_closer.mu);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&g_closer.mu);
+    pthread_join(g_closer.thread, NULL);
+    free(g_closer.q);
+    g_closer.q = NULL;
+    g_closer.cap = g_closer.head = g_closer.n = 0;
+    g_closer.started = g_closer.stop = g_closer.done = false;
 }
 
 static int file_partition(const NcFile *nf);
@@ -965,7 +993,7 @@ static void closer_queue(const CloseJob *job)
     if (!g_closer.started && !g_closer.stop) {
         g_closer.started = pthread_create(&g_closer.thread, NULL, closer_thread, NULL) == 0;
     }
-    if (g_closer.started && g_closer.n == g_closer.cap) {
+    if (g_closer.started && !g_closer.stop && g_closer.n == g_closer.cap) {
         const unsigned cap = g_closer.cap ? g_closer.cap * 2 : 64;
         CloseJob *q = malloc(sizeof(*q) * cap);
         if (q) {
@@ -978,7 +1006,7 @@ static void closer_queue(const CloseJob *job)
             g_closer.head = 0;
         }
     }
-    const bool queued = g_closer.started && g_closer.n < g_closer.cap;
+    const bool queued = g_closer.started && !g_closer.stop && g_closer.n < g_closer.cap;
     if (queued) {
         g_closer.q[(g_closer.head + g_closer.n++) % g_closer.cap] = j;
         pthread_cond_signal(&g_closer.cv);
@@ -987,6 +1015,12 @@ static void closer_queue(const CloseJob *job)
     if (!queued) {
         close_now(&j);
     }
+}
+
+static void file_wrote(NcFile *nf)
+{
+    nf->wrote = true;
+    nf->wrote_ns = nc_ke_now_ns();
 }
 
 /* A file the title wrote, closed: synced to the disk on the closer thread
@@ -999,7 +1033,11 @@ static void close_later(const NcFile *nf)
     CloseJob j = {.fd = nf->fd, .sync = part < 3 || part > 5};
     snprintf(j.path, sizeof(j.path), "%s", nf->path);
     snprintf(j.old_path, sizeof(j.old_path), "%s", nf->old_path);
-    closer_queue(&j);
+    if (nc_mem_path(nf->host)) {
+        close_now(&j);          /* (nothing to wait for) */
+    } else {
+        closer_queue(&j);
+    }
 }
 
 /* NtFlushBuffersFile: the same sync on the closer thread, of a duplicate of
@@ -1008,10 +1046,13 @@ static void close_later(const NcFile *nf)
  * menus), nothing else running. */
 static void flush_later(const NcFile *nf)
 {
+    if (nc_mem_path(nf->host)) {
+        return;
+    }
     NcFile d = *nf;
-    d.fd = dup(nf->fd);
+    d.fd = nc_fs_dup(nf->fd);
     if (d.fd < 0) {
-        fsync(nf->fd);
+        nc_fs_fsync(nf->fd);
         return;
     }
     d.old_path[0] = 0;          /* the overwritten contents go at the close */
@@ -1040,10 +1081,10 @@ void nc_io_close(NcKernel *k, uint32_t object)
             close_later(nf);
         } else {
             if (nf->fd >= 0) {
-                close(nf->fd);
+                nc_fs_close(nf->fd);
             }
             if (nf->old_path[0]) {
-                unlink(nf->old_path);
+                nc_fs_unlink(nf->old_path);
             }
         }
         if (nf->del) {
@@ -1052,8 +1093,8 @@ void nc_io_close(NcKernel *k, uint32_t object)
                 o->del = true;                      /* the last handle deletes it */
             } else {
                 struct stat st;
-                const bool had = stat(nf->host, &st) == 0;
-                if (unlink(nf->host) == 0 && had) {
+                const bool had = nc_fs_stat(nf->host, &st) == 0;
+                if (nc_fs_unlink(nf->host) == 0 && had) {
                     part_used_drop(file_partition(nf), (uint64_t)st.st_size);
                 }
                 g_hdd_gen++;
@@ -1062,6 +1103,10 @@ void nc_io_close(NcKernel *k, uint32_t object)
         free(nf->listing);
         nf->listing = NULL;
         nf->used = false;
+        if (g_file_port[i].port) {
+            nc_ob_dereference(k, g_file_port[i].port);
+            g_file_port[i] = (NcFilePort){0};
+        }
     }
 }
 
@@ -1085,10 +1130,10 @@ static void io_status(NcKernel *k, uint32_t iosb, uint32_t status, uint32_t info
  * IopCompleteRequest, an overlapped one on a file associated with a port,
  * with no APC routine and an ApcContext (XAPI passes the OVERLAPPED there,
  * NULL for an event handle with its low bit set). */
-static const struct FilePort *file_port(NcKernel *k, const uint32_t *a)
+static const NcFilePort *file_port(NcKernel *k, const uint32_t *a)
 {
     const NcFile *nf = a[2] || !a[3] ? NULL : file_of(k, a[0]);
-    const struct FilePort *fp = nf ? &g_file_port[nf - g_files] : NULL;
+    const NcFilePort *fp = nf ? &g_file_port[nf - g_files] : NULL;
     return fp && fp->port && nf->async ? fp : NULL;
 }
 
@@ -1117,7 +1162,7 @@ static void complete(NcKernel *k, const uint32_t *a)
         const NcApc apc = {.normal = a[2], .ctx = a[3], .a1 = a[4], .a2 = 0};
         nc_apc_queue(k, k->current, &apc);
     }
-    const struct FilePort *fp = file_port(k, a);
+    const NcFilePort *fp = file_port(k, a);
     if (fp && a[4]) {
         nc_ke_port_queue(k, fp->port, fp->key, a[3], nc_vm_rd32(k->vm, a[4]), nc_vm_rd32(k->vm, a[4] + 4));
     }
@@ -1419,9 +1464,21 @@ static void drive_wait(uint64_t due)
 static void *reader_thread(void *arg)
 {
     Reader *const r = arg;
+    /* the disc whose folders' tables are read while nothing is asked, from
+     * its first read on: each was read on the guest's CPU at the first file
+     * opened there, 13 ms and more a folder on a network one */
+    const NcDisc *disc = NULL;
+    bool walks = true;
+    nc_disc_run_thread();
     pthread_mutex_lock(&r->mu);
     for (;;) {
         while (!r->n && !r->stop) {
+            if (disc) {
+                pthread_mutex_unlock(&r->mu);
+                disc = nc_disc_folder_ahead(disc) ? disc : NULL;
+                pthread_mutex_lock(&r->mu);
+                continue;
+            }
             pthread_cond_wait(&r->cv, &r->mu);
         }
         if (!r->n) {
@@ -1432,14 +1489,20 @@ static void *reader_thread(void *arg)
         r->n--;
         r->cur = &j;
         pthread_mutex_unlock(&r->mu);
-        const uint64_t due = mono_ns() + (uint64_t)j.dev_us * 1000;
+        if (walks && j.fd < 0) {
+            disc = j.disc;
+            walks = false;
+        }
+        const uint64_t due = mono_ns() + nc_speed_host((uint64_t)j.dev_us * 1000);
         /* console timing: the bytes read ahead, into memory once the drive's
-         * time is out (no room: straight in, as without it) */
+         * time is out (no room: straight in, as without it). A buffer whose
+         * pages lie apart, too: in one piece, as from a network folder each
+         * piece is a trip of its own */
         uint32_t total = 0, got = 0;
         for (unsigned i = 0; i < j.nseg; i++) {
             total += j.seg[i].len;
         }
-        uint8_t *ahead = j.dev_us && !j.write && total ? malloc(total) : NULL;
+        uint8_t *ahead = (j.dev_us || j.nseg > 1) && !j.write && total ? malloc(total) : NULL;
         if (!ahead && j.gpu && nc_vm_dma.wait) {
             nc_vm_dma.wait(j.gpu);
         }
@@ -1449,16 +1512,24 @@ static void *reader_thread(void *arg)
         if (j.write) {
             /* in one piece: a drive that writes each call through (a USB
              * disk) took one per page */
-            j.ok = pwrite(j.fd, j.data, j.n, (off_t)o) == (ssize_t)j.n;
+            j.ok = nc_fs_pwrite(j.fd, j.data, j.n, (int64_t)o) == (ssize_t)j.n;
             sizes_changed();
         }
         for (unsigned i = 0; !j.write && j.ok && i < j.nseg; i++) {
+            if (__atomic_load_n(&r->stop, __ATOMIC_ACQUIRE)) {
+                j.ok = false;           /* (the run is over: nobody's) */
+                break;
+            }
             const struct DmaSeg *g = &j.seg[i];
-            uint8_t *to = ahead ? ahead + got : g->host;
-            j.ok = j.fd >= 0 ? pread(j.fd, to, g->len, (off_t)o) == (ssize_t)g->len
-                             : nc_disc_read_file(j.disc, &j.file, o, to, g->len);
-            o += g->len;
-            got += j.ok ? g->len : 0;
+            uint8_t *to = ahead ? ahead : g->host;
+            const uint32_t len = ahead ? total : g->len;
+            j.ok = j.fd >= 0 ? nc_fs_pread(j.fd, to, len, (int64_t)o) == (ssize_t)len
+                             : nc_disc_read_file(j.disc, &j.file, o, to, len);
+            o += len;
+            got += j.ok ? len : 0;
+            if (ahead) {
+                break;
+            }
         }
         j.err = j.ok ? 0 : errno;
         free(j.data);
@@ -1631,7 +1702,7 @@ static bool disc_read_later(NcKernel *k, const NcFile *nf, const uint32_t *a, co
                  .thread = k->current, .thread_id = k->current ? k->current->id : 0, .sync = sync,
                  .write = write, .slot = (unsigned)(nf - g_files)};
     snprintf(j.path, sizeof(j.path), "%s", nf->path);
-    const struct FilePort *fp = file_port(k, a);
+    const NcFilePort *fp = file_port(k, a);
     if (fp) {
         j.port = fp->port;
         j.port_key = fp->key;
@@ -1662,7 +1733,7 @@ static bool disc_read_later(NcKernel *k, const NcFile *nf, const uint32_t *a, co
             left -= chunk;
         }
     }
-    if (nf->kind == F_HOST && (j.fd = dup(nf->fd)) < 0) {
+    if (nf->kind == F_HOST && (j.fd = nc_fs_dup(nf->fd)) < 0) {
         free(j.seg);
         return false;
     }
@@ -1671,7 +1742,7 @@ static bool disc_read_later(NcKernel *k, const NcFile *nf, const uint32_t *a, co
         j.gpu = v > j.gpu ? v : j.gpu;
     }
     if (write && !(j.data = write_snapshot(&j))) {
-        close(j.fd);
+        nc_fs_close(j.fd);
         free(j.seg);
         return false;
     }
@@ -1696,7 +1767,7 @@ static bool disc_read_later(NcKernel *k, const NcFile *nf, const uint32_t *a, co
     pthread_mutex_unlock(&r->mu);
     if (!queued) {
         if (j.fd >= 0) {
-            close(j.fd);
+            nc_fs_close(j.fd);
         }
         free(j.seg);
         free(j.data);
@@ -1722,7 +1793,7 @@ static void disc_read_done(NcKernel *k, const DiscJob *j)
     }
     free(j->seg);
     if (j->fd >= 0) {
-        close(j->fd);
+        nc_fs_close(j->fd);
     }
     uint32_t st = NC_STATUS_SUCCESS, n = j->n;
     if (!ok) {
@@ -1889,27 +1960,27 @@ static struct {
 } g_io_logs;
 
 /* Moves an overwritten file's old contents to <hdd>/.overwrite (NcFile.old_path),
- * outside every partition. The first time in a run, side files a dead process
- * left there go. */
+ * outside every partition, or the memory's for a cache drive's file. The first
+ * time in a run, side files a dead process left there go. */
 static bool set_aside(const char *host, char *old_path, size_t len)
 {
     static unsigned serial;     /* kept for the process: names unique over its runs, as the pid between processes */
+    const bool mem = nc_mem_path(host);
     char dir[300];
-    snprintf(dir, sizeof(dir), "%s/.overwrite", g_hdd_root);
-    if (!g_swept) {
+    snprintf(dir, sizeof(dir), "%s/.overwrite", mem ? NC_MEM_ROOT : g_hdd_root);
+    if (!g_swept && !mem) {
         remove_tree(dir, false);
         g_swept = true;
     }
-    mkdir(dir, 0775);
+    nc_fs_mkdir(dir);
     snprintf(old_path, len, "%s/%u-%u", dir, (unsigned)getpid(), ++serial);
-    if (rename(host, old_path) != 0) {
+    if (nc_fs_rename(host, old_path) != 0) {
         nc_log("xbased-native-io", "overwrite %s: keeping its old bytes failed: %s", host, strerror(errno));
         return false;
     }
     return true;
 }
 
-#ifdef XBASED_UWP
 /* An overwritten file grown from empty over all its old contents: the side
  * file is what it holds now, put back in its place rather than copied into
  * it (GTA San Andreas grows its 682 MB cache file so at each start, 5.6 s of
@@ -1921,22 +1992,21 @@ static bool regrow_whole(NcFile *nf, uint64_t to)
     if (nf->fd < 0 || to < nf->old_size || (i < MAX_FILES && g_file_jobs[i]) || file_other(nf, nf->host, false)) {
         return false;
     }
-    close(nf->fd);
-    const bool back = rename(nf->old_path, nf->host) == 0;
-    nf->fd = open(nf->host, O_RDWR | O_CLOEXEC);
+    nc_fs_close(nf->fd);
+    const bool back = nc_fs_rename(nf->old_path, nf->host) == 0;
+    nf->fd = nc_fs_open(nf->host, O_RDWR | O_CLOEXEC);
     if (!back) {
         return false;       /* (the empty file kept: copied into instead) */
     }
     nf->old_path[0] = 0;
     nf->old_size = 0;
-    if (nf->fd < 0 || ftruncate(nf->fd, (off_t)to) != 0) {
+    if (nf->fd < 0 || nc_fs_ftruncate(nf->fd, (int64_t)to) != 0) {
         nc_log("xbased-native-io", "%s grown back over its old contents: %s", nf->path, strerror(errno));
     }
     sizes_changed();
     return true;
 }
 
-#endif
 /* An overwritten file growing into [from, to): FATX shows what its clusters
  * held, the old contents (NcFile.old_path). */
 static void regrow(NcFile *nf, uint64_t from, uint64_t to)
@@ -1945,26 +2015,29 @@ static void regrow(NcFile *nf, uint64_t from, uint64_t to)
         return;
     }
 #ifdef XBASED_UWP
-    if (from == 0 && regrow_whole(nf, to)) {
+    const bool whole = from == 0;
+#else
+    const bool whole = from == 0 && nc_mem_path(nf->host);
+#endif
+    if (whole && regrow_whole(nf, to)) {
         return;
     }
-#endif
     to = to < nf->old_size ? to : nf->old_size;
-    const int old = open(nf->old_path, O_RDONLY | O_CLOEXEC);
+    const int old = nc_fs_open(nf->old_path, O_RDONLY | O_CLOEXEC);
     if (old < 0) {
         return;
     }
     static uint8_t buf[1u << 16];
     for (uint64_t o = from; o < to;) {
         const size_t want = to - o < sizeof(buf) ? (size_t)(to - o) : sizeof(buf);
-        const ssize_t r = pread(old, buf, want, (off_t)o);
-        if (r <= 0 || pwrite(nf->fd, buf, (size_t)r, (off_t)o) != r) {
+        const ssize_t r = nc_fs_pread(old, buf, want, (int64_t)o);
+        if (r <= 0 || nc_fs_pwrite(nf->fd, buf, (size_t)r, (int64_t)o) != r) {
             break;
         }
         o += (uint64_t)r;
     }
     sizes_changed();
-    close(old);
+    nc_fs_close(old);
 }
 
 /* name relative to a RootDirectory (ObjectAttributes, a rename's): \?? for
@@ -2011,8 +2084,6 @@ static const char *last_name(const char *rel)
     return s ? s + 1 : rel;
 }
 
-/* Opens (and creates) a file for NtCreateFile/NtOpenFile. Returns the status;
- * *info receives the IoStatusBlock information. */
 /* An open whose FILE_DIRECTORY_FILE / FILE_NON_DIRECTORY_FILE doesn't fit
  * what the path is: logged (the first 20), as the title may retry it. */
 static uint32_t dir_mismatch(const char *path, uint32_t options, uint32_t st)
@@ -2024,6 +2095,37 @@ static uint32_t dir_mismatch(const char *path, uint32_t options, uint32_t st)
     return st;
 }
 
+/* Whether a name is a drive's by itself, with no "\" after it
+ * ("\Device\Harddisk0\Partition5", or "\??\Z:" linked to that): the volume,
+ * not the folder at its root. FATX and the disc's file system, asked for a
+ * folder there (FILE_DIRECTORY_FILE), answer STATUS_NOT_A_DIRECTORY (read in
+ * the 4627 kernel; xemu runs it so). A link to a folder ("\??\T:"), or to a
+ * drive with its "\", is that folder's. XGetDiskSectorSize("Z:") fails for
+ * it, and MechAssault 2 then reads its files 16 KB at a time from places of
+ * 16 KB, where a file's end always falls; told 512 bytes it began anywhere,
+ * and the read over the end of the fifth mission's file came short: the
+ * game's bad disc screen (#363). */
+static bool names_volume(const char *name)
+{
+    if (prefix_ci(name, "\\??\\")) {
+        const int l = strpbrk(name + 4, "\\/") ? -1 : link_find(name);
+        if (l < 0) {
+            return false;
+        }
+        name = g_links[l].target;
+    }
+    const size_t n = strlen(name);
+    char path[512];
+    const char *rel;
+    if (!n || name[n - 1] == '\\' || name[n - 1] == '/' || !canon(name, path, sizeof(path))) {
+        return false;
+    }
+    const int dev = device_of(path, &rel);
+    return (dev == -1 || dev > 0) && !*rel;
+}
+
+/* Opens (and creates) a file for NtCreateFile/NtOpenFile. Returns the status;
+ * *info receives the IoStatusBlock information. */
 static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t attrs, uint32_t disposition,
                         uint32_t options, uint32_t *handle, uint32_t *info)
 {
@@ -2042,6 +2144,9 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
     const int dev = device_of(path, &rel);
     *info = 5; /* FILE_DOES_NOT_EXIST */
     NcFile *nf = NULL;
+    if ((options & FILE_DIRECTORY_FILE) && names_volume(name)) {
+        return dir_mismatch(path, options, STATUS_NOT_A_DIRECTORY);
+    }
 
     if (dev == -2) {
         /* No such object. As the object manager's lookup has it, a name
@@ -2147,7 +2252,7 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
         if (exists && hdir >= 0) {
             is_dir = hdir == 1;     /* (as the lookup found it) */
         } else {
-            have_st = exists && stat(host, &st) == 0;
+            have_st = exists && nc_fs_stat(host, &st) == 0;
             is_dir = have_st && S_ISDIR(st.st_mode);
         }
         if (!*rel) {
@@ -2185,7 +2290,7 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
         char old_path[320] = "";
         uint64_t old_size = 0;
         if (!exists && (options & FILE_DIRECTORY_FILE)) {
-            if (mkdir(host, 0775) != 0) {
+            if (nc_fs_mkdir(host) != 0) {
                 return STATUS_ACCESS_DENIED;
             }
             is_dir = true;
@@ -2199,7 +2304,7 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
                        disposition == FILE_SUPERSEDE) {
                 /* Empty now; the old bytes wait in a side file (NcFile.old_path). */
                 if (!have_st) {
-                    have_st = stat(host, &st) == 0;
+                    have_st = nc_fs_stat(host, &st) == 0;
                 }
                 old_size = have_st ? (uint64_t)st.st_size : 0;
                 if (!set_aside(host, old_path, sizeof(old_path))) {
@@ -2210,14 +2315,14 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
             } else {
                 *info = 1;
             }
-            fd = open(host, flags, 0664);
+            fd = nc_fs_open(host, flags);
             if (flags & O_TRUNC) {
                 sizes_changed();        /* (another handle's file emptied) */
             }
             if (fd < 0) {
                 nc_log("xbased-native-io", "open %s (%s): %s", path, host, strerror(errno));
                 if (old_path[0]) {
-                    rename(old_path, host); /* the file as it was */
+                    nc_fs_rename(old_path, host);   /* the file as it was */
                 }
                 return STATUS_ACCESS_DENIED;
             }
@@ -2227,10 +2332,10 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
         nf = file_new();
         if (!nf) {
             if (fd >= 0) {
-                close(fd);
+                nc_fs_close(fd);
             }
             if (old_path[0]) {
-                rename(old_path, host);
+                nc_fs_rename(old_path, host);
             }
             return NC_STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -2256,10 +2361,10 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
         /* no object or no handle left for it: it isn't open. Its slot stayed
          * taken, with its descriptor and its share of the file. */
         if (nf->fd >= 0) {
-            close(nf->fd);
+            nc_fs_close(nf->fd);
         }
         if (nf->old_path[0]) {
-            rename(nf->old_path, nf->host);    /* the file as it was */
+            nc_fs_rename(nf->old_path, nf->host);      /* the file as it was */
         }
         nf->used = false;
         nc_log("xbased-native-io", "open %s: no handle left for it", path);
@@ -2311,7 +2416,7 @@ static uint64_t file_size(const NcFile *cnf)
         return nf->size_cache;
     }
     struct stat st;
-    const uint64_t size = nf->fd >= 0 && fstat(nf->fd, &st) == 0 ? (uint64_t)st.st_size : 0;
+    const uint64_t size = nf->fd >= 0 && nc_fs_fstat(nf->fd, &st) == 0 ? (uint64_t)st.st_size : 0;
     if (nf->fd >= 0) {
         nf->size_cache = size;
         nf->size_gen = gen;
@@ -2321,9 +2426,12 @@ static uint64_t file_size(const NcFile *cnf)
 
 /* NtReadFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset) */
 /* Raw sectors that must survive a reboot: the disk's config area before the
- * first partition (XAPI's cache drive records, refurb info) and the head of
- * each cache partition (its FATX superblock), kept in <hdd>/raw-partitionN.bin.
- * Past RAW_KEEP bytes they read as zeros and writes drop. */
+ * first partition (XAPI's cache drive records, refurb info), kept in
+ * <hdd>/raw-partition0.bin, and the head of each cache partition (its FATX
+ * superblock), in memory with its files. Those records outlive the drives'
+ * contents: a title that finds its own there and no file system on the
+ * partition formats it. Past RAW_KEEP bytes they read as zeros and writes
+ * drop. */
 #define RAW_KEEP 0x80000u
 #ifdef XBASED_UWP
 #define RAW_FILES (PART_NUMBERS + 1)
@@ -2339,7 +2447,7 @@ void nc_io_raw_forget(void)
     pthread_mutex_lock(&g_raw_mu);
     for (int i = 0; i < RAW_FILES; i++) {
         if (g_raw_fd[i]) {
-            close(g_raw_fd[i] - 1);
+            nc_fs_close(g_raw_fd[i] - 1);
             g_raw_fd[i] = 0;
         }
     }
@@ -2352,7 +2460,7 @@ static void raw_path(int part, char *p, size_t cap)
     if (part == PART_MU) {
         snprintf(p, cap, "%s/../mu.raw", g_hdd_root);   /* (not in its folder: no file of the unit's) */
     } else {
-        snprintf(p, cap, "%s/raw-partition%d.bin", g_hdd_root, part);
+        snprintf(p, cap, "%s/raw-partition%d.bin", nc_io_part_root(part), part);
     }
 }
 
@@ -2395,7 +2503,7 @@ static void raw_io(int part, uint64_t off, uint8_t *buf, uint32_t len, bool writ
     if (fd < 0) {
         /* (a read makes no file: one not there reads as zeros, the memory
          * unit's as its first format) */
-        fd = open(p, write ? O_RDWR | O_CREAT | O_CLOEXEC : O_RDWR | O_CLOEXEC, 0664);
+        fd = nc_fs_open(p, write ? O_RDWR | O_CREAT | O_CLOEXEC : O_RDWR | O_CLOEXEC);
         if (fd < 0) {
             pthread_mutex_unlock(&g_raw_mu);
             if (part == PART_MU && !write) {
@@ -2408,7 +2516,7 @@ static void raw_io(int part, uint64_t off, uint8_t *buf, uint32_t len, bool writ
     if (!n) {
         return;
     }
-    const int fd = open(p, write ? O_RDWR | O_CREAT | O_CLOEXEC : O_RDONLY | O_CLOEXEC, 0664);
+    const int fd = nc_fs_open(p, write ? O_RDWR | O_CREAT | O_CLOEXEC : O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         if (part == PART_MU && !write) {
             mu_head(off, buf, len);
@@ -2416,15 +2524,192 @@ static void raw_io(int part, uint64_t off, uint8_t *buf, uint32_t len, bool writ
         return;
 #endif
     }
-    if (write ? pwrite(fd, buf, n, (off_t)off) != (ssize_t)n : pread(fd, buf, n, (off_t)off) < 0) {
+    if (write ? nc_fs_pwrite(fd, buf, n, (int64_t)off) != (ssize_t)n : nc_fs_pread(fd, buf, n, (int64_t)off) < 0) {
         nc_log("xbased-native-io", "raw partition%d %s +%llx: %s", part, write ? "write" : "read",
                (unsigned long long)off, strerror(errno));
     }
 #ifdef XBASED_UWP
     pthread_mutex_unlock(&g_raw_mu);
 #else
-    close(fd);
+    nc_fs_close(fd);
 #endif
+}
+
+/* --------------------------------------------- the cache drives, kept */
+
+/* What a title leaves on its cache drive is there the next time it runs, as
+ * on the console (core/memfs.h has it on the disk between sessions). Whose
+ * each drive's files are, and the titles seen to format a drive that was
+ * their own already: those ask for a clean one each time they start, as
+ * most do, and what they leave isn't worth its write. The notes are a file
+ * beside the drives' folders, kept with them. */
+#define DRIVES 3                /* X, Y and Z: the partitions 3 to 5 */
+#define TABLE_SECTOR 4
+#define CLEAN_TITLES 256
+
+typedef struct DriveNotes {
+    uint32_t of[DRIVES];        /* 0: no title's, by the console's table */
+    uint32_t nclean, clean[CLEAN_TITLES];   /* (the last ones, in a ring) */
+} DriveNotes;
+
+static const char k_drive_notes[] = NC_MEM_ROOT "/drives";
+
+static struct {
+    DriveNotes note;
+    bool before[DRIVES];        /* its files are from before this session */
+    bool state;                 /* a savestate brought its own */
+    bool clear;                 /* each session begins with them empty */
+    uint8_t table[512];         /* the cache table as the session began */
+} g_drives;
+
+/* The title the console's cache table gives a drive to (0: none): the
+ * disk's sector 4, where each title's own library notes the drive it takes,
+ * {signature, version 2} and {title, drive, 1 or 0} for each */
+static uint32_t table_title(const uint8_t *table, unsigned drive)
+{
+    if (nc_rd32(table) == 0x97315286u && nc_rd32(table + 4) == 2) {
+        for (unsigned at = 8; at + 12 <= 508; at += 12) {
+            if (nc_rd32(table + at) && nc_rd32(table + at + 4) == drive) {
+                return nc_rd32(table + at);
+            }
+        }
+    }
+    return 0;
+}
+
+static bool title_clean(uint32_t title)
+{
+    const DriveNotes *n = &g_drives.note;
+    for (unsigned i = 0; i < CLEAN_TITLES && i < n->nclean; i++) {
+        if (n->clean[i] == title) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void drive_formatted(uint32_t title, int part)
+{
+    const unsigned i = (unsigned)part - 3;
+    DriveNotes *n = &g_drives.note;
+    if (i >= DRIVES) {
+        return;
+    }
+    if (g_drives.before[i] && n->of[i] == title && !title_clean(title)) {
+        n->clean[n->nclean++ % CLEAN_TITLES] = title;
+    }
+    g_drives.before[i] = false;
+}
+
+static void drive_empty(unsigned i)
+{
+    char p[320];
+    part_dir(3 + (int)i, p, sizeof(p));
+    nc_mem_empty(p);
+}
+
+/* the notes, as the drives have them */
+static void notes_read(DriveNotes *n)
+{
+    memset(n, 0, sizeof(*n));
+    const int fd = nc_fs_open(k_drive_notes, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (nc_fs_pread(fd, n, sizeof(*n), 0) != (ssize_t)sizeof(*n)) {
+            memset(n, 0, sizeof(*n));
+        }
+        nc_fs_close(fd);
+    }
+}
+
+void nc_io_cache_drives_begin(const char *hdd, bool clear)
+{
+#ifdef XBASED_UWP
+    nc_io_raw_forget();
+#endif
+    snprintf(g_hdd_root, sizeof(g_hdd_root), "%s", hdd);
+    if (g_drives.state) {
+        nc_mem_drop();          /* (its session never got to its end) */
+    }
+    memset(&g_drives, 0, sizeof(g_drives));
+    g_drives.clear = clear;
+    char file[300];
+    snprintf(file, sizeof(file), "%s/cache-drives.bin", hdd);
+    nc_mem_begin(file);
+    if (clear) {
+        nc_mem_forget();
+    }
+    raw_io(0, TABLE_SECTOR * 512, g_drives.table, sizeof(g_drives.table), false);
+    notes_read(&g_drives.note);
+    for (unsigned i = 0; i < DRIVES; i++) {
+        const uint32_t now = table_title(g_drives.table, i);
+        g_drives.before[i] = now && now == g_drives.note.of[i];
+        if (now != g_drives.note.of[i]) {
+            /* given to another title since, in a session that kept nothing
+             * (or by a version from before the notes): that title takes the
+             * drive for its own as it is, so with none of another's files */
+            char head[320];
+            raw_path(3 + (int)i, head, sizeof(head));
+            nc_fs_unlink(head);
+            drive_empty(i);
+            g_drives.note.of[i] = now;
+        }
+    }
+    part_forget();
+}
+
+/* The session's drives to the disk, once the closer has done with the
+ * title's files */
+static void drives_keep(void)
+{
+#ifdef XBASED_UWP
+    nc_io_raw_forget();
+#endif
+    if (g_drives.state) {
+        /* the disk's are those from before it: their table with them again */
+        raw_io(0, TABLE_SECTOR * 512, g_drives.table, sizeof(g_drives.table), true);
+    }
+    if (g_drives.state || g_drives.clear) {
+        g_drives.state = false;
+        nc_mem_drop();
+        return;
+    }
+    uint8_t table[sizeof(g_drives.table)];
+    raw_io(0, TABLE_SECTOR * 512, table, sizeof(table), false);
+    for (unsigned i = 0; i < DRIVES; i++) {
+        g_drives.note.of[i] = table_title(table, i);
+        if (title_clean(g_drives.note.of[i])) {
+            drive_empty(i);
+        }
+    }
+    DriveNotes was;
+    notes_read(&was);
+    const int fd = memcmp(&was, &g_drives.note, sizeof(was)) ? nc_fs_open(k_drive_notes, O_RDWR | O_CREAT | O_CLOEXEC) : -1;
+    if (fd >= 0) {
+        nc_fs_pwrite(fd, &g_drives.note, sizeof(g_drives.note), 0);
+        nc_fs_close(fd);
+    }
+    nc_mem_keep();
+}
+
+void nc_io_cache_drives_end(void)
+{
+    pthread_mutex_lock(&g_closer.mu);
+    const bool later = g_closer.stop && !g_closer.done;
+    g_closer.drives = later;
+    pthread_mutex_unlock(&g_closer.mu);
+    if (!later) {
+        drives_keep();
+    }
+}
+
+bool nc_io_cache_drives_wait(int ms)
+{
+    return nc_mem_keep_wait(ms);
+}
+
+void nc_io_cache_drives_state(void)
+{
+    g_drives.state = true;
 }
 
 /* ExReadWriteRefurbInfo(RefurbInfo, ValueLength, DoWrite): XBOX_REFURB_INFO
@@ -2555,8 +2840,17 @@ static uint32_t fs_cache_fill(const NcFile *nf, uint64_t off, uint32_t n)
  * thread waiting for it (XAPI's ReadFile on an ordinary handle): in place,
  * every guest thread, the vblank DPC and the interrupts stopped for the
  * whole read (8-70 ms from the SD card, as the overlapped ones were).
- * Shorter ones cost less than the trip to the reader. */
+ * Shorter ones cost less than the trip to the reader, unless the disc is
+ * slow to answer: from an image on a network folder each first read of a file
+ * held everything 13 ms, and up to 300 with the network busy (Chaos Theory
+ * reads its sound banks' headers as it goes: 4 s in a session). Once
+ * SLOW_READS of them took SLOW_READ_NS here they go to the reader too, but
+ * for the pages the file's last read brought and those in memory here
+ * (disc_cache.h). */
 #define SYNC_LATER_MIN 0x8000u
+#define SLOW_READ_NS 2000000
+#define SLOW_READS 2
+static unsigned g_slow_reads;   /* the run's disc reads in place that took so long */
 
 /* The running thread may wait in its call: an ordinary thread at
  * PASSIVE_LEVEL, not a DPC or an ISR. */
@@ -2599,7 +2893,7 @@ static bool read_run_again(NcKernel *k, const NcFile *nf, uint64_t o, uint32_t v
 {
     uint8_t *tmp = malloc(len);
     bool ok = tmp && (nf->kind == F_DISC ? nc_disc_read_file(k->disc, &nf->disc, o, tmp, len)
-                                         : pread(nf->fd, tmp, len, (off_t)o) == (ssize_t)len);
+                                         : nc_fs_pread(nf->fd, tmp, len, (int64_t)o) == (ssize_t)len);
     for (uint32_t done = 0; ok && done < len;) {
         const uint32_t a = va + done, room = NC_PAGE - (a & (NC_PAGE - 1));
         const uint32_t chunk = len - done < room ? len - done : room;
@@ -2712,8 +3006,10 @@ static uint64_t read_runs(NcKernel *k, const uint32_t *a, IoRun *run, unsigned n
          * read's does, and the call returns the read's status. */
         const bool in_call = async && nf->kind == F_HOST && !nf->no_buffering && !a[1] && !a[2];
         const bool pends = async && !in_call;
-        const bool later = pends || ((in_call || n >= SYNC_LATER_MIN) && can_block(k)) || drive;
-        const uint32_t fill = drive && !async ? fs_cache_fill(nf, off, n) : 0;
+        const bool slow = !async && nf->kind == F_DISC && g_slow_reads >= SLOW_READS && can_block(k) &&
+                          !fs_cache_holds(nf, off, n) && !nc_disc_in_memory(k->disc, &nf->disc, off, n);
+        const bool later = pends || ((in_call || n >= SYNC_LATER_MIN) && can_block(k)) || drive || slow;
+        const uint32_t fill = (drive || slow) && !async ? fs_cache_fill(nf, off, n) : 0;
         const uint32_t dev_us = async ? device_us(nf, off, n)
                                 : drive ? device_us(nf, off & ~(uint64_t)(FS_PAGE - 1), fill) : 0;
         if ((nf->kind == F_DISC || (nf->kind == F_HOST && nf->fd >= 0)) && later &&
@@ -2731,18 +3027,20 @@ static uint64_t read_runs(NcKernel *k, const uint32_t *a, IoRun *run, unsigned n
             }
             return STATUS_PENDING;
         }
+        const uint64_t t0 = nf->kind == F_DISC ? mono_ns() : 0;
         bool ok = true;
         uint64_t o = off;
         for (unsigned i = 0; ok && i < nrun; i++) {
             uint8_t *h = nc_vm_host(k->vm, run[i].va);
             nc_vm_will_write(run[i].va, run[i].len); /* pread into a protected page fails rather than faults */
             ok = nf->kind == F_DISC ? nc_disc_read_file(k->disc, &nf->disc, o, h, run[i].len)
-                                    : pread(nf->fd, h, run[i].len, (off_t)o) == (ssize_t)run[i].len;
+                                    : nc_fs_pread(nf->fd, h, run[i].len, (int64_t)o) == (ssize_t)run[i].len;
             if (!ok) {
                 ok = read_run_again(k, nf, o, run[i].va, run[i].len);
             }
             o += run[i].len;
         }
+        g_slow_reads += t0 && mono_ns() - t0 > SLOW_READ_NS;
         if (!ok) {
             nc_log("xbased-native-io", "read %s +%llx (%u) into %08x failed: %s", nf->path, (unsigned long long)off, n,
                    va0, strerror(errno));
@@ -2818,13 +3116,18 @@ static int file_partition(const NcFile *nf)
     return dev >= 0 ? dev : -1;
 }
 
-/* A folder emptied at once: its contents moved aside (<hdd>/.overwrite)
+/* A folder emptied at once. On the disk: its contents moved aside (<hdd>/.overwrite)
  * whole, and deleted there on the closer thread. Deleted in place, file by
  * file, a cache drive's format (Project Gotham Racing 2's, as it starts)
  * held the console as long as a slow drive took. In place if the move
  * fails. */
 static void empty_later(const char *host)
 {
+    if (nc_mem_path(host)) {
+        g_hdd_gen++;
+        nc_mem_empty(host);
+        return;
+    }
     static unsigned serial;     /* kept for the process: names unique over its runs, as the pid between processes */
     char dir[300], aside[320];
     snprintf(dir, sizeof(dir), "%s/.overwrite", g_hdd_root);
@@ -2840,7 +3143,7 @@ static void empty_later(const char *host)
     closer_queue(&j);
 }
 
-/* Deletes everything under path (and path itself if self). */
+/* Deletes everything under path (and path itself if self): the disk's. */
 static void remove_tree(const char *path, bool self)
 {
     DIR *d = opendir(path);
@@ -2940,6 +3243,7 @@ static uint64_t write_data(NcKernel *k, const uint32_t *a, const uint8_t *src, u
                    g_cluster_sectors[part], nf->host);
             empty_later(nf->host);
             part_used_none(part);
+            drive_formatted(k->title_id, part);
         }
         return io_finish(k, nf, a, NC_STATUS_SUCCESS, len, true);
     }
@@ -2991,7 +3295,7 @@ static uint64_t write_data(NcKernel *k, const uint32_t *a, const uint8_t *src, u
     if (later && len && va && (pend || wait)) {
         const IoRun run = {va, len};
         if (disc_read_later(k, nf, a, &run, 1, off, len, wait, 0, true)) {
-            nf->wrote = true;
+            file_wrote(nf);
             io_moved(k, nf, a[7], off + len);
             if (g_trace_io) {
                 nc_log("xbased-native-io", "write %s +%llx %u from %08x %s%s%s", nf->path, (unsigned long long)off, len,
@@ -3006,10 +3310,12 @@ static uint64_t write_data(NcKernel *k, const uint32_t *a, const uint8_t *src, u
             return STATUS_PENDING;
         }
     }
-    ssize_t n = pwrite(nf->fd, src, len, (off_t)off);
+    ssize_t n = nc_fs_pwrite(nf->fd, src, len, (int64_t)off);
     sizes_changed();
     uint32_t st = n == (ssize_t)len ? NC_STATUS_SUCCESS : 0xC000007Fu; /* STATUS_DISK_FULL */
-    nf->wrote |= n > 0;
+    if (n > 0) {
+        file_wrote(nf);
+    }
     if (g_trace_io) {
         uint8_t b[8] = {0};
         if (n >= 8) {
@@ -3108,30 +3414,63 @@ static void host_times(const char *path, const struct stat *st, uint64_t times[4
 #endif
 }
 
-static void file_facts(const NcFile *nf, uint64_t times[4], uint64_t *size, uint32_t *attrs)
+/* those of a file in memory: created, last read, last written, twice */
+static void mem_times(const NcMemInfo *i, uint64_t times[4])
 {
+    const uint64_t ns[3] = {i->birth_ns, i->atime_ns, i->mtime_ns};
+    for (int t = 0; t < 3; t++) {
+        times[t] = ns[t] / 100 + 116444736000000000ull;     /* 1601 to 1970 */
+    }
+    times[3] = times[2];
+}
+
+/* those of a host's file or folder by its path; false (errno): not there */
+static bool host_facts(const char *host, uint64_t times[4], uint64_t *size, uint32_t *attrs)
+{
+    if (nc_mem_path(host)) {
+        NcMemInfo mi;
+        if (!nc_mem_info(host, &mi)) {
+            return false;
+        }
+        mem_times(&mi, times);
+        *size = mi.size;
+        *attrs = mi.dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+        return true;
+    }
 #if defined(_WIN32) && !defined(XBASED_UWP)
     /* one query for its times and kind (stat, then the times, took two: a
-     * trip to the server each from a network folder, #770); an open file's
-     * size its handle's, as the file system has it this moment */
+     * trip to the server each from a network folder, #770) */
     NcEntryInfo ei;
-    if (nf->kind == F_HOST && nc_file_info(nf->host, &ei) == 0) {
-        times[0] = ei.ft[0];
-        times[1] = ei.ft[1];
-        times[2] = times[3] = ei.ft[2];
-        *size = ei.dir ? 0 : nf->fd >= 0 ? file_size(nf) : ei.size;
-        *attrs = ei.dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
-        return;
+    if (nc_file_info(host, &ei) != 0) {
+        return false;
     }
+    times[0] = ei.ft[0];
+    times[1] = ei.ft[1];
+    times[2] = times[3] = ei.ft[2];
+    *size = ei.dir ? 0 : ei.size;
+    *attrs = ei.dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+#else
+    struct stat st;
+    if (stat(host, &st) != 0) {
+        return false;
+    }
+    host_times(host, &st, times);
+    *size = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
+    *attrs = S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
 #endif
-    if (nf->kind == F_HOST) {
-        struct stat st;
-        if (stat(nf->host, &st) == 0) {
-            host_times(nf->host, &st, times);
-            *size = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
-            *attrs = S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
-            return;
+    return true;
+}
+
+static void file_facts(const NcFile *nf, uint64_t times[4], uint64_t *size, uint32_t *attrs)
+{
+    if (nf->kind == F_HOST && host_facts(nf->host, times, size, attrs)) {
+#if defined(_WIN32) && !defined(XBASED_UWP)
+        /* (an open file's size its handle's, as the file system has it this moment) */
+        if (nf->fd >= 0 && *attrs == FILE_ATTRIBUTE_NORMAL) {
+            *size = file_size(nf);
         }
+#endif
+        return;
     }
     times[0] = times[1] = times[2] = times[3] = DISC_TIME;
     *size = nf->is_dir ? 0 : file_size(nf);
@@ -3147,11 +3486,8 @@ static void put64(uint8_t *p, uint64_t v)
 }
 
 /* FILE_NETWORK_OPEN_INFORMATION: four times, AllocationSize, EndOfFile, FileAttributes (0x38). */
-static void network_open_info(const NcFile *nf, uint8_t *o)
+static void network_open_info(uint8_t *o, const uint64_t t[4], uint64_t size, uint32_t attrs)
 {
-    uint64_t t[4], size;
-    uint32_t attrs;
-    file_facts(nf, t, &size, &attrs);
     memset(o, 0, 0x38);
     for (int i = 0; i < 4; i++) {
         put64(o + 8 * i, t[i]);
@@ -3201,7 +3537,7 @@ static uint64_t NtQueryInformationFile(NcKernel *k, NcFrame *f, const uint32_t *
         struct stat st;
         if (nf->kind == F_DISC) {
             index = nf->disc.sector;
-        } else if (nf->kind == F_HOST && stat(nf->host, &st) == 0) {
+        } else if (nf->kind == F_HOST && nc_fs_stat(nf->host, &st) == 0) {
             index = (uint64_t)st.st_ino;
         }
         len = 8;
@@ -3210,7 +3546,7 @@ static uint64_t NtQueryInformationFile(NcKernel *k, NcFrame *f, const uint32_t *
     }
     case 34: /* FileNetworkOpenInformation */
         len = 0x38;
-        network_open_info(nf, o);
+        network_open_info(o, t, size, attrs);
         if (g_trace_io) {
             uint64_t v[7];
             memcpy(v, o, sizeof(v));
@@ -3277,7 +3613,7 @@ static uint64_t NtSetInformationFile(NcKernel *k, NcFrame *f, const uint32_t *a)
                     ts[i].tv_nsec = UTIME_OMIT;
                 }
             }
-            if ((nf->fd >= 0 ? futimens(nf->fd, ts) : utimensat(AT_FDCWD, nf->host, ts, 0)) != 0) {
+            if ((nf->fd >= 0 ? nc_fs_futimens(nf->fd, ts) : nc_fs_utimens(nf->host, ts)) != 0) {
                 nc_log("xbased-native-io", "set times on %s: %s", nf->path, strerror(errno));
             }
         }
@@ -3286,12 +3622,12 @@ static uint64_t NtSetInformationFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         memcpy(&v, in, 8);
         const uint64_t was = file_size(nf);
         const bool cut = nf->kind == F_HOST && nf->fd >= 0 && handle_can_write(nf, "end of file of") &&
-                         ftruncate(nf->fd, (off_t)v) == 0;
+                         nc_fs_ftruncate(nf->fd, (int64_t)v) == 0;
         sizes_changed();
         if (!cut) {
             st = STATUS_ACCESS_DENIED;
         } else {
-            nf->wrote = true;
+            file_wrote(nf);
             if (v > was) {
                 regrow(nf, was, v);
             }
@@ -3304,7 +3640,12 @@ static uint64_t NtSetInformationFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         if (!port || type != NC_OB_IOCOMPLETION) {
             st = NC_STATUS_INVALID_HANDLE;
         } else {
-            g_file_port[nf - g_files] = (struct FilePort){port, nc_rd32(in + 4)};
+            NcFilePort *fp = &g_file_port[nf - g_files];
+            nc_ob_reference(k, port);   /* the file's, until it closes */
+            if (fp->port) {
+                nc_ob_dereference(k, fp->port);
+            }
+            *fp = (NcFilePort){port, nc_rd32(in + 4)};
         }
         break;
     }
@@ -3315,7 +3656,7 @@ static uint64_t NtSetInformationFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         if (in[0]) {
             if (nf->kind != F_HOST) {
                 st = STATUS_ACCESS_DENIED;
-            } else if (nf->is_dir && rmdir(nf->host) != 0) {
+            } else if (nf->is_dir && nc_fs_rmdir(nf->host) != 0) {
                 st = errno == ENOTEMPTY ? STATUS_DIRECTORY_NOT_EMPTY : STATUS_ACCESS_DENIED;
             }
             /* deletes are few, and a save that loses a file is hard to trace back */
@@ -3340,8 +3681,8 @@ static uint64_t NtSetInformationFile(NcKernel *k, NcFrame *f, const uint32_t *a)
             st = exists < 0 && nf->kind == F_HOST ? STATUS_OBJECT_PATH_NOT_FOUND : STATUS_ACCESS_DENIED;
         } else if (exists && !in[0]) {
             st = STATUS_OBJECT_NAME_COLLISION;
-        } else if (rename(nf->host, host) != 0) {
-            st = STATUS_ACCESS_DENIED;
+        } else if (nc_fs_rename(nf->host, host) != 0) {
+            st = errno == EXDEV ? 0xC00000D4u /* STATUS_NOT_SAME_DEVICE */ : STATUS_ACCESS_DENIED;
         } else {
             snprintf(nf->host, sizeof(nf->host), "%s", host);
             snprintf(nf->path, sizeof(nf->path), "%s", path);
@@ -3389,6 +3730,9 @@ static uint64_t partition_used(int part, uint32_t cluster_bytes)
 {
     char dir[300];
     part_dir(part, dir, sizeof(dir));
+    if (nc_mem_path(dir)) {
+        return nc_mem_usage(dir, cluster_bytes ? cluster_bytes : 16384);
+    }
     g_usage_bytes = 0;
     g_usage_cluster = cluster_bytes ? cluster_bytes : 16384;
     nftw(dir, usage_add, 16, FTW_PHYS);
@@ -3589,6 +3933,9 @@ static uint32_t volume_info(NcKernel *k, const NcFile *nf, uint32_t cls, uint32_
             uint64_t freeb = statvfs(g_hdd_root, &vfs) == 0 ? (uint64_t)vfs.f_bavail * vfs.f_frsize : 0;
 #endif
             const int part = nf->partition >= 1 && nf->partition <= 5 ? nf->partition : 1;
+            if (nf->partition != PART_MU && nc_mem_path(nc_io_part_root(part))) {
+                freeb = UINT64_MAX;     /* (its files aren't on the host's drive) */
+            }
             spu = cluster_sectors(part);
             bps = 512;
             if (nf->partition == PART_MU) {
@@ -3812,7 +4159,7 @@ static void list_host_entry(void *ud, const char *name, const NcEntryInfo *info)
 {
     struct HostList *c = ud;
     char guest[512];
-    name_from_host(name, guest, sizeof(guest));
+    nc_name_from_host(name, guest, sizeof(guest));
     if (c->full || strlen(guest) >= sizeof(c->l->e->name) || !wildcard(c->l->mask, guest)) {
         return;
     }
@@ -3829,6 +4176,20 @@ static void list_host_entry(void *ud, const char *name, const NcEntryInfo *info)
     e->times[2] = e->times[3] = info->ft[2];
 }
 #endif
+
+static void list_mem_entry(void *ud, const char *name, const NcMemInfo *info)
+{
+    DirList *l = ud;
+    char guest[512];
+    nc_name_from_host(name, guest, sizeof(guest));
+    DirEntry *e = strlen(guest) < sizeof(l->e->name) && wildcard(l->mask, guest) ? dir_add(l) : NULL;
+    if (e) {
+        snprintf(e->name, sizeof(e->name), "%s", guest);
+        e->dir = info->dir;
+        e->size = info->size;
+        mem_times(info, e->times);
+    }
+}
 
 /* the folder's entries into l (l->e: the caller's to free) */
 static void list_dir(NcKernel *k, const NcFile *nf, DirList *l)
@@ -3847,6 +4208,10 @@ static void list_dir(NcKernel *k, const NcFile *nf, DirList *l)
         }
         return;
     }
+    if (nc_mem_path(nf->host)) {
+        nc_mem_each(nf->host, list_mem_entry, l);
+        return;
+    }
 #if defined(_WIN32) && !defined(XBASED_UWP)
     /* one listing with each entry's kind, size and times (stat and the times
      * for each name were two queries more each, #770) */
@@ -3859,7 +4224,7 @@ static void list_dir(NcKernel *k, const NcFile *nf, DirList *l)
     struct dirent *de;
     while (d && (de = readdir(d))) {
         char guest[512];
-        name_from_host(de->d_name, guest, sizeof(guest));
+        nc_name_from_host(de->d_name, guest, sizeof(guest));
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..") || strlen(guest) >= sizeof(l->e->name) ||
             !wildcard(l->mask, guest)) {
             continue;
@@ -3882,6 +4247,43 @@ static void list_dir(NcKernel *k, const NcFile *nf, DirList *l)
     if (d) {
         closedir(d);
     }
+}
+
+static int by_write_time(const void *a, const void *b)
+{
+    const DirEntry *x = *(DirEntry *const *)a, *y = *(DirEntry *const *)b;
+    return x->times[2] != y->times[2] ? (x->times[2] > y->times[2]) - (x->times[2] < y->times[2]) : (x > y) - (x < y);
+}
+
+/* A title's saves (the folder with its ID as its name), no two written in the
+ * same second: a console takes longer than that to make one, but copied here
+ * together they were. Tony Hawk's Underground sorts them by that date, equal
+ * ones changing places for ever, and never left its loading screen (#646). A
+ * later one is given FATX's step, two seconds, after the one before. */
+static void saves_apart(const char *path, DirList *l)
+{
+    const char *id = strrchr(path, '\\');
+    if (!id || strlen(id) != 9 || strspn(id + 1, "0123456789abcdefABCDEF") != 8) {
+        return;
+    }
+    DirEntry **d = malloc((l->n + 1) * sizeof(*d));
+    unsigned n = 0;
+    for (unsigned i = 0; d && i < l->n; i++) {
+        if (l->e[i].dir) {
+            d[n++] = &l->e[i];
+        }
+    }
+    if (n > 1) {
+        qsort(d, n, sizeof(*d), by_write_time);
+    }
+    const uint64_t sec = 10000000;
+    for (unsigned i = 1; i < n; i++) {
+        const uint64_t last = d[i - 1]->times[2] / sec;
+        if (d[i]->times[2] / sec <= last) {
+            d[i]->times[2] = d[i]->times[3] = (last + 2) * sec;
+        }
+    }
+    free(d);
 }
 
 /* NtQueryDirectoryFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FileInformation,
@@ -3919,6 +4321,7 @@ static uint64_t NtQueryDirectoryFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         snprintf(nf->mask, sizeof(nf->mask), "%s", mask);
         DirList l = {NULL, 0, 0, nf->mask};
         list_dir(k, nf, &l);
+        saves_apart(nf->path, &l);
         free(nf->listing);
         nf->listing = l.e ? l.e : malloc(sizeof(DirEntry));
         nf->nlisting = nf->listing ? l.n : 0;
@@ -3971,15 +4374,73 @@ static uint64_t NtQueryDirectoryFile(NcKernel *k, NcFrame *f, const uint32_t *a)
 
 /* ------------------------------------------------------- path operations */
 
+/* The attributes of a file or folder of the hard disk by its name, with one
+ * query of the host's. Opened for them (do_open), every folder on its way was
+ * looked up and the file itself opened and closed: the console dashboard's
+ * Memory page asks for those of every icon it shows, some twenty, at each
+ * frame, and its scrolling fell to 34 to 55 fps (#937). False: do_open's to
+ * answer, as for a name the host has another way (host_name.h, a short name
+ * with its ~) and a file open now (one deleted; its size its handle's). */
+static bool host_query(NcKernel *k, uint32_t oa, uint64_t t[4], uint64_t *size, uint32_t *attrs, uint32_t *st)
+{
+    char name[512], path[512], host[512], enc[512];
+    const char *rel;
+    ansi(k, nc_vm_rd32(k->vm, oa + 4), name, sizeof(name));
+    if (g_trace_io || !resolve_name(k, nc_vm_rd32(k->vm, oa), name, sizeof(name)) ||
+        !canon(name, path, sizeof(path))) {
+        return false;
+    }
+    const int part = device_of(path, &rel);
+    if (part < 1 || part > PART_NUMBERS || !*rel) {
+        return false;
+    }
+    for (int i = 0; i < g_files_end; i++) {
+        const NcFile *o = &g_files[i];
+        if (o->used && o->kind == F_HOST && !o->is_dir && nc_name_same(o->path, path)) {
+            return false;
+        }
+    }
+    part_dir(part, host, sizeof(host));
+    part_made(part, host);
+    size_t len = strlen(host);
+    snprintf(name, sizeof(name), "%s", rel);
+    char *save = NULL;
+    for (char *tok = strtok_r(name, "\\", &save); tok; tok = strtok_r(NULL, "\\", &save)) {
+        nc_name_to_host(tok, enc, sizeof(enc));
+        const size_t n = strlen(enc);
+        if (strpbrk(enc, "=~*?/:") || !strcmp(enc, ".") || !strcmp(enc, "..") || len + n + 2 > sizeof(host)) {
+            return false;
+        }
+        host[len++] = '/';
+        memcpy(host + len, enc, n + 1);
+        len += n;
+    }
+    if (host_facts(host, t, size, attrs)) {
+        *st = NC_STATUS_SUCCESS;
+        nc_kernel_trace_trigger(path);
+        return true;
+    }
+    *st = STATUS_OBJECT_NAME_NOT_FOUND;
+    return errno == ENOENT && g_parts.ci[part];     /* (case ignored there: it has no other name) */
+}
+
 /* NtQueryFullAttributesFile(ObjectAttributes, FileInformation (FILE_NETWORK_OPEN_INFORMATION)) */
 static uint64_t NtQueryFullAttributesFile(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    uint32_t h = 0, info = 0;
-    uint32_t st = do_open(k, 0, 7, a[0], FILE_OPEN, 0, &h, &info);
+    uint64_t t[4], size;
+    uint32_t h = 0, info = 0, attrs, st;
+    if (host_query(k, a[0], t, &size, &attrs, &st)) {
+        if (st == NC_STATUS_SUCCESS) {
+            network_open_info(nc_vm_host(k->vm, a[1]), t, size, attrs);
+        }
+        return st;
+    }
+    st = do_open(k, 0, 7, a[0], FILE_OPEN, 0, &h, &info);
     if (st != NC_STATUS_SUCCESS) {
         return st;
     }
-    network_open_info(file_of(k, h), nc_vm_host(k->vm, a[1]));
+    file_facts(file_of(k, h), t, &size, &attrs);
+    network_open_info(nc_vm_host(k->vm, a[1]), t, size, attrs);
     nc_ob_close(k, h);
     return NC_STATUS_SUCCESS;
 }
@@ -4003,7 +4464,7 @@ static uint64_t NtDeleteFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     struct stat st;
-    bool dir = stat(host, &st) == 0 && S_ISDIR(st.st_mode);
+    bool dir = nc_fs_stat(host, &st) == 0 && S_ISDIR(st.st_mode);
     NcFile *open_on = dir ? NULL : file_other(NULL, host, false);
     if (open_on) {
         open_on->del = true;                        /* it goes with the last handle on it */
@@ -4011,7 +4472,7 @@ static uint64_t NtDeleteFile(NcKernel *k, NcFrame *f, const uint32_t *a)
                nc_vm_rd32(k->vm, nc_frame_gpr(f, NC_ESP)));
         return NC_STATUS_SUCCESS;
     }
-    const uint32_t r = (dir ? rmdir(host) : unlink(host)) == 0 ? NC_STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+    const uint32_t r = (dir ? nc_fs_rmdir(host) : nc_fs_unlink(host)) == 0 ? NC_STATUS_SUCCESS : STATUS_ACCESS_DENIED;
     if (r == NC_STATUS_SUCCESS && !dir) {
         part_used_drop(dev, (uint64_t)st.st_size);
     }
@@ -4222,7 +4683,9 @@ static uint64_t IoSynchronousDeviceIoControlRequest(NcKernel *k, NcFrame *f, con
 
 /* -------------------------------------------------------- symbolic links */
 
-/* IoCreateSymbolicLink(SymbolicLinkName, DeviceName) */
+/* IoCreateSymbolicLink(SymbolicLinkName, DeviceName): a name already there stays
+ * as it was, as on the console (the D: of a title launched from a folder, which
+ * its start code would send back to the disc's root). */
 static uint64_t IoCreateSymbolicLink(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     char name[64], target[256], canon_target[256];
@@ -4230,6 +4693,16 @@ static uint64_t IoCreateSymbolicLink(NcKernel *k, NcFrame *f, const uint32_t *a)
     ansi(k, a[1], target, sizeof(target));
     if (!canon(target, canon_target, sizeof(canon_target))) {
         return STATUS_OBJECT_PATH_NOT_FOUND;
+    }
+    /* (its "\" at the end kept: a drive's root folder, not the volume) */
+    const size_t n = strlen(target), c = strlen(canon_target);
+    if (n && target[n - 1] == '\\' && c > 1 && c + 1 < sizeof(canon_target)) {
+        memcpy(canon_target + c, "\\", 2);
+    }
+    const int had = link_find(name);
+    if (had >= 0 && !g_link_ours[had]) {
+        nc_log("xbased-native-io", "link %s -> %s: there already, to %s", name, canon_target, g_links[had].target);
+        return STATUS_OBJECT_NAME_COLLISION;
     }
     return link_set(name, canon_target) ? NC_STATUS_SUCCESS : NC_STATUS_INSUFFICIENT_RESOURCES;
 }
@@ -4420,14 +4893,14 @@ static uint64_t ObReferenceObjectByName(NcKernel *k, NcFrame *f, const uint32_t 
 void nc_io_register(NcKernel *k)
 {
     g_trace_io = nc_devenv("NC_TRACE_IO") != NULL;
-    link_set("\\??\\D:", "\\Device\\CdRom0");
     link_set("\\??\\CdRom0:", "\\Device\\CdRom0");     /* the kernel's own, as on the Xbox (the dashboard's) */
+    link_ours("\\??\\D:", "\\Device\\CdRom0");
     if (nc_chihiro_on()) {
         /* a Chihiro's media board: its file system (the game's folder) and
          * its communication area */
-        link_set("\\??\\mbfs:", "\\Device\\CdRom0");
-        link_set("\\??\\mbcom:", MBCOM_DEVICE);
-        link_set("\\??\\mbsys:", MBSYS_DEVICE);
+        link_ours("\\??\\mbfs:", "\\Device\\CdRom0");
+        link_ours("\\??\\mbcom:", MBCOM_DEVICE);
+        link_ours("\\??\\mbsys:", MBSYS_DEVICE);
     }
     nc_kernel_impl(k, "ExReadWriteRefurbInfo", ExReadWriteRefurbInfo);
     nc_kernel_impl(k, "IoDismountVolumeByName", IoDismountVolumeByName);
@@ -4491,12 +4964,16 @@ typedef struct NcFileState {
 
 const char *nc_io_state_drain(NcKernel *k, uint64_t timeout_ns)
 {
-    /* the game's own save on E: half written: not a state to come back to
-     * (E:\CACHE aside: Live's cache, written once and held open all the run) */
+    /* The game's own save on E: half written: not a state to come back to
+     * (E:\CACHE aside: Live's cache, written once and held open all the run).
+     * Left alone for two seconds of the game's time it's whole, its handle
+     * just kept: Legacy of Kain: Defiance holds its autosave.dat open all the
+     * run, and no state of it could ever be saved (#832). */
     for (unsigned i = 0; i < MAX_FILES; i++) {
         const NcFile *nf = &g_files[i];
         if (nf->used && nf->kind == F_HOST && (nf->partition == 1 || nf->partition == PART_MU) && nf->wrote &&
-            !strstr(nf->path, "\\partition1\\CACHE\\") && !strstr(nf->path, "\\Partition1\\CACHE\\")) {
+            nc_ke_now_ns() - nf->wrote_ns < 2000000000ull && !strstr(nf->path, "\\partition1\\CACHE\\") &&
+            !strstr(nf->path, "\\Partition1\\CACHE\\")) {
             nc_log("xbased-native-state", "%s is being written", nf->path);
             return "the game is writing its save; try again in a moment";
         }
@@ -4560,21 +5037,22 @@ static void host_to_state(const char *host, char *out, size_t cap)
     snprintf(out, cap, "%s", rel ? rel : host);
 }
 
-/* The host path of a state's file in this run's hdd folder; false if it
- * doesn't fit. */
-static bool host_from_state(char *p, size_t cap)
+/* The host path of a state's file in this run's hdd folder, or in memory if
+ * it's on a cache drive (part, the file's); false if it doesn't fit. */
+static bool host_from_state(char *p, size_t cap, int part)
 {
+    const char *root = nc_io_part_root(part);
     const bool abs = is_sep(p[0]) || (isalpha((unsigned char)p[0]) && p[1] == ':');
     const char *rel = abs ? hdd_child(p) : p;
     if (!p[0] || !rel) {
         return true;                    /* kept as it is */
     }
     char out[600];
-    const int n = snprintf(out, sizeof(out), "%s/%s", g_hdd_root, rel);
+    const int n = snprintf(out, sizeof(out), "%s/%s", root, rel);
     if (n < 0 || (size_t)n >= cap) {
         return false;
     }
-    for (char *c = out + strlen(g_hdd_root) + 1; *c; c++) {
+    for (char *c = out + strlen(root) + 1; *c; c++) {
         if (*c == '\\') {
             *c = '/';
         }
@@ -4587,14 +5065,16 @@ static bool host_from_state(char *p, size_t cap)
  * files it has open are opened for reading and writing as it is loaded
  * (and deleted at their close, if it says so) for code the same state
  * brings: one made for it could reach any file of the user's. A path it
- * names has to be inside this run's hdd folder, with no ".." on the way. */
+ * names has to be inside this run's hdd folder (or in memory), with no ".."
+ * on the way. */
 static bool host_inside_hdd(const char *p)
 {
     if (!p[0]) {
         return true;
     }
-    const size_t n = strlen(g_hdd_root);
-    if (strncmp(p, g_hdd_root, n) || !is_sep(p[n])) {
+    const char *root = nc_mem_path(p) ? NC_MEM_ROOT : g_hdd_root;
+    const size_t n = strlen(root);
+    if (strncmp(p, root, n) || !is_sep(p[n])) {
         return false;
     }
     for (const char *c = p + n; *c;) {
@@ -4640,7 +5120,7 @@ static void file_drop(NcFile *nf)
 {
     if (nf->used) {
         if (nf->fd >= 0) {
-            close(nf->fd);
+            nc_fs_close(nf->fd);
         }
         free(nf->listing);
         memset(nf, 0, sizeof(*nf));     /* only those used: the rest stay untouched */
@@ -4654,8 +5134,10 @@ bool nc_file_state_load(NcRd *r, unsigned v)
     for (unsigned i = 0; i < MAX_FILES; i++) {
         file_drop(&g_files[i]);
     }
+    g_files_end = 0;
     memset(g_fs_cache, 0, sizeof(g_fs_cache));
     memset(g_links, 0, sizeof(g_links));
+    memset(g_link_ours, 0, sizeof(g_link_ours));
     nc_recs_get(r, &nc_rec_NcLink, g_links, sizeof(g_links[0]), MAX_LINKS, v);
     bool ok = !r->fail && st.nfiles <= MAX_FILES;
     for (unsigned n = 0; ok && n < st.nfiles; n++) {
@@ -4665,6 +5147,7 @@ bool nc_file_state_load(NcRd *r, unsigned v)
             break;
         }
         NcFile *nf = &g_files[i];
+        g_files_end = (int)i + 1 > g_files_end ? (int)i + 1 : g_files_end;
         nc_rec_get(r, &nc_rec_NcFile, nf, v);
         nf->path[sizeof(nf->path) - 1] = nf->host[sizeof(nf->host) - 1] = 0;
         nf->mask[sizeof(nf->mask) - 1] = nf->old_path[sizeof(nf->old_path) - 1] = 0;
@@ -4683,7 +5166,8 @@ bool nc_file_state_load(NcRd *r, unsigned v)
             nc_recs_get(r, &nc_rec_DirEntry, nf->listing, sizeof(DirEntry), nf->nlisting, v);
         }
         nf->fd = -1;
-        if (!host_from_state(nf->host, sizeof(nf->host)) || !host_from_state(nf->old_path, sizeof(nf->old_path))) {
+        if (!host_from_state(nf->host, sizeof(nf->host), nf->partition) ||
+            !host_from_state(nf->old_path, sizeof(nf->old_path), nf->partition)) {
             nc_state_fail("the hdd folder's path is too long for %s", nf->path);
             ok = false;
             break;
@@ -4695,7 +5179,7 @@ bool nc_file_state_load(NcRd *r, unsigned v)
             break;
         }
         if (nf->kind == F_HOST && !nf->is_dir) {
-            nf->fd = open(nf->host, O_RDWR | O_CLOEXEC);
+            nf->fd = nc_fs_open(nf->host, O_RDWR | O_CLOEXEC);
             int err = errno;
             const char *rel;
             char host[512];
@@ -4703,7 +5187,7 @@ bool nc_file_state_load(NcRd *r, unsigned v)
                 host_path(nf->partition, rel, host, sizeof(host)) == 1 && strcmp(host, nf->host)) {
                 /* the game's own path, its names matched as the drive has them
                  * (a state from Windows on Linux, whose names are case-sensitive) */
-                nf->fd = open(host, O_RDWR | O_CLOEXEC);
+                nf->fd = nc_fs_open(host, O_RDWR | O_CLOEXEC);
                 if (nf->fd >= 0) {
                     snprintf(nf->host, sizeof(nf->host), "%s", host);
                 } else {
@@ -4717,7 +5201,7 @@ bool nc_file_state_load(NcRd *r, unsigned v)
                  * for the last close (NcFile.del). Its bytes weren't kept:
                  * empty, deleted at its last close as it would be now, so the
                  * next state keeps it (Sudeki's boot.baf). */
-                nf->fd = open(nf->host, O_RDWR | O_CREAT | O_CLOEXEC, 0664);
+                nf->fd = nc_fs_open(nf->host, O_RDWR | O_CREAT | O_CLOEXEC);
                 if (nf->fd >= 0) {
                     nf->del = true;
                     nc_log("xbased-native-state", "%s: deleted while open when the state was saved; empty",
@@ -4735,9 +5219,9 @@ bool nc_file_state_load(NcRd *r, unsigned v)
                 char *cut = strrchr(dir, '/');
                 if (cut) {
                     *cut = 0;
-                    mkdir(dir, 0775);
+                    nc_fs_mkdir(dir);
                 }
-                nf->fd = open(nf->host, O_RDWR | O_CREAT | O_CLOEXEC, 0664);
+                nf->fd = nc_fs_open(nf->host, O_RDWR | O_CREAT | O_CLOEXEC);
                 if (nf->fd >= 0) {
                     nc_log("xbased-native-state", "%s: cleared since the state was saved; empty", nf->path);
                 }
@@ -4757,7 +5241,7 @@ bool nc_file_state_load(NcRd *r, unsigned v)
         }
         if (nf->old_path[0]) {
             struct stat sb;
-            if (stat(nf->old_path, &sb) != 0) {
+            if (nc_fs_stat(nf->old_path, &sb) != 0) {
                 nc_log("xbased-native-state", "%s: its overwritten bytes (%s) are gone", nf->path, nf->old_path);
                 nf->old_path[0] = 0;
                 nf->old_size = 0;
@@ -4783,7 +5267,7 @@ static void job_drop(NcKernel *k, DiscJob *j)
     free(j->seg);
     j->seg = NULL;
     if (j->fd >= 0) {
-        close(j->fd);
+        nc_fs_close(j->fd);
         j->fd = -1;
     }
     free(j->data);
@@ -4793,14 +5277,15 @@ static void job_drop(NcKernel *k, DiscJob *j)
 void nc_io_stop(NcKernel *k)
 {
     const uint64_t t0 = mono_ns();
-    /* The drives do the jobs they were given, without the drive's time (a
-     * write of the title's save lands whole, as the console's reboot lets
-     * it), and their threads go. */
+    /* The drives do the writes they were given, without the drive's time
+     * (one of the title's save lands whole, as the console's reboot lets
+     * it), and their threads go. What was to be read is nobody's now: a
+     * game left while it loaded from a network folder waited for all of it. */
     __atomic_store_n(&g_io_hurry, true, __ATOMIC_RELEASE);
     for (unsigned d = 0; d < 2; d++) {
         Reader *r = &g_readers[d];
         pthread_mutex_lock(&r->mu);
-        r->stop = true;
+        __atomic_store_n(&r->stop, true, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&r->cv);
         const bool started = r->started;
         pthread_mutex_unlock(&r->mu);
@@ -4822,18 +5307,15 @@ void nc_io_stop(NcKernel *k)
     g_nheld = 0;
     memset(g_file_jobs, 0, sizeof(g_file_jobs));
     __atomic_store_n(&g_io_hurry, false, __ATOMIC_RELEASE);
-    /* the title's files closed as its closes do, the closer's thread gone
-     * once every close is done */
+    /* the title's files closed as its closes do, by the closer's thread,
+     * which goes once every close is done. Not waited for here: after a save
+     * they're synced to the disk, as slow as the disk is (an SD card), and
+     * the dashboard comes back meanwhile (nc_io_closes_wait). */
     const unsigned n = files_let_go();
     pthread_mutex_lock(&g_closer.mu);
-    g_closer.stop = true;
+    g_closer.stop = g_closer.started;
     pthread_cond_broadcast(&g_closer.cv);
-    const bool closer = g_closer.started;
     pthread_mutex_unlock(&g_closer.mu);
-    if (closer) {
-        pthread_join(g_closer.thread, NULL);
-    }
-    g_closer.started = false;
     /* the partitions' scan: the next run asks its own */
     pthread_mutex_lock(&g_pu.mu);
     g_pu.stop = true;
@@ -4859,10 +5341,12 @@ void nc_io_end(void)
     for (unsigned i = 0; i < MAX_FILES; i++) {
         file_drop(&g_files[i]);
     }
+    g_files_end = 0;
     g_size_gen = 1;
     memset(g_fs_cache, 0, sizeof(g_fs_cache));
     memset(g_file_port, 0, sizeof(g_file_port));
     memset(g_links, 0, sizeof(g_links));
+    memset(g_link_ours, 0, sizeof(g_link_ours));
     memset(g_devices, 0, sizeof(g_devices));
     memset(g_cluster_sectors, 0, sizeof(g_cluster_sectors));
     g_e_bytes = k_partitions[1][1];     /* the option's (hdde=), given again before the next boot */
@@ -4870,11 +5354,6 @@ void nc_io_end(void)
     g_mu_on = -1;
     part_forget();
     g_hdd_gen = 1;
-    /* the closer's queue (its mutex and condition stay) */
-    free(g_closer.q);
-    g_closer.q = NULL;
-    g_closer.cap = g_closer.head = g_closer.n = 0;
-    g_closer.started = g_closer.stop = false;
     /* console timing: the options' and the title's, given again */
     g_devtime = g_devtime_set = false;
     g_devtime_title = 0;
@@ -4882,6 +5361,7 @@ void nc_io_end(void)
     g_dev_hdd = (struct DevRate){50, 80000};
     g_dev_seek_us = 0;
     g_disc_head = 0;
+    g_slow_reads = 0;
     /* the drives (their mutexes and conditions stay) */
     for (unsigned d = 0; d < 2; d++) {
         Reader *r = &g_readers[d];

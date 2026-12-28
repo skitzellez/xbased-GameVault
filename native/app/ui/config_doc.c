@@ -22,12 +22,15 @@ static const CfgDoc k_docs[] = {
                            "every draw they can take"},
     {"debug.asyncbuild", "Debug: 0 builds each pipeline before its draw instead of in the background"},
     {"debug.caps", "Debug: GPU features taken as missing, each with a minus, like -bc,-eds2 (bc 4444 d24s8 v3 vids "
-                   "eds1 eds2 push pushdesc bindless cbc dclamp dynrender sync2 fbfetch fbloop vk13)"},
+                   "eds1 eds2 push pushdesc bindless cbc dclamp dynrender sync2 fbfetch fbloop vk13); in xbased.ini, "
+                   "for all games, from xbased's next start"},
     {"debug.quirks", "Debug: driver workarounds on with a plus or off with a minus, like -present_cpu_wait,+no_gpl "
                      "(no_gpl vb_align present_cpu_wait state_after_pipeline vi_after_pipeline eq_depth_step "
                      "lrz_clear blend_const_reset no_push_desc ds_same_load z_eq_w fresh_clear swap_w32 "
-                     "no_timestamps no_wbuf no_sem_wait, all for every one)"},
-    {"debug.gpu", "Debug: the graphics card by its number (0, 1...), as the log's \"vk: GPU\" lines list them"},
+                     "no_timestamps no_wbuf no_sem_wait vb_align4 fan_lists copy_align cube_dxt fog_nan "
+                     "no_interp mulz_min, all for every one)"},
+    {"debug.gpu", "Debug: the graphics card by its number (0, 1...), as the log's \"vk: GPU\" lines list them; in "
+                  "xbased.ini, for all games, from xbased's next start"},
     {"debug.gamma", "Debug: 0 leaves out the game's own gamma ramp"},
     {"debug.visible", "Debug: 1 makes every visibility test pass"},
     {"debug.dsprec", "Debug: 0 runs the audio DSP on its interpreter instead of the recompiler"},
@@ -37,10 +40,11 @@ static const CfgDoc k_docs[] = {
     {"fsrate", "Full screen refresh: desktop keeps the display's mode, 60 switches to its highest multiple of 60 Hz"},
     {"vsync", "Vertical sync: 1 on, 2 adaptive (a late frame shows at once, torn), 0 off"},
     {"maxfps", "Uncapped games' limit: refresh (the display's rate), frames a second, or 0 for none"},
-    {"aspect", "Aspect ratio: auto (16:9 when the game draws widescreen, else 4:3), 4:3, 16:9 or stretch"},
+    {"aspect", "Aspect ratio: auto (16:9 when the game draws widescreen or a widescreen patch is on, its movies in their "
+               "own shape, else 4:3), 4:3, 16:9 or stretch"},
     {"overscan", "Overscan: percent of the picture's edges hidden like an old TV, -20 to 20 (below 0 adds a border)"},
     {"crop*", "Crop: console pixels cut off a side, cropl left and cropr right (0 to 96), cropt top and cropb bottom "
-              "(0 to 72)"},
+              "(0 to 72); what is left grows in its shape"},
     {"cal.range", "RGB range: full for PC monitors, limited (16-235) for displays that expect it"},
     {"cal.*", "Calibration (cal.bright brightness, cal.contrast, cal.sat saturation, cal.gamma): -50 to 50, 0 the "
               "original picture"},
@@ -86,7 +90,7 @@ static const CfgDoc k_docs[] = {
                         "(5 by default)"},
     {"stick.*antidz", "Stick anti dead zone: percent a stick gives as soon as it's out of its dead zone, 0 to 50"},
     {"stick.*range", "Stick range: percent, 50 to 150"},
-    {"stick.*shape", "Stick shape: round (the default, the stick's own circle) or square (full on both axes on a "
+    {"stick.*shape", "Stick shape: round (the default, as the stick gives it) or square (full on both axes on a "
                      "diagonal)"},
     {"stick.*curve", "Response curve: linear, relaxed, aggressive, strong or custom (the cp1 to cp4 lines)"},
     {"stick.*cp#", "Custom response curve: percent out at 20, 40, 60 and 80% of the travel (cp1 to cp4)"},
@@ -105,9 +109,11 @@ static const CfgDoc k_docs[] = {
                    "Graphics (Adreno and Mali GPUs; xbased.ini only, read as xbased starts; the phone's own when it "
                    "can't start)"},
     {"touch.opacity", "Touch controller opacity: percent 10 to 100"},
-    {"touch.sticks", "The touch controller's stick clicks: tap (a stick tapped twice and held) or buttons (L3 and R3 on the screen, "
-                     "moved and sized in the editor; the sticks no longer click)"},
+    {"touch.sticks", "The touch controller's stick clicks: buttons (L3 and R3 on the screen, moved and sized in the editor) or tap "
+                     "(a stick tapped twice and held)"},
     {"touch.vibrate", "The device's vibration with player 1's rumble: 1 while the touch controller plays, always (with any controller too), 0 off"},
+    {"android.orientation", "Screen orientation: auto (sideways, turning with the phone while its auto-rotate is on), landscape or "
+                            "reversed (always that way up)"},
     {"android.refresh", "Screen refresh rate: auto (the fastest multiple of 60 Hz) or system (as the phone sets it), from the next start"},
     {"android.sustained", "Steady performance: 1 keeps the clocks the phone can hold for long (where it offers it), from the next start"},
     {"touch.layout", "Touch controller layout: the editor's moves and sizes, name:x,y,size;... (Reset in the editor clears it)"},
@@ -118,6 +124,7 @@ static const CfgDoc k_docs[] = {
     {"gun.aim", "A light gun on a stick: move (the stick moves the sight) or point (the stick points at the spot)"},
     {"voice", "Xbox Communicator in player 1's controller: 1 plugged in, 0 not"},
     {"mu", "Memory unit in player 1's controller: 1 plugged in, 0 not"},
+    {"ff.speed", "Fast forward speed: how many times faster the game goes, 2 to 16"},
     {"hk.*", "Keyboard shortcut: [Ctrl+][Alt+][Shift+]<key's name>, or none"},
     {"hkpad.*", "Controller shortcut: none, guide, touchpad, share, paddle1-4, misc2-6, button<n> (a controller's own button outside SDL's mapping, a handheld's M1 or M2), or guide+ or back+ a button (back+start)"},
     /* system */

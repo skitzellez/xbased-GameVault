@@ -47,6 +47,7 @@ extern "C" {
 #ifndef O_DIRECTORY
 #define O_DIRECTORY 0
 #endif
+#define NC_O_ALONE 0x40000000   /* nc_open's: refused while another has it open to write, as another is then */
 
 /* the kernel's coarse clock: ~1 ms steps, read from memory (nc_clock_gettime) */
 #define CLOCK_MONOTONIC_COARSE 6
@@ -132,9 +133,7 @@ int nc_rename(const char *from, const char *to);
 void *nc_memmem(const void *hay, size_t hlen, const void *needle, size_t nlen);
 #define memmem nc_memmem
 
-/* File times (utimensat, futimens) and their 100 ns readings (struct stat
- * has whole seconds here: nc_stat_ns gives the write time as Linux's
- * st_mtim and st_ctim would). */
+/* File times (utimensat, futimens) */
 #define UTIME_NOW ((1l << 30) - 1l)
 #define UTIME_OMIT ((1l << 30) - 2l)
 #define AT_FDCWD (-100)
@@ -143,7 +142,6 @@ int nc_utimensat(int dirfd, const char *path, const struct timespec ts[2], int f
 int nc_futimens(int fd, const struct timespec ts[2]);
 #define utimensat nc_utimensat
 #define futimens nc_futimens
-int nc_stat_ns(const char *path, uint64_t *mtime_ns, uint64_t *ctime_ns);
 /* A file's creation, last access and last write times as the file system
  * keeps them (FILETIMEs, UTC): the CRT's stat converts through local time,
  * and for dates whose summer time differs from today's rules it is an hour
@@ -158,7 +156,7 @@ typedef struct NcEntryInfo {
     uint64_t size;
     uint64_t ft[3];
 } NcEntryInfo;
-/* path's: 0, -1 not there */
+/* path's: 0, -1 not there (errno ENOENT: its last name alone isn't) */
 int nc_file_info(const char *path, NcEntryInfo *info);
 /* The entry of folder dir named name (no wildcards), as the file system
  * matches names (its case ignored where it ignores case): its real name in

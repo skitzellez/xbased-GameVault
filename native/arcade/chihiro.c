@@ -8,6 +8,7 @@
 #include "native/arcade/arcstate.h"
 #include "native/arcade/baseboard.h"
 #include "native/arcade/card.h"
+#include "native/arcade/iccard.h"
 #include "native/arcade/jvs.h"
 #include "native/core/irq.h"
 #include "native/core/nc.h"
@@ -21,6 +22,8 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+
+#include "native/net/share.h"
 
 #define MB_IRQ 10           /* the media board's interrupt line */
 
@@ -270,6 +273,7 @@ void nc_arc_end(void)
     nc_baseboard_end();
     nc_jvs_end();
     nc_card_end();
+    nc_iccard_start(false);
     memset(&g_mb, 0, sizeof(g_mb));
     g_net_firmware = NB_NET_FIRMWARE;
     sys_end();

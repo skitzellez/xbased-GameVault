@@ -16,11 +16,14 @@
  * must be equal. The x87 groups run under a random control word's precision
  * and rounding.
  *
- *   a64diff [-v] [-f] [-w] [-n cases] [-s seed] [-c one case] [group...]
+ *   a64diff [-v] [-f] [-w] [-k] [-n cases] [-s seed] [-c one case] [group...]
  *           -f: a small translation buffer, flushed all the time
  *           -w: every block checked (cpu.h grp_win), the data and stack
  *               areas' pages reached through a second view of them (three
- *               of four pages; the fourth as it is)
+ *               of four pages; the fourth as it is); not on Windows, whose
+ *               pages are the guest's size
+ *           -k: every block looks at its own code (cpu.h code_page), and a
+ *               case's code replaces the last one's with no word of it
  *           XBASED_MEMBASE=high: the guest's addresses above a base of
  *               their own, as the app's where the low 4 GiB aren't free
  *               (always on macOS)
@@ -37,6 +40,9 @@
 #include "native/cpu/interp/interp.h"
 #include "native/core/fault_a64.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <Zydis/Zydis.h>
 #include <sched.h>
 #include <signal.h>
@@ -44,13 +50,10 @@
 #include <ucontext.h>
 #include <unistd.h>
 #if defined(__APPLE__)
-#include <sys/sysctl.h>
-#else
-#include <sys/auxv.h>
-#endif
-#if defined(__APPLE__)
 #include <fcntl.h>
-#else
+#include <sys/sysctl.h>
+#elif !defined(_WIN32)
+#include <sys/auxv.h>
 #include <sys/syscall.h>
 #endif
 
@@ -370,7 +373,11 @@ static void g_x87(Code &c)
     case 14: emit(c, ZYDIS_MNEMONIC_FSQRT, {}); break;
     default:
         if (g_depth > 1) {
-            emit(c, ZYDIS_MNEMONIC_FSTP, {st(si)});
+            if (rn(4)) {
+                emit(c, ZYDIS_MNEMONIC_FSTP, {st(si)});
+            } else {
+                emit(c, ZYDIS_MNEMONIC_FFREEP, {st(0)});
+            }
             g_depth--;
         }
         break;
@@ -665,6 +672,8 @@ static bool host_afp()
     if (sysctlbyname("hw.optional.arm.FEAT_AFP", &v, &n, nullptr, 0) != 0) {
         v = 0;
     }
+#elif defined(_WIN32)
+    const int v = 0;    /* (the translator leaves it alone there) */
 #else
 #ifndef HWCAP2_AFP
 #define HWCAP2_AFP (1ul << 20)
@@ -817,6 +826,25 @@ static void on_crash(int sig, siginfo_t *si, void *ucv)
     _exit(254);
 }
 
+#ifdef _WIN32
+/* Windows' exceptions as the signals on_crash takes */
+static LONG CALLBACK on_exception(PEXCEPTION_POINTERS ep)
+{
+    const EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    siginfo_t si {};
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
+        si.si_signo = SIGSEGV;
+        si.si_addr = (void *)er->ExceptionInformation[1];
+    } else if (er->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
+        si.si_signo = SIGILL;
+    } else {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    on_crash(si.si_signo, &si, ep->ContextRecord);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+#endif
+
 /* a system op ends the case where it is (as the HLT would) */
 static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
 {
@@ -842,6 +870,19 @@ static void snap(std::vector<uint8_t> &v)
     v.resize(2 * AREA);
     memcpy(v.data(), HOST(DATA), AREA);
     memcpy(v.data() + AREA, HOST(STACK), AREA);
+}
+
+/* Two floats, or two doubles' high words, that differ only in which operand's
+ * NaN an operation gave. x86 takes the first operand's in SSE, ARM without
+ * FEAT_AFP a signalling one before a quiet one. The x87 takes the positive one
+ * of two with the same significand, ARM the first operand's. Left as they are
+ * (cpu/a64/translate_fp.cpp): no game reads them */
+static bool nan_apart(uint32_t a, uint32_t b)
+{
+    if ((a & 0x7FFFFFFFu) <= 0x7F800000u || (b & 0x7FFFFFFFu) <= 0x7F800000u) {
+        return false;
+    }
+    return g_sse_case ? !g_afp : a << 1 == b << 1;
 }
 
 static int compare(const NcFrame *a, const NcFrame *b, uint32_t flag_mask, std::string &why)
@@ -885,6 +926,10 @@ static int compare(const NcFrame *a, const NcFrame *b, uint32_t flag_mask, std::
             (a->st[i].m & ~nan_low) == (b->st[i].m & ~nan_low)) {
             continue;
         }
+        if (nan_apart((uint32_t)(a->st[i].m >> 32), (uint32_t)(b->st[i].m >> 32)) &&
+            (uint32_t)a->st[i].m == (uint32_t)b->st[i].m) {
+            continue;
+        }
         if ((b->ftw >> i & 1) && a->st[i].m != b->st[i].m) {
             snprintf(line, sizeof(line), "  st phys %d: jit %016llx (%g) interp %016llx (%g)", i,
                      (unsigned long long)a->st[i].m, a->st[i].f, (unsigned long long)b->st[i].m, b->st[i].f);
@@ -902,16 +947,9 @@ static int compare(const NcFrame *a, const NcFrame *b, uint32_t flag_mask, std::
     for (int i = 0; i < 8; i++) {
         uint32_t ja[4];
         memcpy(ja, a->xmm[i], 16);
-        if (g_sse_case && !g_afp) {
-            /* Without FEAT_AFP a signalling NaN goes before a quiet one (ARM's
-             * order), x86 takes the first operand's: left as it is
-             * (cpu/a64/translate_fp.cpp), the edge values' signalling NaNs
-             * quieted where the interpreter has another NaN */
-            for (int j = 0; j < 4; j++) {
-                const uint32_t jv = ja[j], iv = b->xmm[i][j];
-                if ((jv == 0x7FE00001u || jv == 0xFFE00000u) && (iv & 0x7FFFFFFFu) > 0x7F800000u) {
-                    ja[j] = iv;
-                }
+        for (int j = 0; j < 4; j++) {
+            if (nan_apart(ja[j], b->xmm[i][j])) {
+                ja[j] = b->xmm[i][j];
             }
         }
         if (memcmp(ja, b->xmm[i], 16)) {
@@ -922,6 +960,13 @@ static int compare(const NcFrame *a, const NcFrame *b, uint32_t flag_mask, std::
     }
     for (size_t k = 0; k < g_mem_a.size(); k++) {
         if (g_mem_a[k] != g_mem_b[k]) {
+            uint32_t wa, wb;
+            memcpy(&wa, &g_mem_a[k & ~(size_t)3], 4);
+            memcpy(&wb, &g_mem_b[k & ~(size_t)3], 4);
+            if (nan_apart(wa, wb)) {
+                k |= 3;
+                continue;
+            }
             snprintf(line, sizeof(line), "  memory at %08x: jit %02x interp %02x", k < AREA ? DATA + (uint32_t)k : STACK + (uint32_t)(k - AREA),
                      g_mem_a[k], g_mem_b[k]);
             note(line);
@@ -1102,7 +1147,7 @@ int main(int argc, char **argv)
     g_fsw_flags = getenv("A64DIFF_FSWFL") != nullptr;
     unsigned cases = 2000;
     int only = -1;
-    bool do_bench = false, view = false;
+    bool do_bench = false, view = false, check = false;
     size_t code_limit = 0;
     std::vector<const Group *> groups;
     for (int i = 1; i < argc; i++) {
@@ -1110,11 +1155,15 @@ int main(int argc, char **argv)
             g_verbose = true;
         } else if (!strcmp(argv[i], "-w")) {
             view = true;
+        } else if (!strcmp(argv[i], "-k")) {
+            check = true;
         } else if (!strcmp(argv[i], "-n") && i + 1 < argc) {
             cases = (unsigned)atoi(argv[++i]);
         } else if (!strcmp(argv[i], "-p") && i + 1 < argc) {
 #if defined(__APPLE__)
             ++i;    /* (no affinity on macOS) */
+#elif defined(_WIN32)
+            SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1 << atoi(argv[++i]));
 #else
             cpu_set_t set;
             CPU_ZERO(&set);
@@ -1144,6 +1193,13 @@ int main(int argc, char **argv)
     }
     /* a base of the guest's own: 4 GiB reserved anywhere, the areas mapped
      * over it (MAP_FIXED in our own reservation) */
+#ifdef _WIN32
+    const int fixed = MAP_FIXED;    /* (VirtualAlloc's: only where it's free) */
+    if (view) {
+        fprintf(stderr, "a64diff: no -w on Windows\n");
+        return 255;
+    }
+#else
     int fixed = MAP_FIXED_NOREPLACE;
     const char *mb = getenv("XBASED_MEMBASE");
 #if defined(__APPLE__)
@@ -1158,11 +1214,13 @@ int main(int argc, char **argv)
         g_mb = (uint8_t *)r;
         fixed = MAP_FIXED;
     }
+#endif
     if (mmap(HOST(HOLE), 0x1000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | fixed, -1, 0) != HOST(HOLE)) {
         fprintf(stderr, "a64diff: no hole at %08x\n", HOLE);
         return 255;
     }
     static std::vector<uint32_t> win;
+#ifndef _WIN32
     for (uint32_t base : {DATA, STACK}) {
         if (!view) {
             continue;
@@ -1192,6 +1250,7 @@ int main(int argc, char **argv)
             win[p] = (p & 3) != 3 ? p * 0x1000 + VIEW : 0;
         }
     }
+#endif
     for (uint32_t base : {CODE, DATA, STACK}) {
         if (view && base != CODE) {
             continue;
@@ -1213,12 +1272,18 @@ int main(int argc, char **argv)
         cfg.grp_win = win.data();
         cfg.grp_check_all = true;
     }
+    if (check) {
+        cfg.code_page = [](void *, uint32_t) { return true; };
+    }
     NcCpu *cpu = nc_cpu_create(&cfg, DATA);
     NcInterp *ip = nc_interp_create(&cfg);
     g_test_cpu = cpu;
     if (code_limit) {
         nc_cpu_set_code_limit(cpu, code_limit);
     }
+#ifdef _WIN32
+    AddVectoredExceptionHandler(1, on_exception);
+#else
     {
         static uint8_t alt[1 << 16];
         stack_t ss {};
@@ -1232,6 +1297,7 @@ int main(int argc, char **argv)
         sigaction(SIGBUS, &sa, nullptr);
         sigaction(SIGILL, &sa, nullptr);
     }
+#endif
     if (!cpu || !ip) {
         fprintf(stderr, "a64diff: no CPU\n");
         return 255;
@@ -1286,8 +1352,10 @@ int main(int argc, char **argv)
         }
         g_hlt_at = CODE + (uint32_t)code.bytes.size();
         code.bytes.push_back(0xF4); /* HLT */
-        nc_cpu_invalidate(cpu, CODE, AREA);
-        nc_interp_invalidate(ip, CODE, AREA);
+        if (!check) {
+            nc_cpu_invalidate(cpu, CODE, AREA);
+            nc_interp_invalidate(ip, CODE, AREA);
+        }
         memcpy(HOST(CODE), code.bytes.data(), code.bytes.size());
         __builtin___clear_cache((char *)HOST(CODE), (char *)HOST(CODE + code.bytes.size()));
 

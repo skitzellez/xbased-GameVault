@@ -1,7 +1,7 @@
 /* ARC (native/arcade/arcstate.c): a Chihiro's devices, after a byte that
  * says whether the run was one: the media board (chihiro.c), the JVS I/O
- * board (jvs.c), the card reader (card.c), then the base board's two
- * AN2131s (baseboard.c), each with where its endpoints' transfers stood
+ * board (jvs.c), the card readers (card.c, iccard.c), then the base board's
+ * two AN2131s (baseboard.c), each with where its endpoints' transfers stood
  * (offsets in the board, -1 none). Their USB side is the USB section's. */
 NC_SECTION(ARC)
 
@@ -65,6 +65,21 @@ NC_F(NcCardState, track, U8, 207, 1, 0)
 NC_F(NcCardState, has, BOOL, 3, 1, 0)
 NC_F(NcCardState, given_back, I32, 1, 1, 0)
 NC_END(NcCardState)
+
+NC_REC(NcIcCardState, 2072)
+NC_SKIP(NcIcCardState, on)
+NC_F(NcIcCardState, rx, U8, 512, 2, 0)
+NC_F(NcIcCardState, rx_len, I32, 1, 2, 0)
+NC_F(NcIcCardState, tx, U8, 1024, 2, 0)
+NC_F(NcIcCardState, tx_len, I32, 1, 2, 0)
+NC_F(NcIcCardState, field, BOOL, 1, 2, 0)
+NC_F(NcIcCardState, in, BOOL, 1, 2, 0)
+NC_F(NcIcCardState, locked, BOOL, 1, 2, 0)
+NC_F(NcIcCardState, selected, BOOL, 1, 2, 0)
+NC_F(NcIcCardState, asleep, BOOL, 1, 2, 0)
+NC_F(NcIcCardState, given_back, I32, 1, 2, 0)
+NC_F(NcIcCardState, data, U8, 512, 2, 0)
+NC_END(NcIcCardState)
 
 NC_REC(NcBoard, 142304)
 NC_SKIP(NcBoard, usb)

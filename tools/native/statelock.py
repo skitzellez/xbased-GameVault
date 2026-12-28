@@ -16,7 +16,8 @@ The core's build checks each section's tables against lock.h's layout hash
 
 Rules for a bump without --breaks (older states keep loading):
   * a new field has since == the new version;
-  * a dropped field stays listed with until == the new version;
+  * a dropped field stays listed with until == the new version (its member
+    too: older states fill it, for the loader to make the new one of it);
   * an existing field keeps its type and count.
 """
 

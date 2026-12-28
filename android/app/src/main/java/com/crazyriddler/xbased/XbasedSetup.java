@@ -69,9 +69,18 @@ public class XbasedSetup extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == ASK_FILES) {
-            go();
+        if (request != ASK_FILES) {
+            return;
         }
+        if (XbasedPaths.allFiles(this) && !XbasedPaths.usbOpen()) {
+            /* Android opens the USB drives to a process as it starts: this one, from
+             * before the access, saw none until xbased was closed and opened again (#851) */
+            final Intent again = new Intent(getIntent()).setClass(this, XbasedSetup.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            startActivity(again);
+            Runtime.getRuntime().exit(0);
+        }
+        go();
     }
 
     @Override

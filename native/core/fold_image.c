@@ -33,6 +33,8 @@
 #include <io.h>
 #endif
 
+#include "native/net/share.h"
+
 #define MAX_FOLDS 4
 #define FD_CACHE 8
 #define SECTOR NC_XDVDFS_SECTOR
@@ -408,6 +410,9 @@ static DWORD drive_path(HANDLE h, char *out, size_t cap)
 /* An open file's path, from the descriptor */
 static bool fd_path_os(int fd, char *out, size_t cap)
 {
+    if (nc_share_fd_path(fd, out, cap)) {
+        return true;
+    }
 #ifdef _WIN32
     HANDLE h = (HANDLE)_get_osfhandle(fd);
     char p[MAX_PATH * 4];
@@ -686,6 +691,38 @@ static int file_fd(Fold *f, unsigned i)
     return f->cache_fd[slot];
 }
 
+/* how many files start at or before off's sector: the last of them is the
+ * one it may be in */
+static unsigned files_to(const Fold *f, uint64_t off)
+{
+    const uint32_t sec = (uint32_t)(off / SECTOR);
+    unsigned lo = 0, hi = f->nfiles;
+    while (lo < hi) {
+        const unsigned mid = (lo + hi) / 2;
+        if (f->files[mid].sector <= sec) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+bool nc_fold_file_at(int fd, uint64_t off, uint64_t *start, uint64_t *end)
+{
+    pthread_mutex_lock(&g_mu);
+    const Fold *f = find(fd);
+    pthread_mutex_unlock(&g_mu);
+    const unsigned n = f ? files_to(f, off) : 0;
+    if (!n) {
+        return false;
+    }
+    const FFile *ff = &f->files[n - 1];
+    *start = (uint64_t)ff->sector * SECTOR;
+    *end = *start + (uint64_t)(ff->size + SECTOR - 1) / SECTOR * SECTOR;
+    return off < *end;
+}
+
 bool nc_fold_read(int fd, void *buf, size_t len, uint64_t off)
 {
     pthread_mutex_lock(&g_mu);
@@ -705,17 +742,7 @@ bool nc_fold_read(int fd, void *buf, size_t len, uint64_t off)
             p += n, off += n, len -= n;
             continue;
         }
-        /* the last file starting at or before off's sector */
-        const uint32_t sec = (uint32_t)(off / SECTOR);
-        unsigned lo = 0, hi = f->nfiles;
-        while (lo < hi) {
-            const unsigned mid = (lo + hi) / 2;
-            if (f->files[mid].sector <= sec) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
+        const unsigned lo = files_to(f, off);
         const FFile *ff = lo ? &f->files[lo - 1] : NULL;
         const uint64_t start = ff ? (uint64_t)ff->sector * SECTOR : 0;
         const uint64_t end = ff ? start + (uint64_t)(ff->size + SECTOR - 1) / SECTOR * SECTOR : 0;

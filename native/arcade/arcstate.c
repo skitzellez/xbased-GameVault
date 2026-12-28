@@ -1,7 +1,7 @@
 /*
  * xbased native core — a Chihiro's devices in a savestate (the ARC section,
  * native/state/arc.def): the media board, the JVS I/O board, the card
- * reader and the base board's two AN2131s. A state is a file that may come
+ * readers and the base board's two AN2131s. A state is a file that may come
  * from anywhere: what indexes a buffer is checked before it is taken.
  */
 #include "native/arcade/arcstate.h"
@@ -113,6 +113,9 @@ bool nc_arc_state_save(NcBuf *b)
     NcCardState *c = nc_card_state_lock();
     nc_rec_put(b, &nc_rec_NcCardState, c);
     nc_card_state_unlock();
+    NcIcCardState *ic = nc_iccard_state_lock();
+    nc_rec_put(b, &nc_rec_NcIcCardState, ic);
+    nc_iccard_state_unlock();
     for (int i = 0; i < 2; i++) {
         const NcBoard *bd = nc_baseboard_state(i);
         nc_buf_u8(b, bd != NULL);
@@ -145,6 +148,8 @@ bool nc_arc_state_load(NcRd *r, unsigned v)
         *c = *cs;
     }
     nc_card_state_unlock();
+    NcIcCardState ic = *nc_iccard_state_lock();
+    nc_iccard_state_unlock();
     NcBoard *tmp[2] = {NULL, NULL};
     NcArcEps eps[2];
     bool ok = c != NULL;
@@ -154,6 +159,9 @@ bool nc_arc_state_load(NcRd *r, unsigned v)
              j.start_hold[0] <= 1000 && j.start_hold[1] <= 1000 && c->rx_len >= 0 && c->rx_len <= (int)sizeof(c->rx) &&
              c->tx_len >= 0 && c->tx_len <= (int)sizeof(c->tx) && c->param_len >= 0 &&
              c->param_len <= (int)sizeof(c->param) && c->out_len >= 0 && c->out_len <= (int)sizeof(c->out) && c->step >= 0;
+        nc_rec_get(r, &nc_rec_NcIcCardState, &ic, v);
+        ok = ok && !r->fail && ic.rx_len >= 0 && ic.rx_len <= (int)sizeof(ic.rx) && ic.tx_len >= 0 &&
+             ic.tx_len <= (int)sizeof(ic.tx);
     }
     for (int i = 0; i < 2 && ok; i++) {
         NcBoard *bd = nc_baseboard_state(i);
@@ -182,6 +190,8 @@ bool nc_arc_state_load(NcRd *r, unsigned v)
         cs = nc_card_state_lock();
         *cs = *c;
         nc_card_state_unlock();
+        *nc_iccard_state_lock() = ic;
+        nc_iccard_state_unlock();
         for (int i = 0; i < 2; i++) {
             if (tmp[i]) {
                 board_take(nc_baseboard_state(i), tmp[i], &eps[i]);

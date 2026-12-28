@@ -91,7 +91,14 @@ static inline uint32_t nc_vm_backing(const NcVm *vm)
  * own page tables) stays where it is until freed; locks count below it. */
 #define NC_PIN_KNOWN 0x80u
 
-#if defined(__aarch64__)
+/* Hosts whose pages may be larger than the guest's 4 KiB: aarch64's Linux,
+ * Android and macOS (Windows' are 4 KiB there too). vm.c maps the guest's
+ * pages in groups on them. */
+#if defined(__aarch64__) && !defined(_WIN32)
+#define NC_VM_GROUPS 1
+#endif
+
+#ifdef NC_VM_GROUPS
 /* Host pages over 4 KiB: per guest page, the address of its view in the
  * contiguous window (where its RAM page is in a whole host page) while its
  * own host page isn't one block of RAM and it is open to loads and stores; 0
@@ -292,7 +299,7 @@ bool nc_vm_alloc_at(NcVm *vm, uint32_t va, uint32_t len, uint32_t *pa_out);
 /* Physical RAM not in use (bytes). */
 uint32_t nc_vm_free_bytes(const NcVm *vm);
 
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
 /* Hosts whose pages are larger than the guest's (vm.c): guest pages per host
  * page (1 on 4 KiB hosts), and the layer's own calls. */
 extern unsigned g_nc_grp;
@@ -301,7 +308,7 @@ uint32_t nc_vm_alloc_phys_va(NcVm *vm, uint32_t va, uint32_t len, uint32_t *piec
 bool nc_vm_grp_allows(const NcVm *vm, uint32_t va, bool write);
 bool nc_vm_grp_neighbour(const NcVm *vm, uint32_t va, bool write, uint32_t *at);
 void nc_vm_grp_open(NcVm *vm, uint32_t va);
-void nc_vm_grp_stored(NcVm *vm, uint32_t va, void (*stored)(uint32_t pa, uint32_t n));
+void nc_vm_grp_stored(NcVm *vm, uint32_t va, void (*beside)(uint32_t pa, uint32_t n));
 void nc_vm_grp_why(NcVm *vm, uint32_t va, char *out);
 void nc_vm_grp_loaded(NcVm *vm);
 void nc_vm_grp_retry(NcVm *vm);

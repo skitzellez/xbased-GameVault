@@ -12,6 +12,7 @@
 #include "native/arcade/jvs.h"
 #include "native/arcade/profiles.h"
 #include "native/core/chd_image.h"
+#include "native/core/disc_cache.h"
 #include "native/core/gdox_image.h"
 #include "native/core/memscan.h"
 #include "native/core/nbd_image.h"
@@ -205,6 +206,49 @@ void nc_ram_image_end(void)
 {
 }
 
+int nc_ram_image_result(void)
+{
+    return NC_RAM_NONE;
+}
+
+/* the disc's reads as they are, none kept in memory (disc_cache_test.c has
+ * those) */
+void nc_disc_cache_open(const NcDiscSource *src, uint64_t most)
+{
+    (void)src;
+    (void)most;
+}
+
+void nc_disc_cache_close(void)
+{
+}
+
+bool nc_disc_cache_read(void *buf, size_t len, uint64_t off)
+{
+    (void)buf;
+    (void)len;
+    (void)off;
+    return false;
+}
+
+bool nc_disc_cache_holds(uint64_t off, size_t len)
+{
+    (void)off;
+    (void)len;
+    return false;
+}
+
 void nc_memscan_end(void)
 {
+}
+
+/* the console at its own speed: no fast forward (core/irq.c) */
+unsigned nc_speed(void)
+{
+    return 1;
+}
+
+uint64_t nc_speed_host(uint64_t t)
+{
+    return t;
 }

@@ -13,7 +13,7 @@
 #include <stdbool.h>
 
 typedef struct LibGame {
-    XdGame g;               /* g.title: the name shown (the user's, if renamed) */
+    XdGame g;               /* g.title: the name shown (the user's if renamed, else its full one, title_names.h) */
     UiTex *icon_tex, *cover_tex;
     bool cover_tried;       /* its file looked for */
     uint8_t own_cover;      /* library.c's: 0 not looked at, 1 the key's cover, 2 a cover of its own (#671) */
@@ -24,8 +24,10 @@ typedef struct LibGame {
     int pic_src[2];         /* library.c's: the file's height (0 not read yet) */
     int pic_ask_h[2];       /* library.c's: the height the last read was asked at (0 the file's) */
     bool pic_none[2];       /* library.c's: the last read gave no picture */
+    uint8_t *mini;          /* library.c's: its cover small (RGBA), kept when its texture goes */
+    int mini_w, mini_h;
     int64_t mtime;
-    char orig[128];         /* renamed: the disc's own name; "" otherwise */
+    char orig[128];         /* the disc's own name where another is shown; "" otherwise (lib_disc_name) */
     bool hidden;            /* hidden from the Games screen (lib_show_hidden) */
     bool fav;               /* a favorite (first on the Games screen) */
     int64_t played;         /* when it was last played (time_t), 0 never */
@@ -58,6 +60,15 @@ LibGame *lib_get(int i);
 int lib_list(LibGame **out, int max);
 /* A title's letter group: 0 for numbers and the rest, 1-26 A to Z. */
 int lib_title_group(const char *title);
+/* The name its disc gives itself, whatever the one shown is. */
+const char *lib_disc_name(const LibGame *g);
+/* The name the library shows for a disc read apart from it (x: xd_read_game's):
+ * the user's, else its full one, else its disc's. */
+void lib_name_for(const XdGame *x, char *out, size_t n);
+/* A save's folder has the title ID and a name alone, the disc's or not
+ * ("Bond: FRWL"): the name the library shows for that game, else its full
+ * one; name as it was where neither is known. */
+void lib_name_of_title(uint32_t title_id, char *name, size_t n);
 /* The publisher the title ID's first two letters stand for, "" if unknown. */
 const char *lib_publisher(const LibGame *g);
 /* Textures for the ones on screen (the UI's thread). */
@@ -66,6 +77,8 @@ UiTex *lib_cover(LibGame *g);
 /* its cover made for a picture h high (the UI's units: made at the screen's
  * pixels, not the file's), larger later if a larger one is asked */
 UiTex *lib_cover_fit(LibGame *g, float h);
+/* ... and only read, for a card about to come on the screen */
+void lib_cover_ahead(LibGame *g, float h);
 /* its cover being read (no picture yet, none found either) */
 bool lib_cover_wait(const LibGame *g);
 /* a game about to run: the covers and icons kept cut down to a few (those
@@ -110,7 +123,7 @@ void lib_shutdown(void);
 /* A PNG (or JPEG) file as a texture, NULL if it can't be read. */
 UiTex *lib_load_png(const char *path);
 /* The user's own for a game, kept in <data>/playtime.txt: a name
- * (NULL or "": the disc's again), hidden or not; hidden games are left out
+ * (NULL or "": its own again), hidden or not; hidden games are left out
  * of lib_count / lib_get unless shown. */
 void lib_set_name(LibGame *g, const char *name);
 void lib_set_hidden(LibGame *g, bool hidden);

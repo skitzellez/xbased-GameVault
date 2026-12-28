@@ -126,6 +126,56 @@ void nc_auto_vwheel(const char *a)
     }
 }
 
+#ifdef XBASED_DEVCTL
+/* "VJOY <0|1> button <n> <1|0>", "axis <n> <value>", "hat <mask>", "off": a
+ * virtual joystick SDL has no gamepad mapping for, as a generic DirectInput
+ * pad (twelve buttons, a hat, four axes), the two of a kind; plugged in by
+ * its first command (rawpad.h) */
+void nc_auto_vjoy(const char *a)
+{
+    static SDL_Joystick *vj[2];
+    char what[16] = "";
+    int k = 0, n = 0, v = 0;
+    const int got = sscanf(a, "%d %15s %d %d", &k, what, &n, &v);
+    if (got < 1 || k < 0 || k > 1) {
+        return;
+    }
+    if (!_stricmp(what, "off")) {
+        if (vj[k]) {
+            const SDL_JoystickID id = SDL_GetJoystickID(vj[k]);
+            SDL_CloseJoystick(vj[k]);
+            SDL_DetachVirtualJoystick(id);
+            vj[k] = NULL;
+            nc_log("xbased-auto", "%.1f s: virtual joystick %d unplugged", now_s() - g_auto.t0, k);
+        }
+        return;
+    }
+    if (!vj[k]) {
+        SDL_VirtualJoystickDesc d;
+        SDL_INIT_INTERFACE(&d);
+        d.type = SDL_JOYSTICK_TYPE_UNKNOWN;
+        d.vendor_id = 0x1234;
+        d.product_id = 0x5678;
+        d.naxes = 4;
+        d.nbuttons = 12;
+        d.nhats = 1;
+        d.name = "xbased virtual joystick";
+        vj[k] = SDL_OpenJoystick(SDL_AttachVirtualJoystick(&d));
+        nc_log("xbased-auto", "%.1f s: virtual joystick %d plugged in", now_s() - g_auto.t0, k);
+    }
+    if (vj[k] && got >= 3) {
+        if (!_stricmp(what, "axis")) {
+            SDL_SetJoystickVirtualAxis(vj[k], n, (Sint16)(v > 32767 ? 32767 : v < -32768 ? -32768 : v));
+        } else if (!_stricmp(what, "button")) {
+            SDL_SetJoystickVirtualButton(vj[k], n, v != 0);
+        } else if (!_stricmp(what, "hat")) {
+            SDL_SetJoystickVirtualHat(vj[k], 0, (Uint8)n);
+        }
+        nc_log("xbased-auto", "%.1f s: virtual joystick %d %s %d %d", now_s() - g_auto.t0, k, what, n, v);
+    }
+}
+#endif
+
 static void act(const char *a, const char *label)
 {
     if (!_strnicmp(a, "shot", 4)) {
@@ -153,6 +203,10 @@ static void act(const char *a, const char *label)
         nc_win_card_toggle();
         return;
     }
+    if (!_stricmp(a, "ff")) {
+        nc_win_ff_toggle();
+        return;
+    }
     if (!_stricmp(a, "menu")) {
         g_auto.menu = true;
         return;
@@ -175,6 +229,12 @@ static void act(const char *a, const char *label)
         nc_auto_vwheel(a + 7);
         return;
     }
+#ifdef XBASED_DEVCTL
+    if (!_strnicmp(a, "vjoy ", 5)) {
+        nc_auto_vjoy(a + 5);
+        return;
+    }
+#endif
     if (!_strnicmp(a, "vpad ", 5)) {
         /* "VPAD <button> <1|0>": a virtual gamepad, plugged in the first time,
          * its button pressed or let go; a gamepad as SDL gives the app one

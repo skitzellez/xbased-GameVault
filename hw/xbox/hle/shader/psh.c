@@ -26,6 +26,8 @@ typedef struct Buf {
     size_t cap, len;
     bool overflow;
     const char *half;                   /* the bias mappings' 0.5 (hle_psh_glsl) */
+    const char *kill;                   /* a pixel not drawn: discard, or in a 2D draw's
+                                           program, run at several places, its mark */
 } Buf;
 
 static __attribute__((format(printf, 2, 3))) void put(Buf *b, const char *fmt, ...)
@@ -319,7 +321,7 @@ static void alpha_kill(Buf *b, const HlePshKey *k, unsigned s, unsigned m)
 {
     if (((k->alpha_kill >> s) & 1) && m != HLE_PST_NONE && m != HLE_PST_PASSTHRU &&
         m != HLE_PST_CLIPPLANE && m != HLE_PST_DOTPRODUCT) {
-        put(b, "  if (t%u.a == 0.0) discard;\n", s);
+        put(b, "  if (t%u.a == 0.0) %s;\n", s, b->kill);
     }
 }
 
@@ -332,7 +334,7 @@ static void alpha_kill(Buf *b, const HlePshKey *k, unsigned s, unsigned m)
  * console). */
 static void color_key(Buf *b, const HlePshKey *k, unsigned s, unsigned m)
 {
-    static const char *const k_act[4] = { "", "t%u.a = 0.0;", "t%u = vec4(0.0);", "discard;" };
+    static const char *const k_act[3] = { "", "t%u.a = 0.0;", "t%u = vec4(0.0);" };
     const unsigned op = HLE_PSH_CKEY(k, s);
     if (!op || m == HLE_PST_NONE || m == HLE_PST_PASSTHRU || m == HLE_PST_CLIPPLANE ||
         m == HLE_PST_DOTPRODUCT) {
@@ -340,7 +342,11 @@ static void color_key(Buf *b, const HlePshKey *k, unsigned s, unsigned m)
     }
     put(b, "  if (ckey(t%u, 0x%08xu, 0x%08xu)) { ", s, (unsigned)k->ckey[s],
         HLE_PSH_CKEY_NOALPHA(k, s) ? 0x00FFFFFFu : 0xFFFFFFFFu);
-    put(b, k_act[op], s);
+    if (op < 3) {
+        put(b, k_act[op], s);
+    } else {
+        put(b, "%s;", b->kill);
+    }
     put(b, " }\n");
 }
 
@@ -382,10 +388,160 @@ static const char *bump_in(const HlePshKey *k, unsigned in, char out[24])
     return out;
 }
 
+uint8_t hle_psh_2d_mix(uint32_t src, uint32_t dst, uint32_t op)
+{
+    const unsigned weight = src == 0x302 ? 1 : src == 0x303 ? 2 : 0;    /* SRC_ALPHA, ONE_MINUS_ */
+    unsigned nul = 0;
+    if (op == 0x8006 || op == 0x800B) {                                 /* ADD, REVERSE_SUBTRACT */
+        switch (dst) {
+        case 0:     nul = src == 0x306 && op == 0x8006 ? 6 : 0; break;  /* ZERO; DST_COLOR */
+        case 1:     nul = weight == 1 ? 1 : 2; break;
+        case 0x300: nul = src == 0 ? 6 : src == 0x306 && op == 0x8006 ? 7 : 0; break;   /* SRC_COLOR */
+        case 0x301: nul = 2; break;
+        case 0x302: nul = weight == 2 || src == 0 ? 4 : 5; break;
+        case 0x303: nul = weight == 1 || src == 0 ? 1 : 3; break;
+        }
+    }
+    return HLE_2D_MIX(weight, nul);
+}
+
+uint8_t hle_psh_tex_used(const HlePshKey *k)
+{
+    /* the stages whose texel each register's colour and alpha still are, by the
+     * combiners' numbers: t0 - t3 from 8, r0 (its alpha is t0's) 12 */
+    uint8_t h[16][2] = { [8] = { 1, 1 }, [9] = { 2, 2 }, [10] = { 4, 4 }, [11] = { 8, 8 }, [12] = { 0, 1 } };
+    uint8_t u = 0;
+    for (unsigned s = 0; s < 4; s++) {
+        const unsigned m = (k->tex_modes >> (5 * s)) & 0x1F;
+        if (m > HLE_PST_CLIPPLANE) {
+            return 15;                                  /* a stage that reads another's */
+        }
+        if (m == HLE_PST_CLIPPLANE || ((k->alpha_kill >> s) & 1) || HLE_PSH_CKEY(k, s)) {
+            u |= 1u << s;
+        }
+    }
+    const unsigned n = k->count & 0xFF;
+    for (unsigned c = 0; c < n && c < 8; c++) {
+        const uint32_t ro = k->rgb_out[c], ao = k->alpha_out[c];
+        for (unsigned i = 0; i < 32; i += 8) {
+            const uint32_t ri = k->rgb_in[c] >> i, ai = k->alpha_in[c] >> i;
+            u |= h[ri & 15][(ri >> 4) & 1] | h[ai & 15][(ai >> 4) & 1];
+        }
+        u |= ((ro | ao) & 0x4000) ? h[12][1] : 0;       /* the mux */
+        for (unsigned i = 0; i < 12; i += 4) {
+            h[(ro >> i) & 15][0] = h[(ao >> i) & 15][1] = 0;
+        }
+        if (ro & 0x80000) {                             /* AB's, CD's blue to alpha */
+            h[(ro >> 4) & 15][1] = 0;
+        }
+        if (ro & 0x40000) {
+            h[ro & 15][1] = 0;
+        }
+    }
+    if (!k->final_abcd && !k->final_efg) {
+        return u | h[12][0] | h[12][1];
+    }
+    h[14][0] = h[12][0];                                /* v1 + r0 */
+    for (unsigned i = 0; i < 32; i += 8) {
+        const uint32_t a = k->final_abcd >> i, e = i ? k->final_efg >> i : 0;
+        u |= h[a & 15][(a >> 4) & 1] | h[e & 15][(e >> 4) & 1];
+    }
+    return u;
+}
+
+/* Stage s reads a 2D texture at its own coordinates over q, no more */
+static bool plain_2d(const HlePshKey *k, unsigned s)
+{
+    return ((k->tex_modes >> (5 * s)) & 0x1F) == HLE_PST_PROJECT2D && !HLE_PSH_TKIND(k, s) &&
+           !((k->vol >> s) & 1) && !((k->shadow >> s) & 1) && !((k->fbfetch >> s) & 1) &&
+           !(s == 3 && k->point_sprite);
+}
+
+/* main's start: the colours, the texture coordinates and the fog's factor */
+static void main_start(Buf *b, const HlePshKey *k, unsigned cyl_n)
+{
+    put(b, "void main() {\n"
+           "%s"
+           "%s"
+           "  vec4 vTex3 = %s;\n",
+        k->two_side ? "  vec4 v0 = gl_FrontFacing ? vDiffuse : vBack0, v1 = gl_FrontFacing ? vSpecular : vBack1;\n"
+                    : "  vec4 v0 = vDiffuse, v1 = vSpecular;\n",
+        "  vec4 vTex0 = vTex0i, vTex1 = vTex1i, vTex2 = vTex2i;\n",
+        k->point_sprite ? "vec4(gl_PointCoord, 1.0, 1.0)" : "vTex3i");
+    for (unsigned s = 0; s < 4 && cyl_n; s++) {
+        const unsigned cw = (k->input_tex >> (22 + 2 * s)) & 3u;
+        if (cw && !k->two_d && !(s == 3 && k->point_sprite)) {
+            put(b, "  vTex%u.xy = nvcyl(vTex%u, vCyl%u, bvec2(%s, %s), %uu);\n", s, s, s,
+                cw & 1u ? "true" : "false", cw & 2u ? "true" : "false", s);
+        }
+    }
+    /* the way into a quad of each point-sampled stage's coordinates (ff.h
+     * HLE_TEX_NEAREST), before any stage can discard */
+    put(b, "  gNd[0] = ndir(0u, vTex0); gNd[1] = ndir(1u, vTex1); gNd[2] = ndir(2u, vTex2); "
+            "gNd[3] = ndir(3u, vTex3);\n");
+    if (k->two_d) {                     /* where a 2D draw's stages read (ff.h HLE_2D_GLSL) */
+        put(b, "  quad2d();\n"
+               "  gT0 = unsnap(vTex0); gT1 = unsnap(vTex1); gT2 = unsnap(vTex2); gT3 = unsnap(vTex3);\n");
+    }
+    for (unsigned s = 0; s < 4; s++) {
+        if (plain_2d(k, s)) {
+            put(b, k->two_d ? "  flat2d(%uu, vTex%u);\n" : "  vec4 vTex%uS = vTex%u;\n", s, s);
+        }
+    }
+    if (k->wbuf) {
+        put(b, HLE_WBUF_CALC_GLSL);
+    }
+    /* the table modes' distance: signed, as D3D's fog modes (LTCG 5849
+     * 0x5421d0: 0x2601 linear, 0x800 / 0x801 exp, never the _ABS ones);
+     * Conker's menu room fogs by a program's oFog that is negative */
+    const char *fd = k->fog_abs ? "abs(vFog)" : "vFog";
+    switch (k->fog) {
+    case 0:  put(b, "  float fogf = 1.0;\n"); break;
+    /* vertex fog: a NaN factor (D3D's linear scale / bias are -inf, NaN when
+     * FOGSTART == FOGEND: Otogi's characters) is 1, unfogged, as the NV2A
+     * shows them (its min / max keep the number) */
+    case 1:  put(b, "  float fogf = isnan(vFog) ? 1.0 : clamp(vFog, 0.0, 1.0);\n"); break;
+    /* the table modes too: the NV2A's linear mode is the same hardware
+     * (push-buffer mode decodes D3D's vertex fog as linear, p0 1 / p1 1), so
+     * Otogi 2's NaN fog coordinates turned every surface the fog colour */
+    case 2:  put(b, "  float fogf = exp(-%s * pc.fog.z);\n", fd); break;
+    case 3:  put(b, "  float fd = %s * pc.fog.z;\n"
+                     "  float fogf = exp(-fd * fd);\n", fd); break;
+    default: put(b, "  float fogf = (pc.fog.y - %s) / (pc.fog.y - pc.fog.x);\n", fd); break;
+    }
+    if (k->fog >= 2) {
+        put(b, "  fogf = %s ? 1.0 : clamp(fogf, 0.0, 1.0);\n", g_hle_glsl_fognan ? HLE_FOGNAN_PS_GLSL : "isnan(fogf)");
+    }
+    if (!k->two_d) {                    /* (its program's own: pix) */
+        put(b, "  vec4 fogr = vec4(col(pc.fog_color).rgb, fogf);\n"
+                "  float dot1 = 0.0, dot2 = 0.0, dot3 = 0.0;\n%s",
+            k->debug == 17 ? "  vec4 shdbg = vec4(0.0, 0.0, 0.0, 1.0);\n" : "");
+    }
+}
+
+/* A 2D draw's colour from its program's (pix) at the pixel's places (ff.h
+ * HLE_2D_GLSL) */
+static void mix_2d(Buf *b, const HlePshKey *k)
+{
+    put(b, "  vec4 outc = pix(0u, v0, v1, fogf), c1 = outc, c2 = outc, c3 = outc;\n"
+           "  bvec4 x = bvec4(gDead);\n"
+           "  if (gOn.x) { c1 = pix(1u, v0, v1, fogf); x.y = gDead; }\n"
+           "  if (gOn.y) { c2 = pix(2u, v0, v1, fogf); x.z = gDead; }\n"
+           "  if (gOn.x && gOn.y) { c3 = pix(3u, v0, v1, fogf); x.w = gDead; }\n"
+           "  if (gOn.x || gOn.y) outc = mix2d(%uu, outc, c1, c2, c3, x);\n"
+           "  if (x.x) discard;\n", k->two_d);
+}
+
 size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsupported)
 {
-    Buf b = { buf, cap, 0, false, "0.5" };
+    Buf b = { buf, cap, 0, false, "0.5", k->two_d ? "gDead = true" : "discard" };
     const char *interp = k->flat ? "flat " : "";
+    HlePshKey k2d;
+    if (k->two_d) {                     /* (the debug views show a program's own values) */
+        k2d = *k;
+        k2d.debug = 0;
+        k = &k2d;
+    }
     /* The combiners compute in signed fixed point, 1.0 = 0xFF: the bias
      * mappings' 0.5 is 0x80, its MSB set, while a halving of 1.0 is 0x7F,
      * clear; both are 0.5 in float. A MUX on r0.a's MSB tells them apart:
@@ -548,7 +704,10 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             HLE_CONV_CALL_GLSL("ti", "si", "s", "uv")
             "  return bwhite(s, ti, uv, texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv));\n"
             "}\n"
-            HLE_SAMP4_GLSL("samp", "samp1")
+            /* (as it was with the 2D smoothing in it: the SPIR-V the drivers' caches hold) */
+            "vec4 samp(uint s, vec2 uv) {\n"
+            "  return samp1(s, uv);\n"
+            "}\n"
             "vec4 samp3(uint s, vec3 uvw) {\n"
             "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x0FFFu;\n"
             "  return texture(sampler3D(uTex3D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), "
@@ -581,11 +740,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "  vec2 v = floor(c * 255.0 + 0.5);\n"
             "  return mix(v, v - 256.0, greaterThanEqual(v, vec2(128.0))) / 127.0;\n"
             "}\n"
-            "%s%s%s%s%s"
-            "void main() {\n"
-            "%s"
-            "%s"
-            "  vec4 vTex3 = %s;\n", interp, interp, k->wbuf ? HLE_WBUF_IN_GLSL : "",
+            "%s%s%s%s%s", interp, interp, k->wbuf ? HLE_WBUF_IN_GLSL : "",
         (k->fbfetch & ~HLE_FB_ZEQ) || k->sblend == 1 || k->sblend == 2 ?
             "layout(input_attachment_index = 0, set = 2, binding = 0) "
             "uniform subpassInput uFb;\n" : "",
@@ -596,7 +751,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
                                     : "layout(location = 7) in vec4 vBack0;\n"
                                       "layout(location = 8) in vec4 vBack1;\n",
         /* a 2D draw's coordinates where the console reads them (ff.h): its shaders alone have the code */
-        k->two_d ? HLE_UNSNAP_GLSL : "",
+        k->two_d ? HLE_2D_GLSL : "",
         /* a linear texture kept to its own size (ff.h HLE_NVRECT_GLSL): the stage fog.w names */
         k->vol & (HLE_PSH_RECT | HLE_PSH_RECT4) ? HLE_NVRECT_GLSL : "",
         rect_code,
@@ -629,63 +784,51 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "  uvec4 c = uvec4(clamp(t, 0.0, 1.0) * 255.0 + 0.5);\n"
             "  return (((c.a << 24) | (c.r << 16) | (c.g << 8) | c.b) & mask) == (key & mask);\n"
             "}\n" : "",
-        cyl_decl,
-        k->two_side ? "  vec4 v0 = gl_FrontFacing ? vDiffuse : vBack0, v1 = gl_FrontFacing ? vSpecular : vBack1;\n"
-                    : "  vec4 v0 = vDiffuse, v1 = vSpecular;\n",
-        k->two_d ? "  tri2d();\n  vec4 vTex0 = unsnap(vTex0i), vTex1 = unsnap(vTex1i), vTex2 = unsnap(vTex2i);\n"
-                 : "  vec4 vTex0 = vTex0i, vTex1 = vTex1i, vTex2 = vTex2i;\n",
-        k->point_sprite ? "vec4(gl_PointCoord, 1.0, 1.0)" : k->two_d ? "unsnap(vTex3i)" : "vTex3i");
-    for (unsigned s = 0; s < 4 && cyl_n; s++) {
-        const unsigned cw = (k->input_tex >> (22 + 2 * s)) & 3u;
-        if (cw && !k->two_d && !(s == 3 && k->point_sprite)) {
-            put(&b, "  vTex%u.xy = nvcyl(vTex%u, vCyl%u, bvec2(%s, %s), %uu);\n", s, s, s,
-                cw & 1u ? "true" : "false", cw & 2u ? "true" : "false", s);
+        cyl_decl);
+    if (k->two_d) {
+        /* a 2D stage's read at one of the pixel's places (ff.h HLE_2D_GLSL), by the
+         * image's own steps, and the pixel's program at one. A stage off the console's
+         * grid reads the same at all of them: once, where the program has another
+         * (Midtown Madness 3's glow, a small texture's over three reads of its own
+         * target). The levels' bias where the shaders add it (hle_glsl_lod_bias's lodb,
+         * which this text's reads need by hand) */
+        unsigned plain = 0;
+        for (unsigned s = 0; s < 4; s++) {
+            plain += plain_2d(k, s);
         }
+        const bool lodb = g_hle_glsl_lodb;
+        put(&b, "vec4 %s(uint s, uint i) {\n"
+                "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x0FFFu;\n"
+                "  vec2 uv = at2d(s, i), z = vec2(1.0);\n"
+                "%s"
+                "  if ((pc.flags & (1u << s)) != 0u) {\n"
+                "    z = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0)) /\n"
+                "        ((pc.flags & (256u << s)) != 0u ? float(pc.flags >> 24) : 1.0);\n"
+                "    uv /= z;\n"
+                "  }\n"
+                HLE_NEAREST_GLSL("ti")
+                HLE_CONV_CALL_GLSL("ti", "si", "s", "uv")
+                "  if (i != 0u || gG[s])\n"
+                "    return bwhite(s, ti, uv, textureLod(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv, gL[s]%s));\n"
+                "%s"
+                "  return bwhite(s, ti, uv, textureGrad(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv, gX[s] / z, gY[s] / z));\n"
+                "}\n"
+                "%s"
+                "vec4 gT0, gT1, gT2, gT3;\n"
+                "vec4 pix(uint pl, vec4 v0, vec4 v1, float fogf) {\n"
+                "  vec4 vTex0 = gT0, vTex1 = gT1, vTex2 = gT2, vTex3 = gT3;\n"
+                "  vec4 fogr = vec4(col(pc.fog_color).rgb, fogf);\n"
+                "  float dot1 = 0.0, dot2 = 0.0, dot3 = 0.0;\n"
+                "  gDead = false;\n", plain > 1 ? "read2d" : "samp2d", rect_code, lodb ? " + lodb(si)" : "",
+            lodb ? "  z *= exp2(-lodb(si));\n" : "",
+            plain > 1 ? "vec4 gS[4];\n"
+                        "vec4 samp2d(uint s, uint i) {\n"
+                        "  if (i == 0u || gG[s]) gS[s] = read2d(s, i);\n"
+                        "  return gS[s];\n"
+                        "}\n" : "");
+    } else {
+        main_start(&b, k, cyl_n);
     }
-    /* the way into a quad of each point-sampled stage's coordinates (ff.h
-     * HLE_TEX_NEAREST), before any stage can discard */
-    put(&b, "  gNd[0] = ndir(0u, vTex0); gNd[1] = ndir(1u, vTex1); gNd[2] = ndir(2u, vTex2); "
-            "gNd[3] = ndir(3u, vTex3);\n");
-    /* the plain 2D stages' coordinates over a 2D quad, read at the console
-     * pixel's centre (ff.h snap2d), before any stage can discard */
-    for (unsigned s = 0; s < 4; s++) {
-        if (((k->tex_modes >> (5 * s)) & 0x1F) == HLE_PST_PROJECT2D && !HLE_PSH_TKIND(k, s) &&
-            !((k->vol >> s) & 1) && !((k->shadow >> s) & 1) && !((k->fbfetch >> s) & 1) &&
-            !(s == 3 && k->point_sprite)) {
-            if (k->two_d) {
-                put(&b, "  vec4 vTex%uS = snap2d(%uu, vTex%u);\n", s, s, s);
-            } else {
-                put(&b, "  vec4 vTex%uS = vTex%u;\n", s, s);
-            }
-        }
-    }
-    if (k->wbuf) {
-        put(&b, HLE_WBUF_CALC_GLSL);
-    }
-    /* the table modes' distance: signed, as D3D's fog modes (LTCG 5849
-     * 0x5421d0: 0x2601 linear, 0x800 / 0x801 exp, never the _ABS ones);
-     * Conker's menu room fogs by a program's oFog that is negative */
-    const char *fd = k->fog_abs ? "abs(vFog)" : "vFog";
-    switch (k->fog) {
-    case 0:  put(&b, "  float fogf = 1.0;\n"); break;
-    /* vertex fog: a NaN factor (D3D's linear scale / bias are -inf, NaN when
-     * FOGSTART == FOGEND: Otogi's characters) is 1, unfogged, as the NV2A
-     * shows them (its min / max keep the number) */
-    case 1:  put(&b, "  float fogf = isnan(vFog) ? 1.0 : clamp(vFog, 0.0, 1.0);\n"); break;
-    /* the table modes too: the NV2A's linear mode is the same hardware
-     * (push-buffer mode decodes D3D's vertex fog as linear, p0 1 / p1 1), so
-     * Otogi 2's NaN fog coordinates turned every surface the fog colour */
-    case 2:  put(&b, "  float fogf = exp(-%s * pc.fog.z);\n", fd); break;
-    case 3:  put(&b, "  float fd = %s * pc.fog.z;\n"
-                     "  float fogf = exp(-fd * fd);\n", fd); break;
-    default: put(&b, "  float fogf = (pc.fog.y - %s) / (pc.fog.y - pc.fog.x);\n", fd); break;
-    }
-    if (k->fog >= 2) {
-        put(&b, "  fogf = %s ? 1.0 : clamp(fogf, 0.0, 1.0);\n", g_hle_glsl_fognan ? HLE_FOGNAN_PS_GLSL : "isnan(fogf)");
-    }
-    put(&b, "  vec4 fogr = vec4(col(pc.fog_color).rgb, fogf);\n"
-            "  float dot1 = 0.0, dot2 = 0.0, dot3 = 0.0;\n%s",
-        k->debug == 17 ? "  vec4 shdbg = vec4(0.0, 0.0, 0.0, 1.0);\n" : "");
     for (unsigned s = 0; s < 4; s++) {
         unsigned m = (k->tex_modes >> (5 * s)) & 0x1F;
         /* dot-product stages: the texture coordinates dotted with the
@@ -732,8 +875,8 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
         case HLE_PST_CLIPPLANE:
             put(&b, "  vec4 t%u = vec4(0.0);\n", s);
             for (unsigned c = 0; c < 4; c++) {
-                put(&b, "  if (vTex%u.%c %s 0.0) discard;\n", s, "xyzw"[c],
-                    ((k->compare >> (4 * s + c)) & 1) ? ">=" : "<");
+                put(&b, "  if (vTex%u.%c %s 0.0) %s;\n", s, "xyzw"[c],
+                    ((k->compare >> (4 * s + c)) & 1) ? ">=" : "<", b.kill);
             }
             break;
         case HLE_PST_PROJECT2D:
@@ -744,9 +887,11 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             }
             if ((k->vol >> s) & 1) {
                 put(&b, "  vec4 t%u = samp3(%uu, vec3(nvproj(vTex%u).xy, 0.0));\n", s, s, s);
+            } else if (k->two_d && plain_2d(k, s)) {
+                put(&b, "  vec4 t%u = samp2d(%uu, pl);\n", s, s);
             } else {
                 put(&b, "  vec4 t%u = samp(%uu, nvproj(vTex%u%s).xy);\n", s, s, s,
-                    s == 3 && k->point_sprite ? "" : "S");
+                    plain_2d(k, s) ? "S" : "");
             }
             break;
         case HLE_PST_PROJECT3D:
@@ -819,7 +964,11 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             break;
         }
         case HLE_PST_DOT_STR_3D:                    /* stage 3: (dot1, dot2, dot3) */
-            put(&b, HLE_PSH_TKIND(k, s) ? "  vec4 t%u = samp2(%uu, vec2(dot1, dot2));\n"
+            /* a 2D texture at the first two, in its own units as DOT_ST's: a linear one's are
+             * texels. The Matrix: Path of Neo's liquid metal reads the frame so far, a 512 x 256
+             * linear copy, at each pixel's own place moved by the metal's ripples; taken as
+             * 0..1 they were all past its edge, and Neo's hand was black (#924) */
+            put(&b, HLE_PSH_TKIND(k, s) ? "  vec4 t%u = samp(%uu, vec2(dot1, dot2));\n"
                                         : "  vec4 t%u = samp3(%uu, vec3(dot1, dot2, dot3));\n", s, s);
             break;
         case HLE_PST_DOTPRODUCT:
@@ -874,7 +1023,9 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
                 put(&b, "  vec4 tr%u = t%u;\n", s, s);
                 if (m == HLE_PST_PROJECT2D && !((k->vol >> s) & 1)) {
                     /* a target's one-level image: gathered and filtered as signed */
-                    put(&b, "  t%u = samps(%uu, nvproj(vTex%u).xy, t%u, %s, %s);\n", s, s, s, s,
+                    char uv[24];
+                    snprintf(uv, sizeof(uv), k->two_d && plain_2d(k, s) ? "at2d(%uu, pl)" : "nvproj(vTex%u).xy", s);
+                    put(&b, "  t%u = samps(%uu, %s, t%u, %s, %s);\n", s, s, uv, s,
                         mask, (HLE_PSH_TPOINT(k) >> s) & 1 ? "true" : "false");
                 } else {
                     put(&b, "  t%u = mix(t%u, sgn4(t%u), %s);\n", s, s, s, mask);
@@ -908,10 +1059,17 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
          * Extreme draws its fighters' hair with ALPHAFUNC EQUAL 255, and the
          * strands broke up into scattered pixels (#461). */
         put(&b, "  { float a = floor(outc.a * 255.0 + 0.5), r = floor(pc.alpha_ref * 255.0 + 0.5);\n"
-                "    if (!(%s)) discard; }\n",
-            k_cmp[k->alpha_func]);
+                "    if (!(%s)) %s; }\n",
+            k_cmp[k->alpha_func], b.kill);
     }
-    if (k->fbfetch & HLE_FB_ZEQ) {
+    if (k->two_d) {
+        put(&b, "  return outc;\n}\n");
+        main_start(&b, k, 0);
+        mix_2d(&b, k);
+    }
+    if ((k->fbfetch & HLE_FB_ZEQ) && k->wbuf) {
+        put(&b, HLE_ZEQ_WTEST_GLSL, HLE_ZEQ_STEP_GLSL(k->fbfetch));
+    } else if (k->fbfetch & HLE_FB_ZEQ) {
         put(&b, "%s", HLE_ZEQ_TEST_GLSL(k->fbfetch));
     }
     static const char *const k_dbg[17] = {
@@ -936,7 +1094,9 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
                                        "any(isinf(vTex2)) ? 1.0 : 0.0, 0.0, 1.0)" :
                       k->debug == 24 ? "sampc(2u, vec3(0.3, 0.5, 0.8))" : "outc";
     put(&b, "  oColor = %s;\n%s", dbg, k->out_bgra ? "  oColor = oColor.bgra;\n" : "");
-    if (k->sblend >= 3) {
+    if (k->sblend >= 5) {
+        put(&b, HLE_FADE_GLSL("%d"), k->sblend, k->sblend);
+    } else if (k->sblend >= 3) {
         /* one pass of a signed blend the GPU blends (draw.c sblend_two_pass):
          * the output as a two's-complement byte, its positive part (3) or
          * its negative part's size (4) */

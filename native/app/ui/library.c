@@ -9,6 +9,7 @@
  */
 #include "native/app/ui/library.h"
 #include "native/app/ui/config.h"
+#include "native/app/ui/title_names.h"
 #include "native/app/ui/ui.h"
 #include "native/core/cci_image.h"
 #include "native/core/fold_image.h"
@@ -31,6 +32,8 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_STATIC
 #include "stb_image_write.h"
+
+#include "native/app/share_sdl.h"
 
 #define MAX_GAMES 16384     /* files: the games and their second copies */
 #define HASH_SIZE 32768     /* by_path's slots (a power of two, over MAX_GAMES) */
@@ -476,6 +479,43 @@ static const char *cert_title(const LibGame *g)
     return g->orig[0] ? g->orig : g->g.title;
 }
 
+const char *lib_disc_name(const LibGame *g)
+{
+    return cert_title(g);
+}
+
+/* g's full name (title_names.h), NULL where the list hasn't one. A disc with
+ * no name of its own goes by its file's (xbox_data.c): the list has some of
+ * those too. */
+static const char *full_name(const LibGame *g)
+{
+    const char *own = cert_title(g);
+    const char *full = title_full_name(g->g.title_id, own, g->g.regions, g->g.version);
+    if (!full) {
+        char file[128], dir[1024];
+        snprintf(dir, sizeof(dir), "%s", g->g.path);
+        const size_t n = strlen(dir);
+        if (n > 12 && !SDL_strcasecmp(dir + n - 11, "default.xbe")) {
+            dir[n - 12] = 0;    /* an extracted game: its folder's name */
+        }
+        xd_clean_name(dir, file, sizeof(file));
+        if (!strcmp(file, own)) {
+            full = title_full_name(g->g.title_id, "", g->g.regions, g->g.version);
+        }
+    }
+    return full;
+}
+
+/* g shown by the user's name for it, else its full name, else its disc's */
+static void name_apply(LibGame *g, const char *user)
+{
+    char own[sizeof(g->orig)];
+    snprintf(own, sizeof(own), "%s", cert_title(g));
+    const char *name = user[0] ? user : full_name(g);
+    snprintf(g->g.title, sizeof(g->g.title), "%s", name ? name : own);
+    snprintf(g->orig, sizeof(g->orig), "%s", strcmp(g->g.title, own) ? own : "");
+}
+
 /* The user's key for g: its title id and version, and its disc's name
  * hashed. Prototypes, homebrew and modded discs often share a title id and
  * version with another game (He-Man with an Aliens vs Predator homebrew):
@@ -619,6 +659,39 @@ static Custom *custom_get(const LibGame *g, bool want)
     return c;
 }
 
+void lib_name_for(const XdGame *x, char *out, size_t n)
+{
+    LibGame g = {.g = *x};
+    SDL_LockMutex(L.mu);
+    const Custom *c = custom_get(&g, false);
+    name_apply(&g, c ? c->name : "");
+    SDL_UnlockMutex(L.mu);
+    snprintf(out, n, "%s", g.g.title);
+}
+
+void lib_name_of_title(uint32_t title_id, char *name, size_t n)
+{
+    char own[128];
+    snprintf(own, sizeof(own), "%s", name);
+    SDL_LockMutex(L.mu);
+    const LibGame *same = NULL, *only = NULL;
+    bool many = false;      /* the title ID borrowed by another (a homebrew), or two editions */
+    for (int i = 0; i < L.n && !same; i++) {
+        const LibGame *e = L.games[i];
+        if (e->g.title_id != title_id || e->replaced) {
+            continue;
+        }
+        if (title_name_same(cert_title(e), own)) {
+            same = e;
+        }
+        many = many || (only && strcmp(only->g.title, e->g.title));
+        only = e;
+    }
+    const char *full = title_full_name(title_id, own, 0, 0);
+    snprintf(name, n, "%s", same ? same->g.title : full ? full : only && !many ? only->g.title : own);
+    SDL_UnlockMutex(L.mu);
+}
+
 /* L.mu held: a game as the user left it */
 static void custom_apply(LibGame *g)
 {
@@ -628,12 +701,7 @@ static void custom_apply(LibGame *g)
     g->played = c ? c->played : 0;
     g->playtime = c ? c->playtime : 0;
     g->order = c ? c->order : 0;
-    if (c && c->name[0]) {
-        if (!g->orig[0]) {
-            snprintf(g->orig, sizeof(g->orig), "%s", g->g.title);
-        }
-        snprintf(g->g.title, sizeof(g->g.title), "%s", c->name);
-    }
+    name_apply(g, c ? c->name : "");
 }
 
 /* ------------------------------------------------------------ the entries */
@@ -1184,7 +1252,9 @@ static int scan_thread(void *arg)
     for (;;) {
         bool there[48];
         for (int i = 0; i < a->n && !L.loaded; i++) {
-            there[i] = SDL_GetPathInfo(a->dirs[i], NULL);
+            /* (a network folder: taken for there, its computer not waited for
+             * before the library shows; the scan finds it away) */
+            there[i] = nc_share_path(a->dirs[i]) || SDL_GetPathInfo(a->dirs[i], NULL);
 #endif
         }
         SDL_LockMutex(L.mu);
@@ -1403,6 +1473,9 @@ typedef struct PicJob {
     uint8_t *px;
     int w, h;               /* made */
     int src_h;              /* the file's */
+    bool want_mini;         /* and small (g->mini) */
+    uint8_t *mini;
+    int mini_w, mini_h;
 } PicJob;
 
 #define PIC_MAX 256
@@ -1423,16 +1496,36 @@ static struct {
  * that read its covers again each time they were scrolled back to (#838).
  * Now a cover is made at the height its card is drawn at (the screen's
  * pixels, lib_cover_fit), not the file's: a 486x680 box art was 1.3 MB
- * however small its card, about 100 KB made to a card 150 pixels high. A
- * library of hundreds is kept whole that way; past PIC_TEX or PIC_BYTES those off the
- * screen go, the least lately drawn first. While a game runs only
- * PIC_GAME_TEX and PIC_GAME_BYTES stay (lib_pictures_trim). */
+ * however small its card, about 100 KB made to a card 150 pixels high. Past
+ * PIC_TEX or pic_bytes() those off the screen go, the least lately drawn
+ * first. While a game runs only PIC_GAME_TEX and PIC_GAME_BYTES stay
+ * (lib_pictures_trim).
+ *
+ * The large covers don't fit so: 350 KB each at 1080p, 1.3 MB at 4K, and a
+ * library of 453 still read some again (#891). A computer's graphics card has
+ * room for them (pic_bytes), and any cover read once leaves a small copy of
+ * itself (MINI_H high, 26 KB, the computer's memory), drawn as soon as its
+ * card is back while the large one is read again: no card empty twice. */
 #define PIC_TEX 1024
 #define PIC_BYTES ((size_t)192 << 20)
+#define PIC_BYTES_MOST ((size_t)1 << 30)
+#define MINI_H 96
 #define PIC_GAME_TEX 96
 #define PIC_GAME_BYTES ((size_t)48 << 20)
 static int g_pic_live;
 static size_t g_pic_bytes;
+
+/* what the pictures may hold with no game running: a computer's, an eighth of
+ * its graphics card's memory */
+static size_t pic_bytes(void)
+{
+#if defined(XBASED_UWP) || defined(__ANDROID__)
+    return PIC_BYTES;
+#else
+    const uint64_t b = ui_texture_memory() / 8;
+    return b < PIC_BYTES ? PIC_BYTES : b > PIC_BYTES_MOST ? PIC_BYTES_MOST : (size_t)b;
+#endif
+}
 
 /* g's texture let go (no new size asked meanwhile either) */
 static void pic_unmake(LibGame *g, bool cover)
@@ -1447,10 +1540,35 @@ static void pic_unmake(LibGame *g, bool cover)
     g->pic_w[cover] = g->pic_h[cover] = 0;
 }
 
-static void pic_drop(LibGame *g, bool cover)
+/* ... to be read again when it is wanted */
+static void pic_let_go(LibGame *g, bool cover)
 {
     pic_unmake(g, cover);
     g->pic_ask_h[cover] = 0;
+}
+
+/* ... and its small copy: another cover, or no game any more */
+static void pic_drop(LibGame *g, bool cover)
+{
+    pic_let_go(g, cover);
+    if (cover) {
+        free(g->mini);
+        g->mini = NULL;
+    }
+}
+
+/* the UI's thread: g's small copy as its texture, till a larger one is read */
+static UiTex *mini_show(LibGame *g)
+{
+    UiTex *t = ui_texture_rgba(g->mini, g->mini_w, g->mini_h);
+    if (t) {
+        g->cover_tex = t;
+        g->pic_w[1] = g->mini_w;
+        g->pic_h[1] = g->mini_h;
+        g_pic_live++;
+        g_pic_bytes += (size_t)g->mini_w * g->mini_h * 4;
+    }
+    return t;
 }
 
 /* the UI's thread: textures let go until keep are left and keep_bytes
@@ -1480,7 +1598,7 @@ static void pic_room(int keep, size_t keep_bytes)
         if (!old) {
             break;
         }
-        pic_drop(old, old_c);
+        pic_let_go(old, old_c);
         if (old_c) {
             old->cover_tried = false;
         } else {
@@ -1546,6 +1664,15 @@ static uint8_t *pic_shrink(const uint8_t *px, int w, int h, int nw, int nh)
     return out;
 }
 
+/* px (w by h) made at most max_h high, its shape kept (NULL: no memory) */
+static uint8_t *pic_make(const uint8_t *px, int w, int h, int max_h, int *mw, int *mh)
+{
+    *mh = h < max_h ? h : max_h;
+    *mw = (int)((double)w * *mh / h + 0.5);
+    *mw = *mw > 0 ? *mw : 1;
+    return pic_shrink(px, w, h, *mw, *mh);
+}
+
 static int pic_thread(void *arg)
 {
     (void)arg;
@@ -1563,14 +1690,17 @@ static int pic_thread(void *arg)
         j->px = stbi_load(j->path, &j->w, &j->h, &c, 4);
         j->src_h = j->px ? j->h : 0;
         if (j->px && j->max_h > 0 && j->h > j->max_h) {
-            const int nh = j->max_h, nw = (int)((double)j->w * nh / j->h + 0.5) > 0 ? (int)((double)j->w * nh / j->h + 0.5) : 1;
-            uint8_t *small = pic_shrink(j->px, j->w, j->h, nw, nh);
+            int nw, nh;
+            uint8_t *small = pic_make(j->px, j->w, j->h, j->max_h, &nw, &nh);
             if (small) {
                 stbi_image_free(j->px);
                 j->px = small;      /* (malloc's: stbi_image_free lets it go too) */
                 j->w = nw;
                 j->h = nh;
             }
+        }
+        if (j->px && j->want_mini) {
+            j->mini = pic_make(j->px, j->w, j->h, MINI_H, &j->mini_w, &j->mini_h);
         }
         SDL_LockMutex(PIC.mu);
         PIC.done[PIC.ndone++] = j;  /* (out <= PIC_MAX: room) */
@@ -1599,6 +1729,7 @@ static bool pic_ask(LibGame *g, bool cover, int max_h)
     j->max_h = max_h;
     if (cover) {
         cover_path(g, j->path, sizeof(j->path));
+        j->want_mini = !g->mini;
     } else {
         icon_path(&g->g, j->path, sizeof(j->path));
     }
@@ -1657,7 +1788,8 @@ static void pic_poll(void)
     }
     SDL_UnlockMutex(PIC.mu);
     if (n) {
-        pic_room(PIC_TEX - n, PIC_BYTES > in ? PIC_BYTES - in : 0);
+        const size_t most = pic_bytes();
+        pic_room(PIC_TEX - n, most > in ? most - in : 0);
     }
     for (int i = 0; i < n; i++) {
         PicJob *j = got[i];
@@ -1688,11 +1820,18 @@ static void pic_poll(void)
                 g_pic_bytes += (size_t)j->w * j->h * 4;
             }
             g->pic_none[c] = !(c ? g->cover_tex : g->icon_tex);
+            if (j->mini && g->cover_tried && !g->mini) {
+                g->mini = j->mini;
+                g->mini_w = j->mini_w;
+                g->mini_h = j->mini_h;
+                j->mini = NULL;
+            }
         }
         if (t) {
             ui_texture_free(t);
         }
         stbi_image_free(j->px);
+        free(j->mini);
         free(j);
     }
 }
@@ -1715,14 +1854,16 @@ static void pic_shutdown(void)
     }
     for (int i = 0; i < PIC.ndone; i++) {
         stbi_image_free(PIC.done[i]->px);
+        free(PIC.done[i]->mini);
         free(PIC.done[i]);
     }
     PIC.nwant = PIC.ndone = PIC.out = 0;
 }
 
 /* g's picture, want high (0: the file's): read if it isn't, read again
- * larger if a larger one is wanted than the one there (shown till then) */
-static UiTex *pic_get(LibGame *g, bool cover, int want)
+ * larger if a larger one is wanted than the one there (shown till then).
+ * shown: it is on the screen, not about to be. */
+static UiTex *pic_get(LibGame *g, bool cover, int want, bool shown)
 {
     g->pic_used[cover] = ui_time();
     bool *tried = cover ? &g->cover_tried : &g->icon_tried;
@@ -1731,6 +1872,9 @@ static UiTex *pic_get(LibGame *g, bool cover, int want)
         if (!*tried) {
             *tried = pic_ask(g, cover, want);
         }
+        if (cover && shown && *tried && g->mini) {
+            t = mini_show(g);
+        }
     } else if (*tried && g->pic_h[cover] < g->pic_src[cover] && g->pic_ask_h[cover] != 0 &&
                (want == 0 || (want > g->pic_h[cover] && want > g->pic_ask_h[cover]))) {
         pic_ask(g, cover, want);
@@ -1738,30 +1882,35 @@ static UiTex *pic_get(LibGame *g, bool cover, int want)
     return t;
 }
 
-/* the height a picture drawn h high is made at: the screen's pixels, a
- * fifth more (a card grows a little when it's picked), up to the next 64 */
+/* the height a picture drawn at most h high (a card grows a little when it's
+ * picked) is made at: the screen's pixels, up to the next 32 */
 static int pic_fit(float h)
 {
     if (h <= 0) {
         return 0;
     }
-    const int px = ((int)ceilf(h * ui_scale() * 1.2f) + 63) / 64 * 64;
+    const int px = ((int)ceilf(h * ui_scale()) + 31) / 32 * 32;
     return px < 128 ? 128 : px;
 }
 
 UiTex *lib_icon(LibGame *g)
 {
-    return pic_get(g, false, 0);
+    return pic_get(g, false, 0, true);
 }
 
 UiTex *lib_cover(LibGame *g)
 {
-    return pic_get(g, true, 0);
+    return pic_get(g, true, 0, true);
 }
 
 UiTex *lib_cover_fit(LibGame *g, float h)
 {
-    return pic_get(g, true, pic_fit(h));
+    return pic_get(g, true, pic_fit(h), true);
+}
+
+void lib_cover_ahead(LibGame *g, float h)
+{
+    pic_get(g, true, pic_fit(h), false);
 }
 
 bool lib_cover_wait(const LibGame *g)
@@ -1792,6 +1941,10 @@ void lib_set_name(LibGame *g, const char *name)
     SDL_LockMutex(L.mu);
     Custom *c = custom_get(g, true);
     if (c) {
+        const char *full = full_name(g);
+        if (full && name && !strcmp(name, full)) {
+            name = NULL;    /* left as it was shown: none of the user's */
+        }
         /* as many whole characters as the name holds (a long one pasted, #603) */
         size_t k = name ? strlen(name) : 0;
         if (k >= sizeof(c->name)) {
@@ -1804,17 +1957,8 @@ void lib_set_name(LibGame *g, const char *name)
         c->name[k] = 0;
         for (int i = 0; i < L.n; i++) {
             LibGame *e = L.games[i];
-            if (e != g && !same_game(e, g)) {
-                continue;
-            }
-            if (c->name[0]) {
-                if (!e->orig[0]) {
-                    snprintf(e->orig, sizeof(e->orig), "%s", e->g.title);
-                }
-                snprintf(e->g.title, sizeof(e->g.title), "%s", c->name);
-            } else if (e->orig[0]) {
-                snprintf(e->g.title, sizeof(e->g.title), "%s", e->orig);
-                e->orig[0] = 0;
+            if (e == g || same_game(e, g)) {
+                name_apply(e, c->name);
             }
         }
         custom_save();
@@ -2574,11 +2718,41 @@ static bool names_load(void)
     return g_nnames > 0;
 }
 
-/* How well a box art name fits a game whose title and file name are a and f
- * (norm's): their words', the file name's a hair over a tie (a title two
- * editions share: Dead or Alive Ultimate's two discs, the second's name in
- * its file's, #318), the disc's region first (1 North America, 2 Japan, 4
- * the rest), no demos; under 0: not it. */
+/* What a game's box art is looked for by: the name its disc gives it, its
+ * full one (title_names.h; NULL none) and its file's, as they are and
+ * normalised (norm), and the file's with its groups. The name the user gave
+ * it isn't one of them. */
+typedef struct {
+    const XdGame *g;
+    char own[128], file[256], raw[512];
+    const char *full;
+    char own_n[256], full_n[256], file_n[256];
+} ArtWords;
+
+static void art_words(const LibGame *g, ArtWords *w)
+{
+    w->g = &g->g;
+    snprintf(w->own, sizeof(w->own), "%s", cert_title(g));
+    w->full = full_name(g);
+    xd_clean_name(g->g.path, w->file, sizeof(w->file));
+    norm(w->own, w->own_n, sizeof(w->own_n));
+    norm(w->full ? w->full : "", w->full_n, sizeof(w->full_n));
+    norm(w->file, w->file_n, sizeof(w->file_n));
+    const char *base = g->g.path;
+    for (const char *q = base; *q; q++) {
+        if (*q == '/' || *q == '\\') {
+            base = q + 1;
+        }
+    }
+    snprintf(w->raw, sizeof(w->raw), "%s", base);
+}
+
+/* How well a box art name fits a game (w): the words of its title (the
+ * disc's or the full one, this a hair first: Otogi, "Otogi: Myth of Demons"
+ * out of Japan) or its file's name, the file name's a hair over a tie (a
+ * title two editions share: Dead or Alive Ultimate's two discs, the second's
+ * name in its file's, #318), the disc's regions first (1 North America, 2
+ * Japan, 4 the rest), no demos; under 0: not it. */
 /* a pre-release's picture: an alpha, a beta, a prototype, a demo, a kiosk
  * disc (in its name's groups: "(Beta)", "( Beta 2004 06 28)") */
 static bool prerelease(const char *nm)
@@ -2588,22 +2762,35 @@ static bool prerelease(const char *nm)
                  strstr(g, "Kiosk") || strstr(g, "Sample"));
 }
 
+/* A picture of the disc's regions first, the more of them it is for the
+ * better: a disc that runs on every console is most often the American one or
+ * the one sold in America and Europe, and any picture for one of its regions
+ * did, the first by its name, so Fable, Call of Duty 3 and X-Men Legends came
+ * in the European box (#921). Between two as good, the American. */
+static float region_bonus(uint32_t regions, const char *grp)
+{
+    const uint32_t pic = strstr(grp, "World") ? 7u
+                                              : (strstr(grp, "USA") ? 1u : 0) | (strstr(grp, "Japan") ? 2u : 0) |
+                                                    (strstr(grp, "Europe") ? 4u : 0);
+    const int both = __builtin_popcount(pic & regions);
+    if (!both) {
+        return 0;
+    }
+    return 0.04f + 0.01f * (float)both - 0.005f * (float)__builtin_popcount(pic & ~regions) +
+           (pic & regions & 1u ? 0.001f : 0);
+}
+
 static float bonus(const XdGame *g, const char *raw, const char *nm, float s)
 {
     if (prerelease(nm)) {
         s -= 0.3f;
     }
-    if (((g->regions & 4) && strstr(nm, "(Europe")) || ((g->regions & 1) && strstr(nm, "(USA")) ||
-        ((g->regions & 2) && strstr(nm, "(Japan"))) {
-        s += 0.05f;
-    }
-    /* the file's own region group, as a set's names have it: a disc for
-     * every region (Halo 2's "(USA, Europe)") had every region's bonus, the
-     * Japanese cover first by its name */
     const char *o = strchr(nm, '('), *c = o ? strchr(o, ')') : NULL;
     if (c && c - o < 64) {
         char grp[72];
         snprintf(grp, sizeof(grp), "%.*s", (int)(c - o + 1), o);
+        s += region_bonus(g->regions, grp);
+        /* the file's own region group, as a set's names have it */
         if (strstr(raw, grp)) {
             s += 0.04f;
         }
@@ -2611,14 +2798,20 @@ static float bonus(const XdGame *g, const char *raw, const char *nm, float s)
     return s;
 }
 
+/* the score of a title's fit so, a full title's sl and a file name's sf */
+static float fit_score(const ArtWords *w, const char *nm, float so, float sl, float sf)
+{
+    const float st = fmaxf(so, sl > 0 ? sl + 0.01f : 0);
+    const float s = fmaxf(st, sf) + 0.02f * sf;
+    return s < 0.6f ? -1 : bonus(w->g, w->raw, nm, s);
+}
+
 /* (the names' ".png" a word of theirs, as the 0.6 was found with) */
-static float game_score(const XdGame *g, const char *a, const char *f, const char *raw, const char *nm)
+static float game_score(const ArtWords *w, const char *nm)
 {
     char b[256];
     norm(nm, b, sizeof(b));
-    const float st = score(a, b), sf = score(f, b);
-    const float s = (st > sf ? st : sf) + 0.02f * sf;
-    return s < 0.6f ? -1 : bonus(g, raw, nm, s);
+    return fit_score(w, nm, score(w->own_n, b), w->full ? score(w->full_n, b) : 0, score(w->file_n, b));
 }
 
 /* The second try, for a game no name fits by game_score: a name with the
@@ -2780,10 +2973,8 @@ static float fits2(const char *t, const char *tn, Word *b, int nb)
     return 0;
 }
 
-/* game_score's for the second try: tr and fr the title and file name as they
- * are, a and f norm's */
-static float game_score2(const XdGame *g, const char *tr, const char *a, const char *fr, const char *f,
-                         const char *raw, const char *nm)
+/* game_score's for the second try */
+static float game_score2(const ArtWords *w, const char *nm)
 {
     char bn[256];
     Word b[NWORDS];
@@ -2792,38 +2983,17 @@ static float game_score2(const XdGame *g, const char *tr, const char *a, const c
     if (nb && !strcmp(b[nb - 1], "png")) {
         nb--;
     }
-    const float st = fits2(tr, a, b, nb), sf = fits2(fr, f, b, nb);
-    const float s = (st > sf ? st : sf) + 0.02f * sf;
-    return s < 0.6f ? -1 : bonus(g, raw, nm, s);
+    return fit_score(w, nm, fits2(w->own, w->own_n, b, nb), w->full ? fits2(w->full, w->full_n, b, nb) : 0,
+                     fits2(w->file, w->file_n, b, nb));
 }
 
-/* a game's title and file name, normalised (norm), the file's name as it
- * is (its groups kept) and without its groups (name) */
-static void game_words(const XdGame *g, char *a, size_t an, char *f, size_t fn, char *raw, size_t rn, char *name,
-                       size_t nn)
+static const char *best_name(const ArtWords *w)
 {
-    norm(g->title, a, an);
-    xd_clean_name(g->path, name, nn);
-    norm(name, f, fn);
-    const char *base = g->path;
-    for (const char *q = g->path; *q; q++) {
-        if (*q == '/' || *q == '\\') {
-            base = q + 1;
-        }
-    }
-    snprintf(raw, rn, "%s", base);
-}
-
-static const char *best_name(const XdGame *g)
-{
-    char a[256], f[256], raw[512], name[256];
-    game_words(g, a, sizeof(a), f, sizeof(f), raw, sizeof(raw), name, sizeof(name));
     const char *best = NULL;
     float bs = 0;
     for (int pass = 0; pass < 2 && !best; pass++) {     /* none fits: the second try */
         for (int i = 0; i < g_nnames; i++) {
-            const float s = pass ? game_score2(g, g->title, a, name, f, raw, g_names[i])
-                                 : game_score(g, a, f, raw, g_names[i]);
+            const float s = pass ? game_score2(w, g_names[i]) : game_score(w, g_names[i]);
             if (s > bs) {
                 bs = s;
                 best = g_names[i];
@@ -2916,11 +3086,11 @@ static int fetch_thread(void *arg)
             fetch_ended(g, LIB_COVER_FAILED);
             break;
         }
-        XdGame named = g->g;            /* matched by the disc's name, not the user's */
-        if (g->orig[0]) {
-            snprintf(named.title, sizeof(named.title), "%s", g->orig);
-        }
-        const char *nm = best_name(&named);
+        ArtWords w;
+        SDL_LockMutex(L.mu);
+        art_words(g, &w);
+        SDL_UnlockMutex(L.mu);
+        const char *nm = best_name(&w);
         if (!nm) {
             fetch_ended(g, LIB_COVER_NONE);
             continue;
@@ -2975,6 +3145,7 @@ void lib_adopt(LibGame *g, bool fetch)
     if (!g->g.title_id) {
         return;
     }
+    name_apply(g, "");
     char p[1200];
     if (g->g.icon) {
         icon_path(&g->g, p, sizeof(p));
@@ -3074,19 +3245,15 @@ int lib_cover_candidates(const LibGame *lg, const char *query, const char **out,
     if (s_game != lg || strcmp(s_query, query ? query : "") || s_n < 0) {
         s_game = lg;
         snprintf(s_query, sizeof(s_query), "%s", query ? query : "");
-        XdGame named = lg->g;           /* the disc's name, not the user's */
-        if (lg->orig[0]) {
-            snprintf(named.title, sizeof(named.title), "%s", lg->orig);
-        }
-        char a[256], f[256], raw[512], name[256];
-        game_words(&named, a, sizeof(a), f, sizeof(f), raw, sizeof(raw), name, sizeof(name));
+        ArtWords w;
+        art_words(lg, &w);
         float sc[KEEP];
         s_n = 0;
         for (int i = 0; i < g_nnames; i++) {
-            float s = s_query[0] ? query_score(s_query, g_names[i]) : game_score(&named, a, f, raw, g_names[i]);
+            float s = s_query[0] ? query_score(s_query, g_names[i]) : game_score(&w, g_names[i]);
             if (s < 0 && !s_query[0]) {
                 /* the second try's, after the others */
-                const float s2 = game_score2(&named, named.title, a, name, f, raw, g_names[i]);
+                const float s2 = game_score2(&w, g_names[i]);
                 s = s2 < 0 ? -1 : s2 - 0.5f;
             }
             if (s < 0) {

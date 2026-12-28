@@ -21,6 +21,12 @@ static void up(uint16_t c, uint16_t want, const char *what)
     }
 }
 
+static void byte(uint8_t got, uint8_t want, const char *what)
+{
+    g_fail += got != want;
+    printf("%s %s: %02X (want %02X)\n", got == want ? "PASS" : "FAIL", what, got, want);
+}
+
 int main(void)
 {
     up('S', 'S', "ASCII upper");             /* Midtown Madness 3's call */
@@ -33,7 +39,7 @@ int main(void)
     up(0xE9, 0xC9, "e acute");
     up(0xF7, 0xF7, "division sign");
     up(0xFF, 0x178, "y diaeresis");
-    up(0xB5, 0x39C, "micro sign");
+    up(0xB5, 0xB5, "micro sign");           /* the console's table has no capital for it */
     up(0xDF, 0xDF, "sharp s (no single capital)");
     up(0x101, 0x100, "a macron");
     up(0x100, 0x100, "A macron");
@@ -42,6 +48,8 @@ int main(void)
     up(0x153, 0x152, "oe");
     up(0x17E, 0x17D, "z caron");
     up(0x138, 0x138, "kra");
+    up(0x131, 0x131, "dotless i");
+    up(0x17F, 0x17F, "long s");
     up(0x3B1, 0x391, "alpha");
     up(0x3C2, 0x3A3, "final sigma");
     up(0x3C9, 0x3A9, "omega");
@@ -50,6 +58,14 @@ int main(void)
     up(0x451, 0x401, "cyrillic yo");
     up(0xFF41, 0xFF21, "fullwidth a");
     up(0x3042, 0x3042, "hiragana");
+    byte(nc_rtl_upper('q'), 'Q', "8-bit upper: q");
+    byte(nc_rtl_upper(0xE9), 0xC9, "8-bit upper: e acute");
+    byte(nc_rtl_upper(0xF7), 0xF7, "8-bit upper: division sign");
+    byte(nc_rtl_upper(0xFF), '?', "8-bit upper: y diaeresis, none there");
+    byte(nc_rtl_lower('Q'), 'q', "8-bit lower: Q");
+    byte(nc_rtl_lower(0xC9), 0xE9, "8-bit lower: E acute");
+    byte(nc_rtl_lower(0xD7), 0xD7, "8-bit lower: multiplication sign");
+    byte(nc_rtl_lower(0xDF), 0xDF, "8-bit lower: sharp s");
     printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail != 0;
 }

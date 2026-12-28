@@ -34,6 +34,8 @@ typedef struct HlePbState {
     bool disp_req, disp_flip, overlay_req, overlay_show;
     uint8_t gamma[3][256];
     bool gamma_req, gamma_set;
+    bool blank;                         /* the display blanked by the title (v3) */
+    uint64_t disp_mode;                 /* the video mode's pitch, format, rate and width (v3; 0: not known) */
 } HlePbState;
 
 /* pbdraw.c: the Kelvin methods as written, the transform unit, the draw

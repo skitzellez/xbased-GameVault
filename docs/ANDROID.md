@@ -21,7 +21,7 @@ highly recommended. Installing it takes a minute and the steps are in
 
 ## Installing
 
-1. Download `xbased-1.4.0-android-arm64.apk` from
+1. Download the `.apk` from
    [Releases](https://github.com/crazyriddler/xbased/releases/latest) on the
    phone.
 2. Open it. Android asks whether the app you downloaded it with may install
@@ -38,6 +38,11 @@ In **Games**, choose **Add games** and go to the folder with your images.
 Tap one to add it, or add the whole folder. Phone storage and every SD card
 are listed under Places.
 
+Games can also load from a folder shared on a PC of your home network. In
+Places choose **Network folder** and type its address, `smb://PC/folder`, with
+the PC's name or its IP address. If the PC asks for a user and a password,
+xbased asks you for them once.
+
 ## Touch controls
 
 An Xbox controller shows on the screen while a game runs, with every button
@@ -51,10 +56,9 @@ controller is connected. **Games only**, **Menus only** and Off are the
 others. The same tab has its opacity, and **Vibrate the phone** for the
 game's rumble while you play by touch.
 
-Tap a stick twice and hold it to press it (L3 and R3). If that happens by
-accident in your game, set **Stick clicks (L3 and R3)** to **Separate
-buttons**. L3 and R3 then have buttons of their own, which you move like the
-rest, and the sticks don't click anymore.
+L3 and R3 have buttons of their own, which you move like the rest. If you'd
+rather press the sticks, set **Stick clicks (L3 and R3)** to **Tap the stick
+twice**, and hold it the second time for as long as you want it pressed.
 
 Touch is a controller like the others. With players set to automatic, a
 controller you connect takes player 1 and the touch controller goes away.
@@ -90,8 +94,11 @@ File managers also offer xbased for ISO, XISO, CCI and CHD files.
 
 ## Settings only on Android
 
-These are in **Settings > Display** and work from the next start.
+These are in **Settings > Display**. The last two work from the next start.
 
+- **Screen orientation** is automatic by default, and turns with the phone
+  while its auto-rotate is on. Landscape and Landscape, reversed keep it
+  always that way up.
 - **Screen refresh rate** puts the screen at the fastest rate that's a
   multiple of 60 Hz, so every frame stays on screen for the same time. As the
   phone sets it leaves it alone.

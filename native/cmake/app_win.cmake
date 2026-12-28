@@ -25,9 +25,11 @@ set(NC_APP_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/console_cfg.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/xbox_data.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/library.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/title_names.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/input_map.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/sbc.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/wheel.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/rawpad.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/pointer.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/sound.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/dash.c"
@@ -119,7 +121,9 @@ elseif(NC_MACOS)
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/app/win/icon256.png" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/macos_icns.cmake"
     VERBATIM)
   set_source_files_properties("${NC_ICNS}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
-  add_executable(xbased MACOSX_BUNDLE ${NC_APP_SOURCES} "${NC_ICNS}")
+  # (og_pad.c: the original Xbox's own controllers, which macOS has no driver for)
+  add_executable(xbased MACOSX_BUNDLE ${NC_APP_SOURCES} app/mac/mac_box.c app/mac/og_pad.c "${NC_ICNS}")
+  target_link_libraries(xbased PRIVATE "-framework IOKit" "-framework CoreFoundation")
 else()
   add_executable(xbased ${NC_APP_SOURCES})
 endif()
@@ -131,7 +135,7 @@ else()
 endif()
 # xbased's version, set here alone: the app's (xbased_version.h, from
 # app/version.h.in) and the executable's version information (xbased.rc)
-set(XBASED_VERSION 1.4.6)
+set(XBASED_VERSION 1.4.10)
 string(REPLACE "." "," XBASED_VERSION_RC "${XBASED_VERSION}")
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/app/version.h.in" "${CMAKE_CURRENT_BINARY_DIR}/gen/xbased_version.h" @ONLY)
 if(NC_MACOS)
@@ -184,7 +188,9 @@ add_custom_command(TARGET xbased POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/fonts" "${NC_APP_DATA}/fonts")
 # librashader beside it (the shader presets, hw/xbox/hle/vk/slang.c, load it
 # at run time), when tools/fetch_deps.sh got it
-if(WIN32)
+if(NC_WIN_A64)
+  set(NC_LIBRASHADER "${NC_DEPS}/librashader-arm64/librashader.dll")
+elseif(WIN32)
   set(NC_LIBRASHADER "${NC_DEPS}/librashader/librashader.dll")
 elseif(NC_MACOS)
   set(NC_LIBRASHADER "${NC_DEPS}/librashader/librashader.dylib")

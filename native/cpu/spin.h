@@ -43,6 +43,11 @@ bool nc_spin_analyze(const ZydisDecoder *dec, const uint8_t *base, uint32_t eip,
  * order): how many, at most max; -1 if no spin-wait at eip is known. */
 int nc_spin_reads(uint32_t eip, const uint32_t gpr[8], uint32_t *ea, int max);
 
+/* Whether a pass of the spin-wait at eip with these registers, and memory as
+ * read gives it (n bytes at va), comes back to eip. False: it leaves, what
+ * the loop waits for is there already (or no spin-wait at eip is known). */
+bool nc_spin_goes_on(uint32_t eip, const uint32_t gpr[8], uint32_t (*read)(void *ctx, uint32_t va, unsigned n), void *ctx);
+
 /* Whether the loop found at eip is a delay loop, and its counter's address. */
 bool nc_spin_counter(uint32_t eip, const uint32_t gpr[8], uint32_t *ea);
 

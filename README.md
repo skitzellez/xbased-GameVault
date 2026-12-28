@@ -97,7 +97,7 @@ GPL-3.0, the same as xbased (see `COPYING` and `LICENSE`). The full source of ev
 <p align="center">
   <a href="https://xbased-emu.com"><img src="https://img.shields.io/badge/website-xbased--emu.com-6fd12a?style=for-the-badge&labelColor=0b1a06" alt="Website"></a>
   <a href="https://github.com/crazyriddler/xbased/releases/latest"><img src="https://img.shields.io/github/v/release/crazyriddler/xbased?style=for-the-badge&color=6fd12a&labelColor=0b1a06&label=download" alt="Download"></a>
-  <img src="https://img.shields.io/badge/Windows-x64-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=windows&logoColor=white" alt="Windows x64">
+  <img src="https://img.shields.io/badge/Windows-x64_%7C_ARM64-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=windows&logoColor=white" alt="Windows, x64 and ARM64">
   <img src="https://img.shields.io/badge/Linux-x64_%7C_ARM64-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=linux&logoColor=white" alt="Linux AppImage, x64 and ARM64">
   <a href="docs/MAC.md"><img src="https://img.shields.io/badge/macOS-Apple_Silicon-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=apple&logoColor=white" alt="macOS on Apple Silicon"></a>
   <a href="docs/ANDROID.md"><img src="https://img.shields.io/badge/Android-APK-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=android&logoColor=white" alt="Android APK"></a>
@@ -144,12 +144,13 @@ feel like a console. You don't need a BIOS, an MCPX ROM or a hard disk image.
 
 | Platform | File | |
 |---|---|---|
-| **Windows** 10/11 (x64) | `xbased-1.4.6-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
-| **Linux** (x86-64) | `xbased-1.4.6-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
-| **Linux** (ARM64), experimental | `xbased-1.4.6-aarch64.AppImage` | The same as on x86-64, for ARM computers. |
-| **Mac** (Apple Silicon), experimental | `xbased-1.4.6-macos-arm64.zip` | Unzip it and move `xbased.app` to Applications. It needs macOS 13 or newer, and the [Mac guide](docs/MAC.md) shows how to open it the first time. |
-| **Android** (ARM64), experimental | `xbased-1.4.6-android-arm64.apk` | Open it on the phone or tablet to install it. It needs Android 10 or newer, and the [Android guide](docs/ANDROID.md) has the steps. On Snapdragon phones the Turnip driver is highly recommended, since with Qualcomm's own many games draw wrong. |
-| **Xbox** Series X\|S (Developer Mode) | `xbased-1.4.6-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
+| **Windows** 10/11 (x64) | `xbased-1.4.10-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
+| **Windows** 11 (ARM64), experimental | `xbased-1.4.10-windows-arm64.zip` | The same as on x64, for computers with an ARM processor. |
+| **Linux** (x86-64) | `xbased-1.4.10-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
+| **Linux** (ARM64), experimental | `xbased-1.4.10-aarch64.AppImage` | The same as on x86-64, for ARM computers. |
+| **Mac** (Apple Silicon), experimental | `xbased-1.4.10-macos-arm64.zip` | Unzip it and move `xbased.app` to Applications. It needs macOS 13 or newer, and the [Mac guide](docs/MAC.md) shows how to open it the first time. |
+| **Android** (ARM64), experimental | `xbased-1.4.10-android-arm64.apk` | Open it on the phone or tablet to install it. It needs Android 10 or newer, and the [Android guide](docs/ANDROID.md) has the steps. On Snapdragon phones the Turnip driver is highly recommended, since with Qualcomm's own many games draw wrong. |
+| **Xbox** Series X\|S (Developer Mode) | `xbased-1.4.10-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
 
 You can get them all from **[Releases](https://github.com/crazyriddler/xbased/releases/latest)**.
 
@@ -178,8 +179,8 @@ console in Developer Mode and a USB drive for your games.
   that's a multiple of 60 Hz (Settings › Video › Full screen refresh), so
   every frame stays on screen for the same time.
 - Overscan and crop hide a game's borders all round, or each edge on its
-  own, for all games or for one. What's cut stays cut, also beside a 4:3
-  picture.
+  own, for all games or for one, and the rest of the picture grows to fill
+  the screen in the shape you chose.
 - You can quit from the gamepad, and it asks you to confirm first.
 - When a new release comes out, xbased offers it as it starts and installs it
   by itself. You can turn the check off in Settings › Interface.
@@ -189,6 +190,7 @@ console in Developer Mode and a USB drive for your games.
 
 ### Your library
 - Box art downloads by itself, and the discs' own title icons show up too.
+- Games show their full names, even when the disc holds only a short one.
 - Big libraries with hundreds of games across many folders and drives load in
   the background. A counter shows how many have come in, you can play them
   as they appear, and the next time the list is back at once.
@@ -206,20 +208,24 @@ console in Developer Mode and a USB drive for your games.
 - Each game has its own page where you can play, load a state, change its
   settings, patches and controls, rename it, pick your own cover, hide it or
   make a **desktop shortcut** that starts it straight away. That's handy for
-  Steam and other front ends.
+  Steam and other front ends, and there are
+  [pictures for your Steam library](docs/media/steam) too.
 - It plays ISO, XISO, **CHD** images (made with `chdman createdvd` or
   `createcd`) and **CCI** images, the compressed ones Cerbios plays, split
   ones (`.1.cci`, `.2.cci`...) too.
 - A folder with a game's `default.xbe` and its files plays like the disc and
   shows up in the library like an image.
-- With a PC drive that can read Xbox discs (the ones [GDOX](https://gdox.korze.org)
+- Games can load from a folder shared by another computer on your network. In
+  Add games choose Network folder and type its address, `\\PC\folder` on
+  Windows and the Xbox and `smb://PC/folder` on Linux, Mac and Android.
+- With a PC drive that can read Xbox discs (the ones [GDOX](https://signalspike.games/tools/gdox/)
   supports) your original disc shows up first in Games. You can play it from
   the drive or copy it to your games folder as an XISO, checked once it's
   written. It's experimental and it isn't in the Xbox version.
 - The memory manager shows your games' saves with their icons, and lets you
   export, import and delete them.
-- It can bring in your saves from xemu and sign them again so the games accept
-  them (Memory, Y).
+- It can bring in your saves from xemu or from an Xbox so that the games
+  accept them (Memory, Y).
 - Many games play from start to finish, and the compatibility list on the
   website shows how each one runs.
 
@@ -256,7 +262,8 @@ console in Developer Mode and a USB drive for your games.
 - Each game can have its own patches for 60 or 120 fps, widescreen, fixes and
   cheats, and you turn each one on or off. More than 160 widescreen, 60 fps
   and 480p patches come built in, along with a widescreen database for 90
-  games that finds its patterns in your disc's executable.
+  games that finds its patterns in your disc's executable. A game's videos keep
+  their own shape while a widescreen patch is on.
 - The Xbox scene's cheat files (.etm and .xbtf) for 500 games come with
   xbased, and their options show up in each game's Mods & patches. You can
   add your own to `cheats/<TITLE ID>/`.
@@ -285,10 +292,12 @@ console in Developer Mode and a USB drive for your games.
   settings and controls, restart the game or go back to the dashboard.
   A game started from a shortcut or a front end goes back to the dashboard
   as well.
-- F5 saves a quick state and F8 loads it. Tab is fast forward, F2 pauses,
-  F12 takes a screenshot and F11 switches full screen. You can change all of
-  them, with Ctrl, Alt or Shift too, and set them on the controller as Guide
-  or Back plus a button, the touchpad or Share.
+- F5 saves a quick state and F8 loads it. Tab is fast forward (four times the
+  speed, or from 2x to 10x if you change it in Settings › Shortcuts, in videos
+  and loading screens too), F2 pauses, F12 takes a screenshot and F11 switches
+  full screen. You can change all of them, with Ctrl, Alt or Shift too, and
+  set them on the controller as Guide or Back plus a button, the touchpad or
+  Share.
 
 </td>
 <td valign="top">
@@ -328,12 +337,14 @@ console in Developer Mode and a USB drive for your games.
 - Sega's Chihiro arcade board is built on the Xbox, and xbased plays its
   games. The House of the Dead III, Crazy Taxi High Roller, Virtua Cop 3,
   OutRun 2, OutRun 2 Special Tours, Ollie King, Wangan Midnight Maximum
-  Tune, Maximum Tune 2 and Ghost Squad all play.
+  Tune, Maximum Tune 2, Ghost Squad and Gundam Battle Operating Simulator
+  all play.
 - A GD-ROM dump (cue, gdi or CHD) plays with the game's MAME zip beside
   it, and an extracted game folder plays as it is.
 - They run on free play and Back puts in a coin. Test and Service are in
   the game menu.
-- Maximum Tune's cards are saved as files, and savestates work too.
+- The cards of Maximum Tune and Gundam are saved as files, and savestates
+  work too. The card goes in and out from the game menu.
 
 </td>
 <td valign="top">
@@ -433,10 +444,10 @@ covers installing it, the touch controls and its own settings.
 
 | Xbox | Key | Xbox | Key |
 |---|---|---|---|
-| A / B / X / Y | Space / Left Shift / Q / E | Left stick | W A S D |
-| Black / White | C / Z | Right stick | I J K L |
-| Left / right trigger | 1 / 3 | D-pad | Arrow keys |
-| Start / Back | Enter / Backspace | Stick clicks | F / H |
+| A / B / X / Y | K / L / J / I | Left stick | W A S D |
+| Black / White | E / Q | Right stick | T F G H |
+| Left / right trigger | U / O | D-pad | Arrow keys |
+| Start / Back | Enter / Backspace | Stick clicks | Left Shift / Space |
 
 F1 opens the menu, F5 saves a quick state and F8 loads it (Shift for slot 2).
 Holding Tab fast forwards, F2 pauses, F12 takes a screenshot and F11 switches
@@ -474,8 +485,8 @@ as a game. Only the Xbox dashboard's files go there.
 
 ## Building from source
 
-xbased builds with clang and CMake on Windows (MSYS2 CLANG64), on Linux (x86-64
-and ARM64) and on macOS, and for Android with the NDK.
+xbased builds with clang and CMake on Windows (MSYS2, x64 and ARM64), on Linux
+(x86-64 and ARM64) and on macOS, and for Android with the NDK.
 `tools/fetch_deps.sh` fetches its third-party sources at pinned versions.
 [BUILDING.md](BUILDING.md) has the steps, the packages and the options.
 
@@ -487,6 +498,8 @@ and ARM64) and on macOS, and for Android with the NDK.
   for serving as its base and reference.
 - Box art comes from the [libretro-thumbnails](https://github.com/libretro-thumbnails)
   project. The interface font is Play (SIL Open Font License).
+- The games' full names come from
+  [MobCat's list of title IDs](https://github.com/MobCat/MobCats-original-xbox-game-list).
 - [librashader](https://github.com/SnowflakePowered/librashader) (MPL-2.0)
   runs the shader presets, which come from libretro's
   [slang-shaders](https://github.com/libretro/slang-shaders). CRT Guest
@@ -495,7 +508,7 @@ and ARM64) and on macOS, and for Android with the NDK.
   and DOLLS, and the CRT beam simulator by Mark Rejhon of
   [Blur Busters](https://blurbusters.com) and Timothy Lottes (MIT). Each one's
   terms are in [shaders/README.md](shaders/README.md).
-- Discs in a PC drive are read with [GDOX](https://gdox.korze.org)'s drive
+- Discs in a PC drive are read with [GDOX](https://signalspike.games/tools/gdox/)'s drive
   code (CC0).
 - SDL3, Zydis, libslirp, libchdr, xxHash, volk, Vulkan Memory Allocator, glslang,
   SPIRV-Reflect and the other components are listed in [LICENSE](LICENSE).
@@ -538,6 +551,10 @@ here thanks to them.
 - **[sharkusk](https://github.com/sharkusk)** (Marcus Kellerman), who wrote the
   recompiler for ARM64 that runs the audio chip's DSP programs on the Android,
   Mac and Linux ARM64 versions.
+- **[donwayo](https://github.com/donwayo)**, who made the original Xbox's
+  controllers work on the Mac and found what slowed some games to a crawl there
+  (pull requests [#909](https://github.com/crazyriddler/xbased/pull/909) and
+  [#914](https://github.com/crazyriddler/xbased/pull/914)).
 - **[P1Login](https://github.com/P1Login)**, for testing on AMD hardware, for
   the logs and workarounds shared with other users, and for the help across
   many issues.
@@ -554,6 +571,20 @@ here thanks to them.
   users in their threads.
 - Everyone who reports issues, tests games and shares saves and logs. That's
   how the games on the list got fixed.
+
+## Code signing policy
+
+The Windows versions up to 1.4.10 aren't signed. I've applied to get the next
+ones signed. Free code signing provided by [SignPath.io](https://about.signpath.io),
+certificate by [SignPath Foundation](https://signpath.org).
+
+I'm the only maintainer ([crazyriddler](https://github.com/crazyriddler)), so
+I'm the committer, the reviewer and the approver of every release. The Windows
+files are built from this repository by
+[GitHub Actions](.github/workflows/packages.yml).
+
+The [privacy policy](https://xbased-emu.com/privacy#xbased) says when xbased
+goes online.
 
 ## License
 

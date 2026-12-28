@@ -62,7 +62,9 @@ void dash_pad_hint(bool pad);
  * the drive's (Game settings say so, greyed). */
 void dash_set_real_drive(bool on);
 bool dash_real_drive(void);
-int dash_ingame(SDL_Window *win, const char *key, const char *title, int *slot,
+/* The menu over a game: key its "%08X.%u", title the name shown for it and
+ * disc_name the one its disc gives itself (library.h). */
+int dash_ingame(SDL_Window *win, const char *key, const char *title, const char *disc_name, int *slot,
                 void (*live)(const struct Config *global, const struct Config *game));
 #ifdef XBASED_UWP
 /* The settings saved behind (the Xbox writes them on a thread) all written:

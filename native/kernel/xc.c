@@ -9,6 +9,7 @@
  */
 #include "native/kernel/disc_key.h"
 #include "native/kernel/kernel.h"
+#include "native/kernel/save_sig.h"
 #include "native/kernel/xc_crypto.h"
 
 #include <stdlib.h>
@@ -39,7 +40,7 @@ static uint64_t XcSHAUpdate(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     NcSha1 s;
     memcpy(&s, host(k, a[0]), sizeof(s));
-    nc_sha1_update(&s, host(k, a[1]), a[2]);
+    nc_save_sig_update(a[0], &s, host(k, a[1]), a[2]);
     memcpy(host(k, a[0]), &s, sizeof(s));
     return 0;
 }
@@ -49,7 +50,7 @@ static uint64_t XcSHAFinal(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     NcSha1 s;
     memcpy(&s, host(k, a[0]), sizeof(s));
-    nc_sha1_final(&s, host(k, a[1]));
+    nc_save_sig_final(a[0], &s, host(k, a[1]));
     memcpy(host(k, a[0]), &s, sizeof(s));
     return 0;
 }
@@ -57,8 +58,8 @@ static uint64_t XcSHAFinal(NcKernel *k, NcFrame *f, const uint32_t *a)
 /* XcHMAC(pbKey, dwKeyLength, pbInput, dwInputLength, pbInput2, dwInputLength2, pbDigest) */
 static uint64_t XcHMAC(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    nc_hmac_sha1(host(k, a[0]), a[1], a[2] ? host(k, a[2]) : NULL, a[2] ? a[3] : 0, a[4] ? host(k, a[4]) : NULL,
-                 a[4] ? a[5] : 0, host(k, a[6]));
+    nc_save_sig_hmac(host(k, a[0]), a[1], a[2] ? host(k, a[2]) : NULL, a[2] ? a[3] : 0, a[4] ? host(k, a[4]) : NULL,
+                     a[4] ? a[5] : 0, host(k, a[6]));
     return 0;
 }
 

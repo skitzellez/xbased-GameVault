@@ -26,6 +26,7 @@
 #include <unistd.h>
 #ifdef __ANDROID__
 #include "native/compat/android/android_app.h"
+#include "native/core/nc.h"
 #include <dirent.h>
 #endif
 #ifdef __APPLE__
@@ -33,6 +34,8 @@
 #endif
 #define SEP '/'
 #endif
+
+#include "native/app/share_sdl.h"
 
 #define MAX_PLACES 64
 #define PATH_MAX_B 1024
@@ -84,6 +87,8 @@ static struct {
     Listing ready;
     int ready_gen;                  /* -1: nothing ready */
     bool snap;                      /* the selection brought into view once (a folder read) */
+    char user[128];                 /* a network folder's user, its password asked for next */
+    char asked[128];            /* the computer the last user and password were given to */
 } B = {.ready_gen = -1};
 
 /* ------------------------------------------------------------ paths */
@@ -150,6 +155,10 @@ static void parent(const char *p, char *out, size_t cap)
 #ifdef _WIN32
     if (out[0] == '\\' && out[1] == '\\' && !strchr(out + 2, '\\')) {
         out[0] = 0;     /* \\server: no folder to show */
+    }
+#elif defined(NC_HAVE_SMB)
+    if (nc_share_path(p) && !nc_share_tidy(out, out, cap)) {
+        out[0] = 0;     /* smb://server */
     }
 #endif
 }
@@ -576,14 +585,22 @@ static void mount_space(const char *path, const char *fs, char *sub, size_t cap)
  * (/storage/<id>), with the access to all files (android/: XbasedSetup).
  * The cards are Android's to tell: most phones don't let /storage be
  * listed. Without the access to all files, a card's own folder for
- * xbased (Android/data/...), what's copied there. */
+ * xbased (Android/data/...), what's copied there. Then any other mount of
+ * a disk's file system this process can read (a maker's own place for USB
+ * drives). What Android told goes to the log when it changes (#851). */
 static void drives(void)
 {
     char sub[160];
     mount_space("/storage/emulated/0", NULL, sub, sizeof(sub));
     place_add("/storage/emulated/0", T(S_BR_PHONE), sub, PK_DISK, 2);
-    static char vols[4096];     /* "<its folder>\t<its name>\t<xbased's folder on it>\n" each */
+    /* "<its folder>\t<its name>\t<xbased's folder on it>\t<what Android told>\n" each */
+    static char vols[4096], was[4096] = "?";
     nc_android_string("xbasedVolumes", vols, sizeof(vols));
+    const bool log = strcmp(vols, was) != 0;
+    snprintf(was, sizeof(was), "%s", vols);
+    if (log && !vols[0]) {
+        nc_log("xbased-app", "storage: no SD card or USB drive told by Android");
+    }
     for (char *l = vols, *next; *l; l = next) {
         next = strchr(l, '\n');
         next = next ? (*next = 0, next + 1) : l + strlen(l);
@@ -595,10 +612,18 @@ static void drives(void)
         if (own) {
             *own++ = 0;
         }
+        char *told = own ? strchr(own, '\t') : NULL;
+        if (told) {
+            *told++ = 0;
+        }
         const char *at = access(l, R_OK | X_OK) == 0 ? l : own && own[0] && access(own, R_OK | X_OK) == 0 ? own : NULL;
         if (at) {
             mount_space(at, NULL, sub, sizeof(sub));
             place_add(at, name, sub, PK_REMOVABLE, 2);
+        }
+        if (log) {
+            nc_log("xbased-app", "storage: %s at %s%s%s", name, l[0] ? l : "no folder", told ? told : "",
+                   at ? "" : ": can't be read");
         }
     }
     DIR *d = opendir("/storage");
@@ -617,6 +642,40 @@ static void drives(void)
     }
     if (d) {
         closedir(d);
+    }
+    static const char *const k_disk[] = {"vfat", "exfat", "sdfat", "texfat", "ntfs", "ntfs3", "tntfs", "ufsd", "fuseblk"};
+    FILE *f = fopen("/proc/self/mounts", "r");
+    char line[2048];
+    while (f && fgets(line, sizeof(line), f)) {
+        char dev[512], mnt[1024], fs[64];
+        if (sscanf(line, "%511s %1023s %63s", dev, mnt, fs) != 3 ||
+            (strncmp(mnt, "/mnt/", 5) && strncmp(mnt, "/storage/", 9))) {
+            continue;
+        }
+        bool disk = false;
+        for (size_t i = 0; i < sizeof(k_disk) / sizeof(k_disk[0]); i++) {
+            disk |= !strcmp(fs, k_disk[i]);
+        }
+        if (!disk) {
+            continue;
+        }
+        unescape(mnt);
+        const bool open = access(mnt, R_OK | X_OK) == 0;
+        if (log) {
+            nc_log("xbased-app", "storage: a %s mount at %s%s", fs, mnt, open ? "" : ": can't be read");
+        }
+        bool have = !open;
+        for (int i = 0; i < B.nplaces && !have; i++) {
+            /* (the same drive at /storage/<id> and at /mnt/media_rw/<id>) */
+            have = !strcmp(base_name(B.places[i].path), base_name(mnt));
+        }
+        if (!have) {
+            mount_space(mnt, NULL, sub, sizeof(sub));
+            place_add(mnt, base_name(mnt), sub, PK_REMOVABLE, 2);
+        }
+    }
+    if (f) {
+        fclose(f);
     }
 }
 #elif defined(__APPLE__)
@@ -713,13 +772,32 @@ static void drives(void)
 #endif
 #endif
 
+/* The place of a network folder: its path typed here (scr_browse), so a
+ * gamepad does, and where the system has no picker of its own for one (the
+ * Xbox, a phone). Windows opens it as any other; elsewhere it is for games
+ * alone (net/share.h). */
+#if defined(_WIN32) || defined(NC_HAVE_SMB)
+#define NET_FOLDER "::network"
+#define NET_USER "::user"
+#define NET_PASS "::password"
+#ifdef _WIN32
+#define NET_START "\\\\"
+#define NET_SAMPLE "\\\\PC\\Xbox"
+#else
+#define NET_START NC_SHARE_SCHEME
+#define NET_SAMPLE NC_SHARE_SCHEME "PC/Xbox"
+#endif
+#endif
+
 static void places_load(void)
 {
     B.nplaces = 0;
     const char *v[16];
     const int nd = cfg_all(&D.global, "gamedir", v, 16);
     for (int i = 0; i < nd; i++) {
-        place_add(v[i], NULL, v[i], PK_LIBRARY, 0);
+        if (B.games || !nc_share_path(v[i])) {
+            place_add(v[i], NULL, v[i], PK_LIBRARY, 0);
+        }
     }
 #if defined(XBASED_UWP) || defined(__ANDROID__)
     /* the Xbox: its drives alone (the USB drive's games), no user's folders
@@ -732,9 +810,17 @@ static void places_load(void)
     user_folder(SDL_FOLDER_DOCUMENTS, S_BR_DOCUMENTS, PK_FOLDER);
     user_folder(SDL_FOLDER_DOWNLOADS, S_BR_DOWNLOADS, PK_FOLDER);
     drives();
-    /* the system's own picker: a network path (\\server\share) the places
-     * don't list, typed or browsed there (#211) */
+    /* the system's own picker: what the places don't list, typed or browsed
+     * there (#211) */
     place_add("::system", T(S_BR_SYSTEM), T(S_BR_SYSTEM_SUB), PK_SYSTEM, 3);
+#endif
+#ifdef NET_FOLDER
+#ifndef _WIN32
+    if (B.games)
+#endif
+    {
+        place_add(NET_FOLDER, T(S_BR_NET_FOLDER), NET_SAMPLE, PK_NETWORK, 3);
+    }
 #endif
 }
 
@@ -1088,6 +1174,10 @@ static void open_dir(const char *path, const char *reselect)
     cfg_set(&D.global, "ui.browse", B.cwd);
 }
 
+#ifdef NET_FOLDER
+static void net_ask(void);
+#endif
+
 static void poll_ready(void)
 {
     if (!B.mu || !B.loading) {
@@ -1122,6 +1212,12 @@ static void poll_ready(void)
             B.reselect[0] = 0;
         }
         B.snap = true;
+#ifdef NET_FOLDER
+        if (B.cur.failed && !strncmp(B.cwd, NET_START, sizeof(NET_START) - 1)) {
+            cfg_set(&D.global, "ui.browse", "");    /* (the next visit starts at the places) */
+        }
+        net_ask();
+#endif
     }
 }
 
@@ -1146,7 +1242,15 @@ static void start(const char *title, const char *exts, bool games, SDL_DialogFil
     places_load();
     /* where it was last, when that's still there */
     const char *last = cfg_get(&D.global, "ui.browse");
-    if (last && last[0] && is_dir(last)) {
+    if (last && last[0] && (nc_share_path(last) ? games : is_dir(last))) {      /* (a network folder: read, not waited for) */
+        size_t most = 0;
+        for (int i = 0; i < B.nplaces; i++) {
+            const size_t n = strlen(B.places[i].path);
+            if (n > most && inside(last, B.places[i].path)) {
+                B.psel = i;     /* the place that holds it, the closest */
+                most = n;
+            }
+        }
         open_dir(last, NULL);
     } else {
         open_dir("", NULL);
@@ -1340,6 +1444,153 @@ static void choose_dir(const char *path)
     }
 }
 
+#ifdef NET_FOLDER
+/* a field typed into over the screen: a network folder's path, then, where
+ * its computer asks who, a user and a password */
+static bool net_typing(void)
+{
+    return D.edit_key && (!strcmp(D.edit_key, NET_FOLDER) || !strcmp(D.edit_key, NET_USER) ||
+                          !strcmp(D.edit_key, NET_PASS));
+}
+
+#define NET_PW 640.0f       /* the field's panel without the on-screen keyboard */
+#define NET_PH 150.0f
+#define NET_PY 96.0f
+
+static void net_edit(const char *key, const char *text)
+{
+    /* (the panel is over where a phone's keyboard comes up: the system moves
+     * the picture up by what it covers of it, nothing) */
+    const float s = ui_scale();
+    const SDL_Rect r = {ui_ox() + (int)((ui_w() - NET_PW) / 2 * s), (int)(NET_PY * s), (int)(NET_PW * s),
+                        (int)(NET_PH * s)};
+    dash_edit_begin_login(key, text, !strcmp(key, NET_PASS), &r);
+}
+
+/* the path typed starts at a computer already in the library, if any */
+static void net_folder_edit(void)
+{
+    const char *v[16];
+    char at[PATH_MAX_B] = NET_START;
+    const size_t k = sizeof(NET_START) - 1;
+    const int n = cfg_all(&D.global, "gamedir", v, 16);
+    for (int i = 0; i < n; i++) {
+        const char *e = !strncmp(v[i], NET_START, k) ? strchr(v[i] + k, SEP) : NULL;
+        if (e) {
+            snprintf(at, sizeof(at), "%.*s", (int)(e + 1 - v[i]), v[i]);
+        }
+    }
+    net_edit(NET_FOLDER, at);
+}
+
+/* the folder open can't be: its computer asks who */
+static void net_ask(void)
+{
+#ifdef NC_HAVE_SMB
+    char server[128];
+    if (B.cur.failed && nc_share_state(B.cwd) == NC_SHARE_LOGIN && !net_typing() &&
+        nc_share_server(B.cwd, server, sizeof(server))) {
+        if (!strcmp(server, B.asked)) {
+            char no[300];
+            snprintf(no, sizeof(no), T(S_BR_NET_WRONG), server);
+            dash_toast(no);         /* (what was typed for it isn't right) */
+        }
+        net_edit(NET_USER, B.user);
+    }
+#endif
+}
+
+/* what was typed: taken, or left */
+static void net_typed(bool taken)
+{
+    char p[PATH_MAX_B];
+    snprintf(p, sizeof(p), "%s", D.edit_tmp);
+    const char *key = D.edit_key;
+    dash_edit_end();
+    if (!strcmp(key, NET_FOLDER)) {
+#ifdef NC_HAVE_SMB
+        char at[PATH_MAX_B];
+        if (taken && nc_share_tidy(p, at, sizeof(at))) {
+            open_dir(at, NULL);
+        }
+#else
+        tidy(p);
+        const char *share = !strncmp(p, "\\\\", 2) ? strchr(p + 2, '\\') : NULL;
+        if (taken && share && share[1]) {
+            open_dir(p, NULL);
+        }
+#endif
+        return;
+    }
+#ifdef NC_HAVE_SMB
+    char server[128];
+    if (!nc_share_server(B.cwd, server, sizeof(server))) {
+        return;
+    }
+    if (!taken || (!strcmp(key, NET_USER) && !p[0])) {
+        nc_share_login(server, "", "");     /* (a guest again) */
+        cfg_set(&D.global, "ui.browse", "");
+        open_dir("", NULL);
+    } else if (!strcmp(key, NET_USER)) {
+        snprintf(B.user, sizeof(B.user), "%s", p);
+        net_edit(NET_PASS, "");
+    } else {
+        nc_share_login(server, B.user, p);
+        snprintf(B.asked, sizeof(B.asked), "%s", server);
+        snprintf(p, sizeof(p), "%s", B.cwd);
+        open_dir(p, NULL);
+    }
+#endif
+}
+
+/* the field over the screen, with the on-screen keyboard when a gamepad
+ * opened it; the hints are its own */
+static void net_panel(In *osk, bool started)
+{
+    if (started) {
+        /* (the press that chose the place isn't a key's) */
+        memset(osk, 0, sizeof(*osk));
+        osk->mx = osk->my = -1;
+        osk->pad = D.in.pad;
+    }
+    char label[200], server[128] = "";
+#ifdef NC_HAVE_SMB
+    nc_share_server(B.cwd, server, sizeof(server));
+#endif
+    if (!strcmp(D.edit_key, NET_FOLDER)) {
+        snprintf(label, sizeof(label), "%s", T(S_BR_NET_FOLDER));
+    } else {
+        snprintf(label, sizeof(label), T(strcmp(D.edit_key, NET_PASS) ? S_BR_NET_USER : S_BR_NET_PASS), server);
+    }
+    bool done, left = false;
+    if (D.edit_osk) {
+        done = dash_text_panel(osk, label);
+    } else {
+        const float px = (ui_w() - NET_PW) / 2;
+        ui_rect(0, 0, ui_w(), ui_h(), ui_alpha(UI_BLACK, 0.55f));
+        ui_round(px, NET_PY, NET_PW, NET_PH, 14, (UiColor){0x08, 0x16, 0x05, 0xFF});
+        ui_round_outline(px, NET_PY, NET_PW, NET_PH, 14, 1.5f, ui_alpha(UI_GREEN, 0.6f));
+        ui_text_fit(px + 30, NET_PY + 24, label, 22, UI_FONT_BOLD, UI_GREEN_HI, UI_ALIGN_LEFT, NET_PW - 60);
+        ui_round(px + 30, NET_PY + 68, NET_PW - 60, 52, 8, (UiColor){0x04, 0x0C, 0x02, 0xFF});
+        dash_edit_draw(px + 44, NET_PW - 88, NET_PY + 80, 24, false);
+        const bool out = osk->mx < px || osk->mx >= px + NET_PW || osk->my < NET_PY || osk->my >= NET_PY + NET_PH;
+        done = osk->key == SDLK_RETURN || osk->key == SDLK_KP_ENTER;
+        left = !done && (osk->back || (osk->click && out));
+    }
+#ifdef _WIN32
+    for (char *c = D.edit_tmp; *c && !strcmp(D.edit_key, NET_FOLDER); c++) {
+        *c = *c == '/' ? '\\' : *c;     /* (the keyboard's one slash) */
+    }
+#endif
+    if (done || left) {
+        net_typed(done);
+        return;
+    }
+    D.in = *osk;    /* the hints' glyphs: the input's own */
+    dash_text_hints(osk);
+}
+#endif
+
 static void choose_file(const char *path)
 {
     if (B.games) {
@@ -1362,6 +1613,14 @@ void scr_browse(void)
     sys_poll();
     draw_header(B.title, B.cwd[0] ? B.cwd : T(S_BR_PLACES));
     const bool asked = D.ask != NULL;
+#ifdef NET_FOLDER
+    const bool typing = net_typing();
+    In osk = D.in;
+    if (typing) {
+        dash_text_take(&osk);
+        dash_edit_keys();       /* (a keyboard's typing) */
+    }
+#endif
     In in = D.in;
     if (asked) {
         memset(&in, 0, sizeof(in));
@@ -1373,7 +1632,7 @@ void scr_browse(void)
     const float prow = 58, frow = 54;
 
     /* the bar over the folder: its name, and adding it */
-    const bool can_add_dir = (B.games || B.pick_dir) && B.cwd[0];
+    const bool can_add_dir = (B.games || B.pick_dir) && B.cwd[0] && !B.cur.failed;
     const bool dir_in = B.games && can_add_dir && in_library(B.cwd, true);
     const char *add_this = B.pick_dir ? T(S_BR_USE_THIS) : T(S_BR_ADD_THIS);
     float bx = 0, bw = 0;
@@ -1384,12 +1643,13 @@ void scr_browse(void)
             ui_text(fx + fw, 140, T(S_BR_IN_LIBRARY), 22, UI_FONT_REGULAR, UI_GREEN, UI_ALIGN_RIGHT);
         } else if (can_add_dir) {
             const char *t = add_this;
-            bw = ui_text_width(t, 22, UI_FONT_BOLD) + 74;
+            const float gw = button_glyph_width(2, 30);
+            bw = ui_text_width(t, 22, UI_FONT_BOLD) + gw + 44;
             bx = fx + fw - bw;
             const bool over = in.mx >= bx && in.mx < bx + bw && in.my >= 128 && in.my < 172;
             ui_capsule(bx, 128, bw, 44, over, 1);
             draw_button_glyph(bx + 12, 135, 2, 30);
-            ui_capsule_text(bx + bw - 18, 138, t, 22, UI_FONT_BOLD, UI_WHITE, UI_ALIGN_RIGHT, bw - 60);
+            ui_capsule_text(bx + bw - 18, 138, t, 22, UI_FONT_BOLD, UI_WHITE, UI_ALIGN_RIGHT, bw - gw - 30);
             if (over && in.click) {
                 in.click = false;
                 in.x = true;
@@ -1447,6 +1707,10 @@ void scr_browse(void)
                 B.psel = i;
                 if (pl->kind == PK_SYSTEM) {
                     sys_pick();
+#ifdef NET_FOLDER
+                } else if (!strcmp(pl->path, NET_FOLDER)) {
+                    net_folder_edit();
+#endif
                 } else {
                     open_dir(pl->path, NULL);
                 }
@@ -1555,8 +1819,19 @@ void scr_browse(void)
         ui_unclip();
         scroll_bar(fx + fw + 6, top, bottom - top, nrows, fvis, B.fscroll);
         if (!B.loading && nrows == 1) {
-            ui_text(fx + fw / 2, top + (bottom - top) / 2 - 10,
-                    B.cur.failed ? T(S_BR_NO_ACCESS) : T(S_BR_EMPTY), 22, UI_FONT_REGULAR, UI_GREY, UI_ALIGN_CENTER);
+            char why[400];
+            snprintf(why, sizeof(why), "%s", B.cur.failed ? T(S_BR_NO_ACCESS) : T(S_BR_EMPTY));
+#ifdef NC_HAVE_SMB
+            char server[128];
+            if (B.cur.failed && nc_share_server(B.cwd, server, sizeof(server))) {
+                const NcShareState s = nc_share_state(B.cwd);
+                if (s == NC_SHARE_AWAY || s == NC_SHARE_NONE) {
+                    snprintf(why, sizeof(why), T(s == NC_SHARE_AWAY ? S_BR_NET_AWAY : S_BR_NET_NONE), server);
+                }
+            }
+#endif
+            ui_text_fit(fx + fw / 2, top + (bottom - top) / 2 - 10, why, 22, UI_FONT_REGULAR, UI_GREY,
+                        UI_ALIGN_CENTER, fw - 40);
         }
     }
 
@@ -1585,6 +1860,13 @@ void scr_browse(void)
             return;
         }
     }
+
+#ifdef NET_FOLDER
+    if (net_typing()) {
+        net_panel(&osk, !typing);
+        return;
+    }
+#endif
 
     /* the hints: what A does where it is */
     const char *a = T(S_SELECT);

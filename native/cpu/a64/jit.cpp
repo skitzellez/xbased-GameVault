@@ -27,23 +27,29 @@
 #include "native/cpu/rsqrt_p3.h"
 #include "native/cpu/spin.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <dlfcn.h>
 #include <signal.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <sys/sysctl.h>
-#else
+#elif !defined(_WIN32)
 #include <sys/auxv.h>
 #endif
 #include <time.h>
 #include <sys/mman.h>
+#ifndef _WIN32
 #include <sys/uio.h>
+#endif
 #include <errno.h>
 #include <unistd.h>
 #include <pthread.h>
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <string>
 #include <type_traits>
@@ -95,6 +101,7 @@ struct NcCpu {
     std::unordered_map<uint32_t, Block *> bypass;
     std::unordered_map<uint32_t, std::vector<Block *>> pages;
     std::vector<uint64_t> page_bits = std::vector<uint64_t>(1u << 14);
+    std::vector<uint64_t> check_bits = std::vector<uint64_t>(1u << 14); /* ... whose blocks look at their code (code_page) */
     std::unordered_map<uint32_t, std::vector<std::pair<Block *, unsigned>>> incoming;
     std::vector<Block *> by_host;                      /* in code order */
     std::unordered_set<uint32_t> checked;              /* eips made with the window table (grp_checked) */
@@ -139,6 +146,11 @@ static uint8_t *g_membase;
  * the kernel's own read of a byte tells. */
 static bool host_readable(const void *p)
 {
+#if defined(_WIN32)
+    unsigned char c;
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), p, &c, 1, &got) && got == 1;
+#else
 #if defined(__linux__)
     unsigned char c;
     struct iovec l = {&c, 1}, r = {(void *)p, 1};
@@ -162,6 +174,7 @@ static bool host_readable(const void *p)
     unsigned char v;
 #endif
     return mincore((void *)((uintptr_t)p & ~(pg - 1)), pg, &v) == 0;
+#endif
 }
 
 bool guest_readable(uint32_t va, uint32_t n)
@@ -289,7 +302,7 @@ static void jit_runnable()
     }
 }
 #else
-struct JitWritable {};
+struct [[maybe_unused]] JitWritable {};
 
 static void jit_runnable() {}
 #endif
@@ -323,6 +336,7 @@ static void free_all_blocks(NcCpu *cpu)
     cpu->bypass.clear();
     cpu->pages.clear();
     std::fill(cpu->page_bits.begin(), cpu->page_bits.end(), 0);
+    std::fill(cpu->check_bits.begin(), cpu->check_bits.end(), 0);
     cpu->incoming.clear();
 }
 
@@ -345,7 +359,7 @@ static void link_block(NcCpu *cpu, Block *b)
         Exit &e = b->exits[i];
         auto it = cpu->blocks.find(e.target);
         if (it != cpu->blocks.end() && !it->second->dead) {
-            chain(e, it->second->code);
+            chain(e, it->second->entry);
         }
         cpu->incoming[e.target].push_back({b, i});
     }
@@ -354,11 +368,14 @@ static void link_block(NcCpu *cpu, Block *b)
     }
     auto in = cpu->incoming.find(b->eip);
     if (in != cpu->incoming.end()) {
+        size_t live = 0; /* (dead ones' sites go: code that keeps changing would leave more each time) */
         for (auto &site : in->second) {
             if (!site.first->dead) {
-                chain(site.first->exits[site.second], b->code);
+                chain(site.first->exits[site.second], b->entry);
+                in->second[live++] = site;
             }
         }
+        in->second.resize(live);
     }
 }
 
@@ -431,12 +448,7 @@ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass, bool variant = fa
             if (!list.empty() && list.back() == b) {
                 return;
             }
-            const bool fresh = !(cpu->page_bits[p >> 6] & (1ull << (p & 63)));
             list.push_back(b);
-            cpu->page_bits[p >> 6] |= 1ull << (p & 63);
-            if (fresh && cpu->cfg.code_page) {
-                cpu->cfg.code_page(cpu->cfg.opaque, p << 12);
-            }
         };
         for (uint64_t p = eip >> 12; p <= ((dep_end - 1) >> 12) && p <= 0xFFFFFu; p++) {
             on_page((uint32_t)p);
@@ -452,7 +464,7 @@ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass, bool variant = fa
             cpu->bypass[eip] = b;
         } else {
             cpu->blocks[eip] = b;
-            l1_set(cpu, eip, b->code);
+            l1_set(cpu, eip, b->entry);
         }
     }
     link_block(cpu, b);
@@ -473,10 +485,10 @@ static uint32_t *code_for(NcCpu *cpu, uint32_t eip)
     }
     auto it = cpu->blocks.find(eip);
     if (it != cpu->blocks.end()) {
-        l1_set(cpu, eip, it->second->code);
-        return it->second->code;
+        l1_set(cpu, eip, it->second->entry);
+        return it->second->entry;
     }
-    return translate(cpu, eip, false)->code;
+    return translate(cpu, eip, false)->entry;
 }
 
 /* Where the frame goes next: its EIP's translation, or the bypass one. */
@@ -486,7 +498,7 @@ static uint32_t *next_for(NcCpu *cpu, NcFrame *f)
     if (f->hook_bypass && f->hook_bypass == eip) {
         f->hook_bypass = 0;
         auto it = cpu->bypass.find(eip);
-        return it != cpu->bypass.end() ? it->second->code : translate(cpu, eip, true)->code;
+        return it != cpu->bypass.end() ? it->second->entry : translate(cpu, eip, true)->entry;
     }
     return code_for(cpu, eip);
 }
@@ -596,6 +608,22 @@ extern "C" void nc_a64_lookup(NcFrame *frame)
         js->next_code = (uint64_t)(uintptr_t)next_for(cpu, f);
         return;
     }
+    if (js->exit_info == EXIT_STALE || js->exit_info == EXIT_STALE_BYPASS) {
+        /* the block's guest code isn't what it was made from: made again */
+        const bool bypass = js->exit_info == EXIT_STALE_BYPASS;
+        js->exit_info = EXIT_NONE;
+        const uint32_t eip = (uint32_t)f->rip;
+        auto &made = bypass ? cpu->bypass : cpu->blocks;
+        auto it = made.find(eip);
+        for (Block *b = it != made.end() ? it->second : nullptr; b; b = b->next_variant) {
+            kill_block(cpu, b);
+        }
+        if (bypass) {
+            f->hook_bypass = eip;
+        }
+        js->next_code = (uint64_t)(uintptr_t)next_for(cpu, f);
+        return;
+    }
     if (js->exit_info == EXIT_REFCW_BYPASS) {
         /* the hook skipped once, in code made for another precision: made
          * again (the eip's own block is the hook's, which would fire again) */
@@ -633,7 +661,7 @@ extern "C" void nc_a64_lookup(NcFrame *frame)
                 /* everything went: it is the eip's block now */
                 nv->variant = false;
                 cpu->blocks[eip] = nv;
-                l1_set(cpu, eip, nv->code);
+                l1_set(cpu, eip, nv->entry);
             } else if (last->pc_fail) {
                 repatch(last->pc_fail, nv->code);
                 last->next_variant = nv;
@@ -890,14 +918,15 @@ static const InsnMap *insn_at(const Block *b, uintptr_t pc)
 /* A sampling profile of the vCPU thread (nc_cpu_prof_start; XBASED_A64_PROF
  * = <start s>,<seconds> in builds with NC_CPU_DIAG): a timer thread signals
  * it at about 4 kHz, the handler keeps the host PC and whether the guest was
- * idle or in a system op; the vCPU thread itself sorts the samples out (its
- * blocks are its own) at its next C entry after the window. */
+ * idle or in a system op (Windows, without signals: the timer thread stops it
+ * and looks); the vCPU thread itself sorts the samples out (its blocks are
+ * its own) at its next C entry after the window. */
 extern "C" volatile int g_nc_idle_waiting;
 extern "C" volatile int g_nc_in_sysop;
 
 #if defined(__APPLE__)
 #define PROF_SIG SIGUSR2    /* (no real-time signals on Darwin) */
-#else
+#elif !defined(_WIN32)
 #define PROF_SIG (SIGRTMIN + 3)
 #endif
 #define PROF_MAX (1u << 20)
@@ -927,18 +956,40 @@ static pthread_t g_prof_thread;
 static bool g_prof_joinable;
 static volatile int g_prof_stop;
 
-static void prof_signal(int sig, siginfo_t *si, void *uc)
+static void prof_sample(uintptr_t pc)
 {
-    (void)sig;
-    (void)si;
     const uint32_t n = g_prof_n;
     if (g_prof_phase != 1 || n >= PROF_MAX) {
         return;
     }
-    g_prof_pc[n] = (uintptr_t)nc_a64_mc(uc)->pc;
+    g_prof_pc[n] = pc;
     g_prof_state[n] = (uint8_t)((g_nc_idle_waiting ? PROF_IDLE : 0) | (g_nc_in_sysop ? PROF_SYSOP : 0));
     g_prof_n = n + 1;
 }
+
+#ifdef _WIN32
+static void prof_look(pthread_t t)
+{
+    const HANDLE th = (HANDLE)pthread_gethandle(t);
+    if (SuspendThread(th) == (DWORD)-1) {
+        return;
+    }
+    CONTEXT c;
+    memset(&c, 0, sizeof(c));
+    c.ContextFlags = CONTEXT_CONTROL;
+    if (GetThreadContext(th, &c)) {
+        prof_sample((uintptr_t)c.Pc);
+    }
+    ResumeThread(th);
+}
+#else
+static void prof_signal(int sig, siginfo_t *si, void *uc)
+{
+    (void)sig;
+    (void)si;
+    prof_sample((uintptr_t)nc_a64_mc(uc)->pc);
+}
+#endif
 
 struct ProfArgs {
     NcCpu *cpu;
@@ -968,7 +1019,11 @@ static void *prof_thread(void *arg)
     nc_log("xbased-prof", "sampling the vCPU thread for %u s", pa.secs);
     const uint64_t samples = (uint64_t)pa.secs * 4000;
     for (uint64_t i = 0; i < samples && g_prof_n < PROF_MAX && !g_prof_stop; i++) {
+#ifdef _WIN32
+        prof_look(pa.target);
+#else
         pthread_kill(pa.target, PROF_SIG);
+#endif
         const struct timespec gap = {0, 250000};
         nanosleep(&gap, nullptr);
     }
@@ -985,12 +1040,14 @@ static void prof_begin_locked(NcCpu *cpu, unsigned start_s, unsigned secs)
     g_prof_pc = new uintptr_t[PROF_MAX];
     g_prof_exits = new std::unordered_map<uint64_t, unsigned>();
     g_prof_state = new uint8_t[PROF_MAX];
+#ifndef _WIN32
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = prof_signal;
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&sa.sa_mask);
     sigaction(PROF_SIG, &sa, nullptr);
+#endif
     if (pthread_create(&g_prof_thread, nullptr, prof_thread, new ProfArgs {cpu, cpu->thread, start_s, secs}) == 0) {
         g_prof_joinable = true;
     }
@@ -1149,6 +1206,21 @@ extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
     cpu->flagm = feat("hw.optional.arm.FEAT_FlagM");
     cpu->flagm2 = feat("hw.optional.arm.FEAT_FlagM2");
     cpu->frint = feat("hw.optional.arm.FEAT_FRINTTS");
+#elif defined(_WIN32)
+    /* Windows keeps the ID registers in the registry, by their encoding:
+     * ID_AA64ISAR0_EL1's TS (1 FlagM, 2 FlagM2), ID_AA64ISAR1_EL1's FRINTTS.
+     * FEAT_AFP is left alone: it is FPCR bits, and nothing says that Windows
+     * keeps them for a thread through an exception. */
+    const auto id_reg = [](const char *name) {
+        uint64_t v = 0;
+        DWORD n = sizeof(v);
+        return RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", name,
+                            RRF_RT_REG_QWORD, nullptr, &v, &n) == ERROR_SUCCESS ? v : 0;
+    };
+    const unsigned ts = (unsigned)(id_reg("CP 4030") >> 52) & 15;
+    cpu->flagm = ts >= 1;
+    cpu->flagm2 = ts >= 2;
+    cpu->frint = ((id_reg("CP 4031") >> 32) & 15) != 0;
 #else
     const unsigned long hw = getauxval(AT_HWCAP), hw2 = getauxval(AT_HWCAP2);
     cpu->afp = (hw2 & HWCAP2_AFP) != 0;
@@ -1273,7 +1345,11 @@ extern "C" void nc_cpu_destroy(NcCpu *cpu)
     prof_end();     /* (nc_cpu_run's return ended it already; a CPU that never ran has none) */
     free_all_blocks(cpu);
     nc_interp_destroy(cpu->interp);
+#ifdef _WIN32
+    _aligned_free(cpu->js);
+#else
     free(cpu->js);  /* (posix_memalign's; a plain struct) */
+#endif
     /* the code buffer, its table and the predictions' stack go with the
      * run: the next run's are new ones, as a fresh process has them */
     if (cpu->region) {
@@ -1306,6 +1382,42 @@ extern "C" void nc_cpu_destroy(NcCpu *cpu)
     g_prof_stop = 0;
 }
 
+#ifdef _WIN32
+/* While translated code runs SP is in the predictions' stack, and the C
+ * functions it calls run there too. Windows knows a thread's stack by three
+ * words of its TEB, which a fiber's switch changes as this does: a system
+ * library's __chkstk touches every page from the limit down to a big frame,
+ * and an exception's unwinding stops at both ends. */
+class TebStack {
+    uint64_t *base, *limit, *alloc;
+    uint64_t old[3];
+
+public:
+    TebStack(uintptr_t lo, uintptr_t hi)
+    {
+        uint8_t *teb;
+        __asm__("mov %0, x18" : "=r"(teb));
+        base = (uint64_t *)(teb + 0x08);
+        limit = (uint64_t *)(teb + 0x10);
+        alloc = (uint64_t *)(teb + 0x1478);
+        old[0] = *base;
+        old[1] = *limit;
+        old[2] = *alloc;
+        *base = hi;
+        *limit = lo;
+        *alloc = lo;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+    ~TebStack()
+    {
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        *base = old[0];
+        *limit = old[1];
+        *alloc = old[2];
+    }
+};
+#endif
+
 extern "C" void nc_cpu_run(NcCpu *cpu, const NcCpuContext *c)
 {
     jit_runnable();
@@ -1324,7 +1436,13 @@ extern "C" void nc_cpu_run(NcCpu *cpu, const NcCpuContext *c)
     nc_frame_load(f, c);
     js->next_code = (uint64_t)(uintptr_t)next_for(cpu, f);
     sync_out(cpu, js);
-    reinterpret_cast<void (*)(NcFrame *)>(cpu->st.enter)(&js->f);
+    {
+#ifdef _WIN32
+        const TebStack stack((uintptr_t)js->shadow_top & ~(uintptr_t)(SHADOW_BYTES - 1),
+                             ((uintptr_t)js->shadow_top | (SHADOW_BYTES - 1)) + 1);
+#endif
+        reinterpret_cast<void (*)(NcFrame *)>(cpu->st.enter)(&js->f);
+    }
     sync_in(js);
     /* (the profile signals this thread: it ends before the thread does) */
     prof_end();
@@ -1350,6 +1468,7 @@ extern "C" void nc_cpu_invalidate(NcCpu *cpu, uint32_t va, uint32_t len)
             const unsigned bit = (unsigned)__builtin_ctzll(bits);
             bits &= bits - 1;
             cpu->page_bits[w] &= ~(1ull << bit);
+            cpu->check_bits[w] &= ~(1ull << bit);
             auto it = cpu->pages.find((w << 6) | bit);
             if (it == cpu->pages.end()) {
                 continue;
@@ -1367,6 +1486,18 @@ namespace a64jit {
 bool grp_checked(NcCpu *cpu, uint32_t eip)
 {
     return cpu->js->grp_win && (cpu->cfg.grp_check_all || cpu->checked.count(eip));
+}
+
+bool page_checked(NcCpu *cpu, uint32_t p)
+{
+    const uint64_t bit = 1ull << (p & 63);
+    if (!(cpu->page_bits[p >> 6] & bit)) {
+        cpu->page_bits[p >> 6] |= bit;
+        if (cpu->cfg.code_page && cpu->cfg.code_page(cpu->cfg.opaque, p << 12)) {
+            cpu->check_bits[p >> 6] |= bit;
+        }
+    }
+    return (cpu->check_bits[p >> 6] & bit) != 0;
 }
 
 } // namespace a64jit
@@ -1452,7 +1583,7 @@ extern "C" NcFrame *nc_cpu_fault_frame(NcCpu *cpu, void *ucontext)
         f->gregs[i] = (uint32_t)mc->regs[RG + i];
     }
     f->rip = fp->eip;
-    uint64_t nzcv = mc->pstate & 0xF0000000u;
+    uint64_t nzcv = nc_a64_pstate(uc) & 0xF0000000u;
     if (fp->inv) {
         nzcv ^= 1u << 29;
     }

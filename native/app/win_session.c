@@ -32,6 +32,11 @@ bool xs_raise_taken(char *disc, size_t dn, char *opts, size_t on)
     (void)on;
     return false;
 }
+
+bool xs_raise_asked(void)
+{
+    return false;
+}
 #ifndef _WIN32
 void xs_wl_settle(void) {}
 #endif
@@ -101,7 +106,7 @@ bool xs_raise_taken(char *disc, size_t dn, char *opts, size_t on)
     return remove(p) == 0;
 }
 
-static bool raise_asked(void)
+bool xs_raise_asked(void)
 {
     char p[1200];
     path_of(p, sizeof(p), "dash.raise");
@@ -118,7 +123,7 @@ static bool raise_asked(void)
  * gone): the lock tried again while the ask waits, for 1.5 s at most. */
 static bool keep_asking(uint64_t since)
 {
-    if (!raise_asked() || SDL_GetTicks() - since >= 1500) {
+    if (!xs_raise_asked() || SDL_GetTicks() - since >= 1500) {
         return false;
     }
     SDL_Delay(50);
@@ -190,6 +195,20 @@ static long holder_pid(void)
     return pid > 0 ? pid : -1;
 }
 
+/* A process that has ended and isn't gone: a thread of it held in the
+ * system, by a graphics driver as a rule, and its files open with it for as
+ * long, the lock too. Nothing of it runs any more. */
+static bool holder_ended(long pid)
+{
+    HANDLE h = pid > 0 ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid) : NULL;
+    DWORD code = STILL_ACTIVE;
+    const bool ended = h && GetExitCodeProcess(h, &code) && code != STILL_ACTIVE;
+    if (h) {
+        CloseHandle(h);
+    }
+    return ended;
+}
+
 #else
 /* ------------------------------------------------------------ Linux: an
  * open file description lock (fcntl F_OFD_SETLK) on the whole file, which
@@ -244,17 +263,31 @@ static long holder_pid(void)
     const long pid = strtol(v, NULL, 10);
     return pid > 0 ? pid : -1;
 }
+
+/* (a process's files are closed before it can stay behind) */
+static bool holder_ended(long pid)
+{
+    (void)pid;
+    return false;
+}
 #endif
 
 bool xs_claim(const char *disc, const char *const *opts, int nopts)
 {
     Lock h = claim();
     const bool asked = h == LOCK_HELD;
+    char d[8], o[8];
     if (asked) {
-        raise_ask(holder_pid(), disc, opts, nopts);
+        const long pid = holder_pid();
+        raise_ask(pid, disc, opts, nopts);
         const uint64_t t0 = SDL_GetTicks();
         while (h == LOCK_HELD && keep_asking(t0)) {
             h = claim();
+        }
+        if (h == LOCK_HELD && holder_ended(pid)) {
+            nc_log("xbased-app", "the xbased there has ended, the system still holds its process: on without its lock");
+            xs_raise_taken(d, sizeof(d), o, sizeof(o));
+            return true;
         }
         if (h == LOCK_HELD) {
             nc_log("xbased-app", "another xbased of this data folder runs: asked to come to the front%s, this one goes",
@@ -267,7 +300,6 @@ bool xs_claim(const char *disc, const char *const *opts, int nopts)
             nc_log("xbased-app", "the xbased there was going: this one has the data folder");
         }
         claimed(h);
-        char d[8], o[8];
         xs_raise_taken(d, sizeof(d), o, sizeof(o));     /* (an ask left by a session before) */
     }
     return true;

@@ -32,6 +32,7 @@ struct Block {
     bool bypass;                /* the hook at eip skipped (nc_frame_bypass_hook) */
     bool dead;
     std::vector<Op> ops;        /* the last one leaves the block */
+    std::vector<uint8_t> src;   /* its bytes, on a page the core can't watch: looked at each time it runs (same_code) */
     /* the blocks it went on to last (a taken branch's, the fall-through's),
      * good while no block died since (epoch) */
     struct {
@@ -55,6 +56,7 @@ struct NcInterp {
     std::unordered_map<uint32_t, Block *> bypass;
     std::unordered_map<uint32_t, std::vector<Block *>> pages;
     std::vector<uint64_t> page_bits = std::vector<uint64_t>(1u << 14);
+    std::vector<uint64_t> check_bits = std::vector<uint64_t>(1u << 14); /* ... whose blocks look at their code (code_page) */
     std::vector<Block *> graveyard;                     /* dead, freed between blocks */
     std::vector<L1Entry> l1 = std::vector<L1Entry>(L1_SIZE);
     std::vector<Op> build;                              /* the block being decoded */
@@ -328,12 +330,19 @@ static Block *translate(NcInterp *ip, uint32_t eip, bool bypass)
     if (b->page1 < b->page0) {
         b->page1 = b->page0; /* (wrapped at 4 GiB) */
     }
+    bool check = false;
     for (uint32_t p = b->page0; p <= b->page1; p++) {
-        const bool fresh = !(ip->page_bits[p >> 6] & (1ull << (p & 63)));
+        const uint64_t bit = 1ull << (p & 63);
+        if (!(ip->page_bits[p >> 6] & bit) && ip->cfg.code_page && ip->cfg.code_page(ip->cfg.opaque, p << 12)) {
+            ip->check_bits[p >> 6] |= bit;
+        }
         ip->pages[p].push_back(b);
-        ip->page_bits[p >> 6] |= 1ull << (p & 63);
-        if (fresh && ip->cfg.code_page) {
-            ip->cfg.code_page(ip->cfg.opaque, p << 12);
+        ip->page_bits[p >> 6] |= bit;
+        check |= (ip->check_bits[p >> 6] & bit) != 0;
+    }
+    if (check) {
+        for (at = eip; at != end; at++) {
+            b->src.push_back(nc_imem_rd8(at));
         }
     }
     if (bypass) {
@@ -392,6 +401,7 @@ static void kill_block(NcInterp *ip, Block *b, uint32_t page_done)
         if (list.empty()) {
             ip->pages.erase(it);
             ip->page_bits[p >> 6] &= ~(1ull << (p & 63));
+            ip->check_bits[p >> 6] &= ~(1ull << (p & 63));
         }
     }
     if (b->bypass) {
@@ -429,6 +439,25 @@ static void run_ops(NcInterp *ip, NcFrame *f, Block *b, bool single)
     ip->in_guest = false;
 }
 
+/* Whether a block's guest code is still what it was decoded from (src) */
+static bool same_code(NcInterp *ip, const Block *b)
+{
+    const uint32_t n = (uint32_t)b->src.size();
+    bool same = true;
+    uint32_t i = 0;
+    ip->in_guest = true; /* (a fault is the guest's) */
+    for (; same && i + 8 <= n; i += 8) {
+        uint64_t v;
+        memcpy(&v, &b->src[i], 8);
+        same = nc_imem_rd64(b->eip + i) == v;
+    }
+    for (; same && i < n; i++) {
+        same = nc_imem_rd8(b->eip + i) == b->src[i];
+    }
+    ip->in_guest = false;
+    return same;
+}
+
 /* Blocks from f->rip on: one instruction (single), one block, or (poll)
  * block after block until a system op, HLT or *poll at a block's start. */
 static enum NcInterpStatus run(NcInterp *ip, NcFrame *f, bool single, const uint32_t *poll)
@@ -442,6 +471,11 @@ static enum NcInterpStatus run(NcInterp *ip, NcFrame *f, bool single, const uint
     ip->left = false;
     Block *b = next_block(ip, f);
     for (;;) {
+        if (!b->src.empty() && !same_code(ip, b)) {
+            const bool skip = b->bypass;
+            kill_block(ip, b, UINT32_MAX);
+            b = skip ? translate(ip, (uint32_t)f->rip, true) : lookup(ip, (uint32_t)f->rip);
+        }
         run_ops(ip, f, b, single);
         if (!poll || ip->halted || ip->left || __atomic_load_n(poll, __ATOMIC_RELAXED)) {
             break;
@@ -543,6 +577,7 @@ extern "C" void nc_interp_invalidate(NcInterp *ip, uint32_t va, uint32_t len)
             bits &= bits - 1;
             const uint32_t p = (w << 6) | bit;
             ip->page_bits[w] &= ~(1ull << bit);
+            ip->check_bits[w] &= ~(1ull << bit);
             auto it = ip->pages.find(p);
             if (it == ip->pages.end()) {
                 continue;

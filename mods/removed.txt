@@ -1,6 +1,6 @@
 # Patches the database took away from these releases (made for another
-# release's executable): <title id>/<file> <size> <FNV-1a 64>, deleted at
-# start while unchanged (native/app/win_mods.c)
+# release's executable, or one the game breaks with): <title id>/<file> <size>
+# <FNV-1a 64>, deleted at start while unchanged (native/app/win_mods.c)
 4156002B/60 FPS.ips 19 7f37253e92de4056
 4156003B/480p.ips 29 d2ec2da544ba6897
 41560047/60 FPS.ips 15 238dbfb93007171e
@@ -29,6 +29,8 @@
 5451000E/480p.ips 21 22a8470b821015be
 545100F7/480p.ips 29 009503ee5f92af0b
 54510102/60 FPS.ips 20 9ed82a7e648d8b4e
+5454000F/60 FPS.ips 14 ce70e11049ca8836
+54540073/60 FPS.ips 14 ce70e11049ca8836
 5454007A/Widescreen 16-9 (Rendering Issues).ips 20 8541ba2fca58128b
 54540084/60 FPS.ips 39 118d427e08d67f25
 54540086/60 FPS.ips 15 1687127d518aea91

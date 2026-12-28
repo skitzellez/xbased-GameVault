@@ -238,12 +238,30 @@ bool nc_intr_dispatch(NcKernel *k, bool cpu_enabled)
         k->isr_interrupted = k->current && k->current != t ? k->current : NULL;
         *irql(k) = level_irql;
         k->interrupts++;
+        k->runs++;
         g_nc_sched.isr[level]++;
         k->force_switch = true;
         k->resched = true;
         return true;
     }
     return false;
+}
+
+/* A thread whose wait times out can't run till the ISRs and the DPCs there
+ * are have run, so nothing is lost by looking at the timeouts after them,
+ * and what they signal meanwhile ends the wait as it should. On a console
+ * they are microseconds apart. Here the host may hold the guest for a second
+ * (a shader being built), with its timeouts run out by then and what they
+ * wait for come long before, both still to deliver: timed out first, Gundam
+ * SEED's cabinet cancelled a USB transfer already finished, and its stack
+ * went off the endpoint's queue into unmapped memory. A device that asks
+ * again as soon as it is served doesn't stop the time: at most so many of
+ * them between two looks at it. */
+#define RUNS_FIRST 64
+
+bool nc_intr_first(const NcKernel *k, uint32_t seen)
+{
+    return k->runs - seen < RUNS_FIRST && (k->in_isr || k->in_dpc || nc_dpc_pending() || nc_irq_lines());
 }
 
 void nc_intr_return(NcKernel *k)

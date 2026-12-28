@@ -33,7 +33,8 @@ static const NcKExport *k_by_ordinal[NC_KORDINAL_MAX];
 #define K_TRAMPS   0x1000u  /* 8 bytes per ordinal */
 #define K_DATA     0x2000u  /* 0x40 bytes per data export */
 #define K_DATA_SLOT 0x40u
-#define K_DATA_BIG 0xA000u  /* data exports larger than a slot, past the last slot */
+#define K_DATA_BIG 0xA000u  /* data exports larger than a slot, past the last slot
+                             * (0xA300: XMV_READS, fixups.c; 0xA400: NC_OB_NAMES, ob.c) */
 #define K_KPCR     0x10000u
 #define K_IDT      0x11000u /* 256 gates of 8 bytes */
 #define K_GDT      0x11800u /* NC_GDT_LIMIT + 1 bytes */
@@ -135,10 +136,11 @@ void nc_kernel_impl(NcKernel *k, const char *name, NcKFn fn)
  * ~450k critical sections a second, Forza ~13k) run as x86 code in the
  * kernel area, as on the Xbox, and enter the kernel only for what needs it:
  * the uncontended and recursive cases of RtlEnterCriticalSection and
- * RtlLeaveCriticalSection stay in guest code; a contended one undoes its
- * step and makes the kernel call (int 0x3F with the ordinal), which does
- * the whole operation. RTL_CRITICAL_SECTION: event 0, LockCount 0x10,
- * RecursionCount 0x14, OwningThread 0x18; fs:[0x28] is the current thread. */
+ * RtlLeaveCriticalSection stay in guest code; a contended one, or one left
+ * with nobody in it, undoes its step and makes the kernel call (int 0x3F
+ * with the ordinal), which does the whole operation. RTL_CRITICAL_SECTION:
+ * event 0, LockCount 0x10, RecursionCount 0x14, OwningThread 0x18;
+ * fs:[0x28] is the current thread. */
 static void install_fast_paths(NcKernel *k, uint8_t *km)
 {
     static const uint8_t enter[] = {
@@ -161,19 +163,24 @@ static void install_fast_paths(NcKernel *k, uint8_t *km)
         0x75, 0x10,                               /* jnz still_owned            */
         0xC7, 0x41, 0x18, 0x00, 0x00, 0x00, 0x00, /* mov dword [ecx+0x18], 0    */
         0xF0, 0xFF, 0x49, 0x10,                   /* lock dec dword [ecx+0x10]  */
-        0x7D, 0x0A,                               /* jge waiters                */
+        0x7D, 0x11,                               /* jge waiters                */
         0xC2, 0x04, 0x00,                         /* ret 4                      */
-        0xF0, 0xFF, 0x49, 0x10,                   /* still_owned: lock dec ...  */
+        0x78, 0x07,                               /* still_owned: js nobody     */
+        0xF0, 0xFF, 0x49, 0x10,                   /* lock dec dword [ecx+0x10]  */
         0xC2, 0x04, 0x00,                         /* ret 4                      */
+        0xFF, 0x41, 0x14,                         /* nobody: inc dword [ecx+0x14] */
+        0xEB, 0x15,                               /* jmp kernel                 */
         0xF0, 0xFF, 0x41, 0x10,                   /* waiters: lock inc [ecx+0x10] */
         0x64, 0x8B, 0x15, 0x28, 0x00, 0x00, 0x00, /* mov edx, fs:[0x28]         */
         0x89, 0x51, 0x18,                         /* mov [ecx+0x18], edx        */
         0xC7, 0x41, 0x14, 0x01, 0x00, 0x00, 0x00, /* mov dword [ecx+0x14], 1    */
     };
-    /* Whole in guest code (Panzer Dragoon Orta's loader lowercases its file
-     * names a character a call, two million calls a second). */
+    /* In guest code for the ASCII ones (Panzer Dragoon Orta's loader lowercases
+     * its file names a character a call, two million calls a second). */
     static const uint8_t lower[] = {
         0x0F, 0xB6, 0x44, 0x24, 0x04,             /* movzx eax, byte [esp+4]    */
+        0x84, 0xC0,                               /* test al, al                */
+        0x78, 0x0E,                               /* js kernel (accented)       */
         0x8D, 0x48, 0xBF,                         /* lea ecx, [eax-'A']         */
         0x83, 0xF9, 0x19,                         /* cmp ecx, 25                */
         0x77, 0x03,                               /* ja done                    */
@@ -182,6 +189,8 @@ static void install_fast_paths(NcKernel *k, uint8_t *km)
     };
     static const uint8_t upper[] = {
         0x0F, 0xB6, 0x44, 0x24, 0x04,             /* movzx eax, byte [esp+4]    */
+        0x84, 0xC0,                               /* test al, al                */
+        0x78, 0x0E,                               /* js kernel (accented)       */
         0x8D, 0x48, 0x9F,                         /* lea ecx, [eax-'a']         */
         0x83, 0xF9, 0x19,                         /* cmp ecx, 25                */
         0x77, 0x03,                               /* ja done                    */
@@ -910,7 +919,7 @@ static void stats_tick(NcKernel *k)
                (double)(ndi - g_stats.dirty) / s, ds, (double)(nmm - g_stats.mmio_faults) / s, ms);
         g_stats.dirty = ndi;
         g_stats.mmio_faults = nmm;
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
         if (g_nc_grp > 1) {
             const uint64_t ngf = __atomic_load_n(&g_nc_grp_faults, __ATOMIC_RELAXED),
                            ngm = __atomic_load_n(&g_nc_grp_misfit, __ATOMIC_RELAXED);
@@ -1053,15 +1062,17 @@ static NcCpu *g_clock_cpu;   /* the run's (nc_kernel_clock_arm starts the thread
 static int g_clock_enabled = -1;    /* NC_CLOCK, read once a run */
 static bool g_clock_started;
 static bool g_clock_quit;    /* the run's end (clock_stop): the thread goes, none starts till nc_kernel_end */
+static bool g_clock_waits;   /* it waits on g_clock_cv (else it is up by the next tick) */
 static pthread_t g_clock_thread;
 
 /* The Xbox's clock interrupts every millisecond, KeTickCount and the system
  * time advancing with it. Here every kernel entry refreshes them, and this
- * thread interrupts the guest for what is due (timers, wait timeouts, the
- * slice) and for the time alone when a period passed without a refresh: a
- * title polling KeTickCount without kernel calls sees it advance. Chaos
- * Theory waits ten ticks that way at boot; with nothing else due it spun
- * for good. NC_CLOCK_TICK=0: the time only with what is due. */
+ * thread, up at each of those ticks, interrupts the guest for what is due
+ * (timers, wait timeouts, the slice) and for the time alone when a period
+ * passed with hardly a refresh: a title polling KeTickCount without kernel calls
+ * sees it advance. Chaos Theory waits ten ticks that way at boot; with
+ * nothing else due it spun for good. NC_CLOCK_TICK=0: the time only with
+ * what is due. */
 #define CLOCK_PERIOD_NS 1000000ull
 /* How far behind now the published time may be (its period, and the
  * thread's wake-up late): within this of a due time, an entry reads the
@@ -1079,12 +1090,14 @@ static void *clock_thread(void *arg)
         if (tick) {
             nc_ke_publish_time(now);    /* the kernel entries' time (nc_ke_tick_time) */
         }
-        uint64_t wake = tick ? now + CLOCK_PERIOD_NS : 0;
+        uint64_t wake = tick ? nc_ke_next_tick_ns(now) : 0;
         if (g_clock_due && (!wake || g_clock_due < wake)) {
             wake = g_clock_due;
         }
         if (!wake) {
+            g_clock_waits = true;
             pthread_cond_wait(&g_clock_cv, &g_clock_mu);
+            g_clock_waits = false;
             continue;
         }
         /* the guest's time on the host's clock (later by the time paused);
@@ -1097,8 +1110,23 @@ static void *clock_thread(void *arg)
             host = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec + 100000000ull;
         }
         const struct timespec ts = {(time_t)(host / 1000000000ull), (long)(host % 1000000000ull)};
-        if (pthread_cond_timedwait(&g_clock_cv, &g_clock_mu, &ts) == 0 || paused) {
-            continue; /* re-armed, or paused */
+        if (tick && !paused) {
+            /* asleep up to the tick, which nothing armed meanwhile comes
+             * before: Windows wakes a sleep within half a millisecond, a
+             * condition's wait up to two late */
+            pthread_mutex_unlock(&g_clock_mu);
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+            pthread_mutex_lock(&g_clock_mu);
+            if (g_clock_quit) {
+                break;
+            }
+        } else {
+            g_clock_waits = true;
+            const int r = pthread_cond_timedwait(&g_clock_cv, &g_clock_mu, &ts);
+            g_clock_waits = false;
+            if (r == 0 || paused) {
+                continue; /* re-armed, or paused */
+            }
         }
         bool irq = false;
         const uint64_t woke = nc_ke_now_ns();
@@ -1109,10 +1137,11 @@ static void *clock_thread(void *arg)
             g_clock_due = 0;
             irq = true;
         }
-        /* a period without a refresh, the guest running its own code (not
-         * in the kernel, which may be waiting idle) */
+        /* few refreshes since the last tick, this interrupt's among them:
+         * the guest running its own code (not in the kernel, which may be
+         * waiting idle), which would see the tick late or go by two */
         const uint32_t r = nc_ke_time_refreshes();
-        if (tick && r == seen && !g_nc_in_sysop) {
+        if (tick && r - seen < 3 && !g_nc_in_sysop) {
             irq = true;
             __atomic_store_n(&g_clock_ticks, g_clock_ticks + 1, __ATOMIC_RELAXED);
         }
@@ -1120,6 +1149,7 @@ static void *clock_thread(void *arg)
         if (irq && g_clock_cpu) {
             nc_cpu_request_interrupt(g_clock_cpu);
         }
+        nc_irq_tick();
     }
     pthread_mutex_unlock(&g_clock_mu);
     return NULL;
@@ -1176,7 +1206,9 @@ void nc_kernel_clock_arm(NcKernel *k)
     }
     if (due && g_clock_started && (!g_clock_due || due < g_clock_due)) {
         g_clock_due = due;
-        pthread_cond_signal(&g_clock_cv);
+        if (g_clock_waits) {
+            pthread_cond_signal(&g_clock_cv);
+        }
     }
     pthread_mutex_unlock(&g_clock_mu);
 }
@@ -1209,9 +1241,11 @@ static void clock_tick(NcKernel *k)
             return;
         }
     }
+    /* With an ISR or a DPC to run first, the scheduler looks at the timers
+     * and the timeouts after them. */
     const uint64_t now = nc_ke_now_ns();
-    const bool timer_due = k->timer_due_ns && now >= k->timer_due_ns;
-    const bool wait_due = k->wait_due_ns && now >= k->wait_due_ns;
+    const bool timer_due = k->timer_due_ns && now >= k->timer_due_ns && !nc_intr_first(k, k->runs_timers);
+    const bool wait_due = k->wait_due_ns && now >= k->wait_due_ns && !nc_intr_first(k, k->runs_waits);
     const bool slice_due = k->slice_due_ns && now >= k->slice_due_ns;
     if (!timer_due && !wait_due && !slice_due) {
         return;
@@ -1222,6 +1256,7 @@ static void clock_tick(NcKernel *k)
         k->resched |= fired;
     }
     if (wait_due) {
+        nc_io_poll(k);                  /* a disc read done by now isn't late */
         nc_ke_check_waits(k);
         const NcThread *cur = k->current;
         for (unsigned i = 0; cur && i < k->threads_hi; i++) {
@@ -1520,7 +1555,7 @@ static void msr(NcKernel *k, NcFrame *f, bool write, uint32_t eip)
             g_msr[i].value = v;
         }
         if (tsc_zero) {
-            nc_cpu_guest_cycles_set(k->cpu, 0);
+            nc_cpu_guest_tsc_set(k->cpu, 0);
         }
         return;
     }
@@ -1821,6 +1856,7 @@ uint64_t nc_kernel_pause_cycles(void)
 
 void nc_kernel_pause_point(NcKernel *k, NcFrame *f, bool idle)
 {
+    nc_ke_speed_take(k);
     if (!nc_paused() || host_stop_asked()) {
         return;                         /* (a run the host ends doesn't pause on the way out) */
     }
@@ -2111,7 +2147,7 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
         nc_ke_update_time(k);
         clock_tick(k);
         nc_ke_frame_take(k);    /* a frame latency hold asked for (hle_host_frame_wait) */
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
         nc_vm_grp_retry(k->vm);  /* (host pages larger than the guest's: vm.c) */
 #endif
         break;

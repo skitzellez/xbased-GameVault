@@ -3,7 +3,7 @@
  *
  * Four tables of parts by key, shared by the render thread and the pipeline
  * workers under one lock (held for lookups only: a part is built outside
- * it, and one built twice meanwhile is let go). Parts live for the session:
+ * it, and one built twice meanwhile is let go). Parts live for the run:
  * a link takes under a millisecond, and the next pipeline of the same vertex
  * program or pixel stage needs them again. Fast links only (no optimizing
  * across the stages): the stages' code is what the driver built for each.
@@ -35,12 +35,22 @@ typedef struct Part {
     bool own;                   /* the interpreters' (HleGplDesc.own) */
 } Part;
 
+/* A run's parts. A build keeps to the table it began with: the run's end
+ * leaves the builds still going to end by themselves (a big shader may take
+ * the driver a second, and leaving the game waited for it), and the last of
+ * them lets go of their table. */
+typedef struct Parts {
+    Part *tab[PART_N];
+    unsigned n[PART_N];
+    unsigned builds;            /* going with it */
+    bool over;                  /* its run is */
+} Parts;
+
 static struct {
     int on;                     /* -1 not decided */
     HleMutex mu;
     HleCond cv;                 /* a part built (PART_BUILDING no longer) */
-    Part *tab[PART_N];
-    unsigned n[PART_N];
+    Parts *cur;                 /* the run's */
 } g_gl = { .on = -1 };
 
 /* Part.lib while a thread builds it (the others wait for it rather than build
@@ -55,6 +65,15 @@ static const VkGraphicsPipelineLibraryFlagsEXT k_part_flag[PART_N] = {
     VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,
     VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT,
 };
+
+static Parts *parts_new(void)
+{
+    Parts *t = g_new0(Parts, 1);
+    for (unsigned k = 0; k < PART_N; k++) {
+        t->tab[k] = g_new0(Part, PART_CAP);
+    }
+    return t;
+}
 
 bool hle_gpl_on(void)
 {
@@ -83,9 +102,7 @@ bool hle_gpl_on(void)
         if (on) {
             hle_mutex_init(&g_gl.mu);
             hle_cond_init(&g_gl.cv);
-            for (unsigned k = 0; k < PART_N; k++) {
-                g_gl.tab[k] = g_new0(Part, PART_CAP);
-            }
+            g_gl.cur = parts_new();
         }
         hle_log("xbased-hle-pipe", "pipelines linked from libraries: %s", on ? "on" : "off");
         g_gl.on = on;
@@ -94,14 +111,14 @@ bool hle_gpl_on(void)
 }
 
 /* (g_gl.mu held) the part's library, or VK_NULL_HANDLE; *slot: where it goes */
-static VkPipeline part_find(unsigned kind, uint64_t key, int *slot)
+static VkPipeline part_find(const Parts *parts, unsigned kind, uint64_t key, int *slot)
 {
-    Part *t = g_gl.tab[kind];
+    const Part *t = parts->tab[kind];
     const uint64_t k = key ? key : 1;           /* (0 marks a free slot) */
     unsigned i = (unsigned)(k ^ (k >> 29)) & (PART_CAP - 1);
     for (unsigned n = 0; n < PART_CAP; n++, i = (i + 1) & (PART_CAP - 1)) {
         if (!t[i].key) {
-            *slot = g_gl.n[kind] + 1 < PART_CAP * 3 / 4 ? (int)i : -1;
+            *slot = parts->n[kind] + 1 < PART_CAP * 3 / 4 ? (int)i : -1;
             return VK_NULL_HANDLE;
         }
         if (t[i].key == k) {
@@ -113,10 +130,45 @@ static VkPipeline part_find(unsigned kind, uint64_t key, int *slot)
     return VK_NULL_HANDLE;
 }
 
+/* (g_gl.mu held) a part into a free slot of the table */
+static void part_put(Parts *t, unsigned kind, int slot, uint64_t key, VkPipeline lib, bool own)
+{
+    t->tab[kind][slot] = (Part){ key ? key : 1, lib, own };
+    t->n[kind]++;
+}
+
+/* (g_gl.mu held) a table whose run is over: the interpreters' parts, every
+ * title's, into the one in use; last (no build with it any more), the others
+ * let go of and the table with them */
+static void parts_over(Parts *t, bool last)
+{
+    for (unsigned k = 0; k < PART_N; k++) {
+        for (unsigned i = 0; i < PART_CAP; i++) {
+            const Part e = t->tab[k][i];
+            if (!e.lib || e.lib == PART_BUILDING || e.lib == PART_FAILED || (!e.own && !last)) {
+                continue;
+            }
+            int at;
+            const VkPipeline had = part_find(g_gl.cur, k, e.key, &at);
+            if (e.own && !had && at >= 0) {
+                part_put(g_gl.cur, k, at, e.key, e.lib, true);
+            } else if (last && had != e.lib) {
+                T.vkDestroyPipeline(g_hvk.dev, e.lib, NULL);
+            }
+        }
+        if (last) {
+            g_free(t->tab[k]);
+        }
+    }
+    if (last) {
+        g_free(t);
+    }
+}
+
 /* The part (kind, key), from the table or built from ci_in; its stages'
  * modules made first by d->make (which: 0 the vertex part's, 1 the pixel
  * part's, into stages) when it is built. */
-static HlePbResult part_get(unsigned kind, uint64_t key, const VkGraphicsPipelineCreateInfo *ci_in,
+static HlePbResult part_get(Parts *t, unsigned kind, uint64_t key, const VkGraphicsPipelineCreateInfo *ci_in,
                             const HleGplDesc *d, unsigned which, VkPipelineShaderStageCreateInfo *stages,
                             bool cache_only, VkPipeline *out, double *built_ms)
 {
@@ -124,7 +176,7 @@ static HlePbResult part_get(unsigned kind, uint64_t key, const VkGraphicsPipelin
     bool own = false;                           /* this thread builds it into the table */
     hle_mutex_lock(&g_gl.mu);
     for (;;) {
-        VkPipeline p = part_find(kind, key, &slot);
+        VkPipeline p = part_find(t, kind, key, &slot);
         if (p == PART_BUILDING) {
             if (cache_only) {
                 hle_mutex_unlock(&g_gl.mu);
@@ -139,10 +191,7 @@ static HlePbResult part_get(unsigned kind, uint64_t key, const VkGraphicsPipelin
             return HLE_PB_OK;
         }
         if (!p && slot >= 0 && !cache_only) {
-            g_gl.tab[kind][slot].key = key ? key : 1;   /* claimed: built here */
-            g_gl.tab[kind][slot].own = d->own;
-            g_gl.tab[kind][slot].lib = PART_BUILDING;
-            g_gl.n[kind]++;
+            part_put(t, kind, slot, key, PART_BUILDING, d->own);    /* claimed: built here */
             own = true;
         }
         break;
@@ -166,9 +215,13 @@ static HlePbResult part_get(unsigned kind, uint64_t key, const VkGraphicsPipelin
         ci.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
                     (cache_only ? VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT : 0);
         const int64_t t0 = g_get_monotonic_time();
+        const uint64_t was = stages ? hle_drvcrash_text_set(kind == PART_PRE ? d->vs_text : d->fs_key) : 0;
         hle_drvcrash_build_enter();
         vr = T.vkCreateGraphicsPipelines(g_hvk.dev, hle_pcache_get(), 1, &ci, NULL, &p);
         hle_drvcrash_build_leave();
+        if (stages) {
+            hle_drvcrash_text_set(was);
+        }
         *built_ms += (g_get_monotonic_time() - t0) / 1000.0;
         if (vr != VK_SUCCESS) {
             p = VK_NULL_HANDLE;
@@ -178,19 +231,16 @@ static HlePbResult part_get(unsigned kind, uint64_t key, const VkGraphicsPipelin
     }
     if (own) {
         hle_mutex_lock(&g_gl.mu);
-        g_gl.tab[kind][slot].lib = p ? p : PART_FAILED;
+        t->tab[kind][slot].lib = p ? p : PART_FAILED;
         hle_cond_broadcast(&g_gl.cv);
         hle_mutex_unlock(&g_gl.mu);
     } else if (p && cache_only) {
         /* from the caches: into the table if still free (else the one there) */
         int at;
         hle_mutex_lock(&g_gl.mu);
-        const VkPipeline had = part_find(kind, key, &at);
+        const VkPipeline had = part_find(t, kind, key, &at);
         if (!had && at >= 0) {
-            g_gl.tab[kind][at].key = key ? key : 1;
-            g_gl.tab[kind][at].lib = p;
-            g_gl.tab[kind][at].own = d->own;
-            g_gl.n[kind]++;
+            part_put(t, kind, at, key, p, d->own);
             own = true;
         }
         hle_mutex_unlock(&g_gl.mu);
@@ -222,6 +272,7 @@ static struct {
     int busy;                   /* (one build at a time: another thread's goes without) */
     HleThread th;
     HleSem go, done;
+    Parts *t;
     uint64_t key;
     const VkGraphicsPipelineCreateInfo *ci;
     const HleGplDesc *d;
@@ -239,28 +290,28 @@ static void *side_main(void *opaque)
         g_side.ms = 0;
         g_side.out = VK_NULL_HANDLE;
         hle_pcache_own(g_side.d->own);
-        g_side.r = part_get(PART_FS, g_side.key, g_side.ci, g_side.d, 1, g_side.stages, false, &g_side.out,
-                            &g_side.ms);
+        g_side.r = part_get(g_side.t, PART_FS, g_side.key, g_side.ci, g_side.d, 1, g_side.stages, false,
+                            &g_side.out, &g_side.ms);
         hle_sem_post(&g_side.done);
     }
     return NULL;
 }
 
 /* The libraries hold the part of that key */
-static bool part_have(unsigned kind, uint64_t key, int *slot)
+static bool part_have(const Parts *t, unsigned kind, uint64_t key, int *slot)
 {
     hle_mutex_lock(&g_gl.mu);
-    const VkPipeline p = part_find(kind, key, slot);
+    const VkPipeline p = part_find(t, kind, key, slot);
     hle_mutex_unlock(&g_gl.mu);
     return p != VK_NULL_HANDLE && p != PART_FAILED;     /* (one being built: waited for) */
 }
 
 /* The pixel part to the side thread if it is to be built: true when it took it */
-static bool side_start(uint64_t key, const VkGraphicsPipelineCreateInfo *ci, const HleGplDesc *d,
+static bool side_start(Parts *t, uint64_t key, const VkGraphicsPipelineCreateInfo *ci, const HleGplDesc *d,
                        VkPipelineShaderStageCreateInfo *stages)
 {
     int slot;
-    if (part_have(PART_FS, key, &slot) || slot < 0 ||
+    if (part_have(t, PART_FS, key, &slot) || slot < 0 ||
         __atomic_exchange_n(&g_side.busy, 1, __ATOMIC_ACQUIRE)) {
         return false;
     }
@@ -270,6 +321,7 @@ static bool side_start(uint64_t key, const VkGraphicsPipelineCreateInfo *ci, con
         hle_thread_create(&g_side.th, "hle.gplside", side_main, NULL, HLE_THREAD_DETACHED);
         g_side.started = true;
     }
+    g_side.t = t;
     g_side.key = key;
     g_side.ci = ci;
     g_side.d = d;
@@ -278,46 +330,24 @@ static bool side_start(uint64_t key, const VkGraphicsPipelineCreateInfo *ci, con
     return true;
 }
 
-/* The run's end (render thread, the device idle, no builder at work): the
- * parts let go of, the table as at the start (the next title's are its own,
- * out of its pipeline cache) but for the interpreters', every title's. */
+/* The run's end (render thread, the device idle): its parts let go of, once no
+ * build has its table, but for the interpreters', every title's; a new table
+ * for the next title's, its own, out of its pipeline cache */
 void hle_gpl_run_end(void)
 {
     if (g_gl.on <= 0) {
         return;
     }
     hle_mutex_lock(&g_gl.mu);
-    for (unsigned k = 0; k < PART_N; k++) {
-        unsigned nown = 0;
-        for (unsigned i = 0; g_gl.tab[k] && i < PART_CAP; i++) {
-            const Part e = g_gl.tab[k][i];
-            if (!e.lib || e.lib == PART_BUILDING || e.lib == PART_FAILED) {
-                continue;
-            }
-            if (e.own) {
-                g_gl.tab[k][nown++] = e;        /* (packed at the front: at most i) */
-            } else {
-                T.vkDestroyPipeline(g_hvk.dev, e.lib, NULL);
-            }
-        }
-        g_gl.n[k] = 0;
-        if (!g_gl.tab[k]) {
-            continue;
-        }
-        g_autofree Part *own = nown ? g_memdup2(g_gl.tab[k], sizeof(Part) * nown) : NULL;
-        memset(g_gl.tab[k], 0, sizeof(Part) * PART_CAP);
-        for (unsigned i = 0; i < nown; i++) {
-            int at;
-            if (!part_find(k, own[i].key, &at) && at >= 0) {
-                g_gl.tab[k][at] = own[i];
-                g_gl.n[k]++;
-            }
-        }
-    }
+    Parts *t = g_gl.cur;
+    g_gl.cur = parts_new();
+    t->over = true;
+    parts_over(t, !t->builds);
     hle_mutex_unlock(&g_gl.mu);
 }
 
-HlePbResult hle_gpl_build(const HleGplDesc *d, bool cache_only, bool side, VkPipeline *out, double *built_ms)
+static HlePbResult gpl_build(Parts *t, const HleGplDesc *d, bool cache_only, bool side, VkPipeline *out,
+                             double *built_ms)
 {
     *out = VK_NULL_HANDLE;
     *built_ms = 0;
@@ -358,7 +388,7 @@ HlePbResult hle_gpl_build(const HleGplDesc *d, bool cache_only, bool side, VkPip
         hle_mutex_lock(&g_gl.mu);
         for (unsigned k = PART_PRE; k <= PART_FS; k++) {
             int slot;
-            const VkPipeline p = part_find(k, keys[k], &slot);
+            const VkPipeline p = part_find(t, k, keys[k], &slot);
             if (!p || p == PART_BUILDING || p == PART_FAILED) {
                 r = HLE_PB_COMPILE;
             }
@@ -368,12 +398,13 @@ HlePbResult hle_gpl_build(const HleGplDesc *d, bool cache_only, bool side, VkPip
             return r;
         }
     }
-    const bool beside = side && !cache_only && !d->have_only && side_start(keys[PART_FS], ci[PART_FS], d, &fs_st);
+    const bool beside = side && !cache_only && !d->have_only &&
+                        side_start(t, keys[PART_FS], ci[PART_FS], d, &fs_st);
     for (unsigned k = 0; k < PART_N && r == HLE_PB_OK; k++) {
         if (k == PART_FS && beside) {
             continue;
         }
-        r = part_get(k, keys[k], ci[k], d, which[k], stages[k], cache_only, &libs[k], built_ms);
+        r = part_get(t, k, keys[k], ci[k], d, which[k], stages[k], cache_only, &libs[k], built_ms);
         if (r == HLE_PB_FAILED && libs[k]) {
             loose[k] = true;                    /* not kept (part_get) */
             r = HLE_PB_OK;
@@ -416,3 +447,17 @@ HlePbResult hle_gpl_build(const HleGplDesc *d, bool cache_only, bool side, VkPip
     return r;
 }
 
+HlePbResult hle_gpl_build(const HleGplDesc *d, bool cache_only, bool side, VkPipeline *out, double *built_ms)
+{
+    hle_mutex_lock(&g_gl.mu);
+    Parts *t = g_gl.cur;
+    t->builds++;
+    hle_mutex_unlock(&g_gl.mu);
+    const HlePbResult r = gpl_build(t, d, cache_only, side, out, built_ms);
+    hle_mutex_lock(&g_gl.mu);
+    if (!--t->builds && t->over) {
+        parts_over(t, true);
+    }
+    hle_mutex_unlock(&g_gl.mu);
+    return r;
+}

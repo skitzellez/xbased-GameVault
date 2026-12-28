@@ -292,6 +292,18 @@ static void apu_mmio_write(void *opaque, uint32_t off, uint64_t value, unsigned 
 /* One GP frame (32 samples) of real time; the EP boundary takes the rest of
  * EP_FRAME_US so eight frames stay exactly one EP frame. */
 #define GP_FRAME_US (EP_FRAME_US / 8)
+
+/* us of a frame's time as long as the host has it at the console's speed;
+ * what a whole microsecond leaves over goes to the next one's (the frame
+ * thread's) */
+static int host_us(int us)
+{
+    static uint64_t s_left;     /* ns */
+    const uint64_t ns = nc_speed_host((uint64_t)us * 1000) + s_left;
+    s_left = ns % 1000;
+    return (int)(ns / 1000);
+}
+
 /* A VOICE_OFF's notification waits at most 64 frames (vp.c voice_off). */
 #define OFF_WAIT_US (64 * GP_FRAME_US)
 
@@ -322,7 +334,7 @@ static void throttle(MCPXAPUState *d)
         if (d->pace_gp && d->monitor.fifo_capacity_bytes > 0) {
             int64_t t0 = apu_host_us();
             sleep_until(d, d->next_frame_time_us);
-            d->next_frame_time_us += GP_FRAME_US;
+            d->next_frame_time_us += host_us(GP_FRAME_US);
             d->sleep_acc_us += apu_host_us() - t0;
         }
         return;
@@ -333,15 +345,15 @@ static void throttle(MCPXAPUState *d)
         return;
     }
 
-    /* The device's callbacks larger than the ring was set for (PulseAudio,
-     * PipeWire: out.c fill): the watermarks follow. Kept for 512 frames,
-     * Burnout 3 on PulseAudio with 43 ms periods (callbacks of 635 frames)
-     * came up short 2136 times in three minutes, a gap of silence each. */
-    const int asked = apu_out_asked_max();
-    if (asked > d->monitor.device_buffer_bytes) {
-        monitor_fit(d, asked);
-        nc_log("xbased-apu", "output callbacks of %d frames: %d to %d frames kept queued",
-               asked / (2 * g_apu_out_channels), d->monitor.queued_bytes_low / (2 * g_apu_out_channels),
+    /* The device takes more at a time than the ring was set for (PulseAudio,
+     * PipeWire: out.c took): the watermarks follow. Kept for 512 frames,
+     * Burnout 3 on PulseAudio with 43 ms periods came up short 2136 times in
+     * three minutes, a gap of silence each. */
+    const int takes = apu_out_takes();
+    if (takes > d->monitor.device_buffer_bytes / 4 * 5) {
+        monitor_fit(d, takes);
+        nc_log("xbased-apu", "the output takes %d frames at a time: %d to %d frames kept queued",
+               takes / (2 * g_apu_out_channels), d->monitor.queued_bytes_low / (2 * g_apu_out_channels),
                d->monitor.queued_bytes_high / (2 * g_apu_out_channels));
     }
 
@@ -366,7 +378,7 @@ static void throttle(MCPXAPUState *d)
             d->next_frame_time_us = now_us;
         }
         sleep_until(d, d->next_frame_time_us);
-        d->next_frame_time_us += EP_FRAME_US - 7 * GP_FRAME_US;
+        d->next_frame_time_us += host_us(EP_FRAME_US - 7 * GP_FRAME_US);
         d->pace_gp = true;
 
         /* Nudge frame timing based on queue level to avoid drifting
@@ -539,34 +551,27 @@ static int getenv_int_clamped(const char *name, int min_value, int max_value,
  * paced in real time above two, within its capacity. Paced above one, a
  * callback could find the ring at one callback and leave it empty, the next
  * one's refilled in real time just as it came: the frame thread late by a
- * few milliseconds (a game loading, the host busy), a short callback. */
+ * few milliseconds (a game loading, the host busy), a short callback. The
+ * two are two thirds of what a callback leaves of the high mark, which a
+ * device that takes most of the ring at a time needs: at half the high mark,
+ * a callback of 8192 frames left the ring under it, and the frame thread ran
+ * the 45 ms missing at once, each time. What a title times by its sound went
+ * so too (Samurai Warriors' movies stood still for 80 ms at a time). */
 static void monitor_fit(MCPXAPUState *d, int drain_bytes)
 {
     const int frame_bytes = g_apu_out_channels == 6 ? (int)sizeof(g_apu_frame6) : (int)sizeof(d->monitor.frame_buf);
     const int max_high = MAX(d->monitor.fifo_capacity_bytes - frame_bytes, frame_bytes);
     d->monitor.device_buffer_bytes = drain_bytes;
     d->monitor.queued_bytes_high = MIN(4 * drain_bytes, max_high);
-    d->monitor.queued_bytes_low = MIN(2 * drain_bytes, d->monitor.queued_bytes_high / 2);
+    d->monitor.queued_bytes_low = MAX(d->monitor.queued_bytes_high - drain_bytes, 0) / 3 * 2;
 }
 
 /* The output: a ring of NC_APU_FIFO_FRAMES EP frames (48), drained in
- * callbacks of NC_APU_SAMPLES frames (512, 10.7 ms). The frame thread fills
- * it to four callbacks and paces itself in real time above two: 21 to 43 ms
- * queued (monitor_fit). Callbacks of 2048 queued ~128 ms (~130 ms from the
- * guest to the speaker); with the callback non-blocking (fill), 512 and 256
- * ran a minute of Halo 2 without a short callback.
- *
- * Linux: 2048. Asked for 512, PulseAudio (PipeWire's) set its buffer as
- * small and ran the stream every 128 frames (2.7 ms): an audio thread a
- * little late and the server ran dry, crackles with the ring never empty
- * (Forza Motorsport on a Linux user's machine, #82/#122). 2048 was almost
- * clean there, 4096 clean (a 3008-frame period, ~200 ms of delay in all). */
-#ifdef __linux__
-#define APU_SAMPLES_DEFAULT 2048
-#else
-#define APU_SAMPLES_DEFAULT 512
-#endif
-
+ * callbacks of NC_APU_SAMPLES frames (the device's, 512 or 10.7 ms the usual:
+ * out.c device_samples). The frame thread fills it to four times what the
+ * device takes at a time and paces itself in real time above two: 21 to 43 ms
+ * queued (monitor_fit). It followed the frames asked for, 2048 on Linux: 85
+ * to 170 ms queued there for a device that took 512 at a time (#897). */
 static void monitor_init(MCPXAPUState *d)
 {
     const char *st = nc_devenv("XBASED_APU_STATS");
@@ -579,15 +584,11 @@ static void monitor_init(MCPXAPUState *d)
 
     apu_out_fit_channels();
     int fifo_frames = getenv_int_clamped("NC_APU_FIFO_FRAMES", 3, 128, 48);
-    int audio_samples = getenv_int_clamped("NC_APU_SAMPLES", 256, 4096, APU_SAMPLES_DEFAULT);
+    int audio_samples = getenv_int_clamped("NC_APU_SAMPLES", 256, 4096, 0);
     int fifo_frame_bytes = g_apu_out_channels == 6 ? (int)sizeof(g_apu_frame6) : (int)sizeof(d->monitor.frame_buf);
     int fifo_capacity_bytes = fifo_frames * fifo_frame_bytes;
 
-    int drain_bytes = apu_out_open(fifo_capacity_bytes, audio_samples, &d->cond);
-    if (drain_bytes <= 0) {
-        drain_bytes = audio_samples * g_apu_out_channels * (int)sizeof(int16_t);
-    }
-    drain_bytes = MAX(drain_bytes, fifo_frame_bytes);
+    const int drain_bytes = MAX(apu_out_open(fifo_capacity_bytes, audio_samples, &d->cond), fifo_frame_bytes);
     d->monitor.fifo_capacity_bytes = fifo_capacity_bytes;
     monitor_fit(d, drain_bytes);
 }

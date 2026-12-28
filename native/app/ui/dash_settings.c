@@ -13,10 +13,12 @@
 #include "native/arcade/profiles.h"
 #include "native/app/mod_fit.h"
 #include "native/app/mod_jmp.h"
+#include "native/core/fold_image.h"
 #include "native/app/presets.h"
 #include "native/app/shader_opts.h"
 #include "native/app/win_mods.h"
 #include "native/core/xcheat.h"
+#include "native/kernel/kernel.h"
 #ifdef __ANDROID__
 #include "native/app/gpu_driver.h"
 #include "native/compat/android/android_app.h"
@@ -33,7 +35,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#include "native/net/share.h"
+
 #ifndef O_BINARY
 #define O_BINARY 0
 #endif
@@ -374,6 +380,14 @@ static void row_gun_sight(List *l)
     opt_choice(l, S_GUN_SIGHT, "gun.sight", sv, sn, 3, "on");
 }
 
+/* How many times as fast fast forward goes (#910), under its shortcuts */
+static void row_ff_speed(List *l)
+{
+    static const char *const sv[] = {"2", "3", "4", "6", "8", "10"};
+    static const char *const sn[] = {"2x", "3x", "4x", "6x", "8x", "10x"};
+    opt_choice(l, S_FF_SPEED, "ff.speed", sv, sn, 6, "4");
+}
+
 /* V-Sync: on, adaptive (#554: a frame late for its refresh shown at once,
  * torn; on while the beam simulator runs) or off. The Xbox has no row: it's
  * always on there (swapchain.c). */
@@ -524,6 +538,24 @@ static void rows_graphics(List *l)
 #endif
 }
 
+#ifdef __ANDROID__
+/* The screen's orientation (#915), for the menus and the games alike: held
+ * sideways either way up, as the phone turns it, or always one of the two.
+ * XbasedActivity's start reads it by itself; a change here is told at once. */
+static void row_phone_turn(List *l)
+{
+    static const char *const tv[] = {"auto", "landscape", "reversed"};
+    const char *tn[] = {T(S_AUTO), T(S_PHONE_LANDSCAPE), T(S_PHONE_REVERSED)};
+    opt_choice(l, S_PHONE_TURN, "android.orientation", tv, tn, 3, "auto");
+    static char told[16];
+    const char *v = cfg_get(&D.global, "android.orientation");
+    if (strcmp(told, v ? v : tv[0])) {
+        snprintf(told, sizeof(told), "%s", v ? v : tv[0]);
+        nc_android_bool_arg("turnScreen", told);
+    }
+}
+#endif
+
 /* The picture on the display: full screen or a window, full screen at the
  * panel's highest refresh a multiple of 60 Hz (win_main.c fs_mode),
  * V-Sync and the limit of the games set to Uncapped (never under 60: the
@@ -541,6 +573,7 @@ static void rows_display(List *l)
 #endif
 #ifdef __ANDROID__
     if (!D.editing_game) {
+        row_phone_turn(l);
         /* the screen's mode and the clocks (XbasedActivity.displayPrefs, at
          * its start: the global settings only) */
         static const char *const rv[] = {"auto", "system"};
@@ -861,9 +894,20 @@ static void stick_step(Config *c, int what, int l, int r, int by, int lo, int hi
 /* the cache partitions emptied now, asked first */
 static void clear_cache_now(Dash *d)
 {
-    const char *hdd = cfg_get(&d->global, "hdd");
-    const int n = cfg_clear_game_cache(hdd && hdd[0] ? hdd : NULL);
-    dash_toast(T(n < 0 ? S_CACHE_CLEAR_FAIL : S_CACHE_CLEARED));
+    const char *set = cfg_get(&d->global, "hdd");
+    char hdd[1100];
+    if (set && set[0]) {
+        snprintf(hdd, sizeof(hdd), "%s", set);
+    } else {
+        snprintf(hdd, sizeof(hdd), "%shdd", cfg_data_dir());
+    }
+    struct stat st;
+    const bool there = stat(hdd, &st) == 0 && S_ISDIR(st.st_mode);
+    if (there) {
+        nc_io_closes_wait(-1);  /* (the last game's files, the drives' among them) */
+        nc_io_cache_drives_begin(hdd, true);
+    }
+    dash_toast(T(there ? S_CACHE_CLEARED : S_CACHE_CLEAR_FAIL));
 }
 
 /* The game cache (#308): emptied before each game (cache.clear=, off by
@@ -1252,11 +1296,11 @@ void scr_settings(void)
             const char *tn[] = {T(S_TOUCH_ALL), T(S_TOUCH_GAME), T(S_TOUCH_MENUS), T(S_OFF)};
             opt_choice(&l, S_TOUCH_PAD, "touch", tv, tn, 4, "auto");
             opt_int(&l, S_TOUCH_OPACITY, "touch.opacity", 10, 100, 10, 60, "%");
-            /* the sticks' clicks: the stick tapped twice, or L3 and R3 on
-             * the screen, the editor's to move (#854) */
-            static const char *const cv[] = {"tap", "buttons"};
-            const char *cn[] = {T(S_TOUCH_STICKS_TAP), T(S_TOUCH_STICKS_BTN)};
-            opt_choice(&l, S_TOUCH_STICKS, "touch.sticks", cv, cn, 2, "tap");
+            /* the sticks' clicks: L3 and R3 on the screen, the editor's to
+             * move, or the stick tapped twice (#854) */
+            static const char *const cv[] = {"buttons", "tap"};
+            const char *cn[] = {T(S_TOUCH_STICKS_BTN), T(S_TOUCH_STICKS_TAP)};
+            opt_choice(&l, S_TOUCH_STICKS, "touch.sticks", cv, cn, 2, "buttons");
             /* the device's own vibrator with player 1's rumble: while the
              * touch controller plays, or always (a controller clipped to
              * the phone with no motors of its own, #836) */
@@ -1307,6 +1351,9 @@ void scr_settings(void)
                     dash_save_cfg();
                 }
             }
+            if (h == IM_HK_TURBO_TOGGLE) {
+                row_ff_speed(&l);
+            }
         }
         for (int h = 0; h < IM_HOTKEYS; h++) {
 #ifdef XBASED_UWP
@@ -1354,6 +1401,9 @@ void scr_settings(void)
             }
             if (delta) {
                 cfg_set(&D.global, key, im_hkpad_value((cur + (delta > 0 ? 1 : n - 1)) % n));
+            }
+            if (h == IM_HK_TURBO_TOGGLE && !im_keyboard()) {
+                row_ff_speed(&l);       /* (the Xbox without a keyboard: here) */
             }
         }
         break;
@@ -1429,7 +1479,7 @@ static void rows_game_console(List *l)
         /* the disc in a drive, played from it (#606): the drive's speed */
         list_next_off(LIST_OFF, S_H_REAL_DRIVE);
         list_row(l, T(S_DISC_SPEED), T(S_REAL_DRIVE), NULL);
-    } else if (!nc_io_title_device_mode(D.cur->g.title_id, D.cur->g.title)) {
+    } else if (!nc_io_title_device_mode(D.cur->g.title_id, lib_disc_name(D.cur))) {
         /* the disc's speed (devtime=): the console drive's, or as fast
          * as the PC reads; a title that needs the drive's own always has
          * it, and no choice (native/kernel/io.c) */
@@ -1836,8 +1886,9 @@ static void mods_load(void)
     snprintf(dirs[3], sizeof(dirs[3]), "%smods/%.8s", cfg_data_dir(), D.cur->g.key);
     const char *dir = dirs[0];
     const int ndirs = strcmp(cfg_data_dir(), cfg_exe_dir()) ? 4 : 2;
-    /* the disc, for whether the database's patches fit its executable */
-    const int disc_fd = open(D.cur->g.path, O_RDONLY | O_BINARY);
+    /* the disc (or the folder as one), for whether the database's patches fit its executable */
+    char xbe[1200];
+    const int disc_fd = open(nc_fold_xbe_path(D.cur->g.path, xbe, sizeof(xbe)) ? xbe : D.cur->g.path, O_RDONLY | O_BINARY);
     for (int di = 0; di < ndirs; di++) {
     int n = 0;
     char **names = SDL_GlobDirectory(dirs[di], NULL, 0, &n);
@@ -1928,6 +1979,7 @@ static void mods_load(void)
         }
         SDL_free(names);
     }
+    const bool ws = nc_win_mods_ws_fits(cfg_exe_dir(), disc_fd, D.cur->g.title_id);
     if (disc_fd >= 0) {
         close(disc_fd);
     }
@@ -1955,19 +2007,14 @@ static void mods_load(void)
         s = e ? e + 1 : NULL;
     }
     SDL_free(t);
-    /* the widescreen database's entry for the title (win_mods.c) */
-    snprintf(p, sizeof(p), "%smods/widescreen.dat", cfg_exe_dir());
-    t = SDL_LoadFile(p, &len);
-    char want[16];
-    snprintf(want, sizeof(want), "\n:%08x", D.cur->g.title_id);
-    if (t && g_nmods < 96 && SDL_strcasestr(t, want)) {
+    /* the widescreen database's patch for it (win_mods.c) */
+    if (ws && g_nmods < 96) {
         ModItem *m = &g_mods[g_nmods++];
         memset(m, 0, sizeof(*m));
         snprintf(m->id, sizeof(m->id), "widescreen-db");
         snprintf(m->name, sizeof(m->name), "%s", T(S_WS_DB));
         snprintf(m->desc, sizeof(m->desc), "%s", T(S_WS_DB_HELP));
     }
-    SDL_free(t);
     xcheats_load();
 }
 
@@ -2051,7 +2098,7 @@ void scr_mods(void)
         if (list_selected(&l)) {
             help = T(S_ONLINE_HELP);
         }
-    } else if (nc_dev_nv2a_title_pace_mode(D.cur->g.title_id, D.cur->g.title)) {
+    } else if (nc_dev_nv2a_title_pace_mode(D.cur->g.title_id, lib_disc_name(D.cur))) {
         list_row(&l, T(S_FRAMERATE), T(S_FR_LOCKED), NULL);
         if (list_selected(&l)) {
             help = T(S_FR_LOCKED_HELP);

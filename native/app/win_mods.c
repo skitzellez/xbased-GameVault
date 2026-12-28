@@ -32,6 +32,8 @@
 
 #include <SDL3/SDL.h>
 
+#include "native/net/share.h"
+
 #define MAX_MODS 64
 
 typedef struct {
@@ -449,10 +451,38 @@ static bool widescreen_db(const char *exe_dir, uint32_t title_id, WsPatch *w)
     return w->n > 0;
 }
 
-/* The database's patches for this disc as the manifest's lines, each match
- * of a pair's bytes in a section of default.xbe written with its old bytes
- * checked (old -> new): the patterns are found, not placed, so a release the
- * database wasn't made from gets them only where they are. */
+/* Whether pattern p goes on with the code pattern p - 1 writes: a function
+ * made longer, all of it moved on, comes in pieces, each of which starts with
+ * the bytes the one before pushed out. */
+static bool goes_on(const WsPatch *w, int p)
+{
+    for (int k = 1; p > 0 && k + 8 <= w->len[p] && k < w->len[p - 1]; k++) {
+        if (!memcmp(w->repl[p], w->find[p - 1] + w->len[p - 1] - k, (size_t)k) &&
+            !memcmp(w->repl[p] + k, w->find[p], (size_t)(w->len[p] - k))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const uint8_t *find_bytes(const uint8_t *s, const uint8_t *end, const uint8_t *what, size_t len)
+{
+    while (end - s >= (ptrdiff_t)len && (s = memchr(s, what[0], (size_t)(end - s) - len + 1))) {
+        if (!memcmp(s, what, len)) {
+            return s;
+        }
+        s++;
+    }
+    return NULL;
+}
+
+/* The database's patches for this disc as the manifest's lines (out NULL:
+ * none), each match of a pair's bytes in a section of default.xbe written
+ * with its old bytes checked (old -> new): the patterns are found, not
+ * placed, so a release the database wasn't made from gets them only where
+ * they are. How many matches; 0 too when a function's pieces are only partly
+ * there (The Lord of the Rings: The Third Age's European disc, where the ones
+ * with an address in them differ: half of it moved, the game died at once). */
 static int widescreen_patches(FILE *out, int disc_fd, const WsPatch *w, const char *id, bool on)
 {
     uint32_t len = 0;
@@ -465,7 +495,12 @@ static int widescreen_patches(FILE *out, int disc_fd, const WsPatch *w, const ch
     memcpy(&nsec, x + 0x11C, 4);
     memcpy(&secs, x + 0x120, 4);
     secs -= base;
+    struct {
+        uint32_t va;
+        int p;
+    } hit[256];
     int hits = 0;
+    bool found[64] = {false};
     for (uint32_t k = 0; k < nsec && k < 256 && secs + (k + 1) * 0x38 <= len; k++) {
         const uint8_t *sh = x + secs + k * 0x38;
         uint32_t sva, raw, rsize;
@@ -475,40 +510,54 @@ static int widescreen_patches(FILE *out, int disc_fd, const WsPatch *w, const ch
         if (raw >= len || rsize > len - raw) {
             continue;
         }
+        const uint8_t *const from = x + raw;
         for (int p = 0; p < w->n; p++) {
-            for (uint32_t o = raw; o + (uint32_t)w->len[p] <= raw + rsize; o++) {
-                if (x[o] != w->find[p][0] || memcmp(x + o, w->find[p], (size_t)w->len[p])) {
-                    continue;
-                }
-                static char line[WS_MAX * 6 + 32];
-                int n = snprintf(line, sizeof(line), "0x%08X:", sva + (o - raw));
-                for (int i = 0; i < w->len[p]; i++) {
-                    n += snprintf(line + n, sizeof(line) - (size_t)n, " %02X", w->find[p][i]);
-                }
-                n += snprintf(line + n, sizeof(line) - (size_t)n, " ->");
-                for (int i = 0; i < w->len[p]; i++) {
-                    n += snprintf(line + n, sizeof(line) - (size_t)n, " %02X", w->repl[p][i]);
-                }
-                fprintf(out, "%s\tdefault.xbe\t%s\t%s\n", on ? "patch" : "patchoff", id, line);
-                hits++;
-                o += (uint32_t)w->len[p] - 1;
+            for (const uint8_t *s = from; hits < 256 && (s = find_bytes(s, from + rsize, w->find[p], (size_t)w->len[p]));
+                 s += w->len[p]) {
+                hit[hits].va = sva + (uint32_t)(s - from);
+                hit[hits++].p = p;
+                found[p] = true;
             }
         }
     }
     free(x);
+    for (int p = 1; p < w->n; p++) {
+        if (found[p] != found[p - 1] && goes_on(w, p)) {
+            return 0;
+        }
+    }
+    for (int h = 0; out && h < hits; h++) {
+        const int p = hit[h].p;
+        static char line[WS_MAX * 6 + 32];
+        int n = snprintf(line, sizeof(line), "0x%08X:", hit[h].va);
+        for (int i = 0; i < w->len[p]; i++) {
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " %02X", w->find[p][i]);
+        }
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " ->");
+        for (int i = 0; i < w->len[p]; i++) {
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " %02X", w->repl[p][i]);
+        }
+        fprintf(out, "%s\tdefault.xbe\t%s\t%s\n", on ? "patch" : "patchoff", id, line);
+    }
     return hits;
 }
 
+bool nc_win_mods_ws_fits(const char *exe_dir, int disc_fd, uint32_t title_id)
+{
+    static WsPatch w;
+    return widescreen_db(exe_dir, title_id, &w) && widescreen_patches(NULL, disc_fd, &w, "", false) > 0;
+}
+
 /* Windows' update unpacks the new package over the folder and deletes
- * nothing, so a patch the database took away from a release (made for
- * another release's executable: Grand Theft Auto: San Andreas's 60 FPS patch
- * on its European Classics release crashed it while loading) would stay
- * offered; so would a cheat file it took away (one that patches without
- * checking the build it was made for). The package lists those
- * (mods/removed.txt, cheats/removed.txt: "<title id>/<file> <size> <FNV-1a
- * 64>"); each is deleted while it is still that copy, never a file of the
- * same name the user changed or put there, and its folder when that leaves
- * it empty. */
+ * nothing, so a patch the database took away from a release would stay
+ * offered: one made for another release's executable (Grand Theft Auto: San
+ * Andreas's 60 FPS patch crashed its European Classics release while
+ * loading), or one the game breaks with (Vice City's 60 FPS patch, #903). So
+ * would a cheat file it took away (one that patches without checking the
+ * build it was made for). The package lists those (mods/removed.txt,
+ * cheats/removed.txt: "<title id>/<file> <size> <FNV-1a 64>"); each is
+ * deleted while it is still that copy, never a file of the same name the
+ * user changed or put there, and its folder when that leaves it empty. */
 static void cleanup_list(const char *exe_dir, const char *kind, const char *what)
 {
     char list[MAX_PATH * 2];
@@ -563,7 +612,7 @@ void nc_win_mods_cleanup(const char *exe_dir)
         return;
     }
     done = true;
-    cleanup_list(exe_dir, "mods", "a patch made for another release's executable");
+    cleanup_list(exe_dir, "mods", "a patch the database took away");
     cleanup_list(exe_dir, "cheats", "a cheat that patches without checking the game's build");
 }
 
@@ -620,7 +669,8 @@ bool nc_win_mods_ips_fits(const char *exe_dir, int disc_fd, const char *dir, con
     return ok;
 }
 
-/* A widescreen patch on for the run: the database's, or a .jmp named so */
+/* A widescreen patch on for the run: the database's, or a .jmp or .ips
+ * named so */
 static bool g_ws_patch;
 
 bool nc_win_mods_widescreen(void)
@@ -628,8 +678,9 @@ bool nc_win_mods_widescreen(void)
     return g_ws_patch;
 }
 
-/* a .jmp patch for the widescreen picture ("... {Widescreen} (NTSC)") */
-static bool jmp_widescreen(const char *id)
+/* A patch for the widescreen picture, by its name: a .jmp's kind
+ * ("... {Widescreen} (NTSC)"), an .ips's "Widescreen 16-9". */
+static bool names_widescreen(const char *id, const char *how)
 {
     char low[MAX_PATH];
     size_t i = 0;
@@ -637,7 +688,7 @@ static bool jmp_widescreen(const char *id)
         low[i] = (char)tolower((unsigned char)id[i]);
     }
     low[i] = 0;
-    return strstr(low, "{widescreen}") != NULL;
+    return strstr(low, how) != NULL;
 }
 
 bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopts)
@@ -732,7 +783,7 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
             }
             nc_log("xbased-mods", "%s patch %s%s (%d records): %s", key, mods[i].id, mods[i].ext, recs,
                    mods[i].on ? "on" : "off (mod=<its name> turns it on)");
-            g_ws_patch |= mods[i].on && recs > 0 && jmp_widescreen(mods[i].id);
+            g_ws_patch |= mods[i].on && recs > 0 && names_widescreen(mods[i].id, "{widescreen}");
             continue;
         }
         if (mods[i].ips) {
@@ -747,6 +798,7 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
             const int recs = ips_patches(out, disc_fd, path, mods[i].id, mods[i].on);
             nc_log("xbased-mods", "%s patch %s.ips (%d records): %s", key, mods[i].id, recs,
                    mods[i].on ? "on" : "off (mod=<its name> turns it on)");
+            g_ws_patch |= mods[i].on && recs > 0 && names_widescreen(mods[i].id, "widescreen");
             continue;
         }
         snprintf(path, sizeof(path), "%s/%s/mod.txt", mods[i].dir, mods[i].id);
@@ -789,10 +841,10 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
     if (have_ws) {
         const bool won = opt_has(opts, nopts, "mod", "widescreen-db") || gv_chosen("widescreen-db");
         const int hits = widescreen_patches(out, disc_fd, &ws, "widescreen-db", won);
-        on += won;
+        on += won && hits > 0;
         g_ws_patch |= won && hits > 0;
-        nc_log("xbased-mods", "%s widescreen database: %d of its %d patterns' matches in default.xbe: %s", key, hits,
-               ws.n, won ? "on" : "off (mod=widescreen-db turns it on)");
+        nc_log("xbased-mods", "%s widescreen database: %d matches of its %d patterns in default.xbe: %s", key, hits, ws.n,
+               !hits ? "not for this executable" : won ? "on" : "off (mod=widescreen-db turns it on)");
     }
     if (refresh > 0) {
         fprintf(out, "refresh\t%d\n", refresh);

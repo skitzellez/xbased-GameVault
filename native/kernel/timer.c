@@ -186,6 +186,7 @@ void nc_dpc_dispatch(NcKernel *k)
     t->fresh = true;
     t->state = NC_T_READY;
     k->in_dpc = true;
+    k->runs++;
     k->dpc_saved_irql = *irql(k);
     *irql(k) = DISPATCH_LEVEL;
 }
@@ -293,11 +294,7 @@ static bool timer_set(NcKernel *k, uint32_t timer, int64_t due, uint32_t period_
     nc_vm_wr32(k->vm, timer + KT_DPC, dpc);
     nc_vm_wr32(k->vm, timer + KT_PERIOD, period_ms);
 
-    int64_t rel = due < 0 ? -due : due - (int64_t)nc_ke_system_time();
-    if (rel < 0) {
-        rel = 0;
-    }
-    const uint64_t at = nc_ke_interrupt_time() + (uint64_t)rel;
+    const uint64_t at = due < 0 || due > (int64_t)nc_ke_system_time() ? nc_ke_due(due) : 0; /* 0: passed, at once */
     nc_vm_wr32(k->vm, timer + KT_DUE, (uint32_t)at);
     nc_vm_wr32(k->vm, timer + KT_DUE + 4, (uint32_t)(at >> 32));
 
@@ -306,7 +303,7 @@ static bool timer_set(NcKernel *k, uint32_t timer, int64_t due, uint32_t period_
         return was;
     }
     g_timers[g_ntimers] = (NcTimerEntry){.timer = timer,
-                                         .due_ns = nc_ke_now_ns() + (uint64_t)rel * 100u,
+                                         .due_ns = nc_ke_due_ns(at),
                                          .period_ns = (uint64_t)period_ms * 1000000u};
     g_ntimers++;
     t[KT_INSERTED] = 1;
@@ -320,6 +317,10 @@ uint64_t nc_timer_poll(NcKernel *k, bool *fired)
     if (!k->timer_due_ns) {
         return 0;
     }
+    if (nc_intr_first(k, k->runs_timers)) {
+        return k->timer_due_ns;         /* the scheduler comes back after them */
+    }
+    k->runs_timers = k->runs;
     const uint64_t now = nc_ke_now_ns();
     if (now < k->timer_due_ns) {
         return k->timer_due_ns;
@@ -345,8 +346,9 @@ uint64_t nc_timer_poll(NcKernel *k, bool *fired)
         }
         *fired = true;
         if (g_timers[i].period_ns) {
-            uint64_t due = g_timers[i].due_ns + g_timers[i].period_ns;
-            g_timers[i].due_ns = due > now ? due : now + g_timers[i].period_ns;
+            /* set again for a period from the tick it came at */
+            const uint64_t due = nc_ke_next_tick_ns(g_timers[i].due_ns + g_timers[i].period_ns);
+            g_timers[i].due_ns = due > now ? due : nc_ke_next_tick_ns(now + g_timers[i].period_ns);
             i++;
         } else {
             ((uint8_t *)nc_vm_host(k->vm, timer))[KT_INSERTED] = 0;

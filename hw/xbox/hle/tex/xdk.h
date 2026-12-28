@@ -64,6 +64,15 @@ enum {
     HLE_XFMT_LIN_R8G8B8A8 = 0x41,
 };
 
+/* X8R8G8B8 as A8R8G8B8, any other format itself: as targets the two are one,
+ * the same bytes in the same places, and what differs is only what a draw
+ * does with the alpha (HleCmdDraw.rt_xa) */
+static inline uint32_t hle_xfmt_alpha(uint32_t xfmt)
+{
+    return xfmt == HLE_XFMT_X8R8G8B8 ? HLE_XFMT_A8R8G8B8 :
+           xfmt == HLE_XFMT_LIN_X8R8G8B8 ? HLE_XFMT_LIN_A8R8G8B8 : xfmt;
+}
+
 /* D3DCLEAR (the NV2A's CLEAR_SURFACE bits) */
 #define HLE_CLEAR_ZBUFFER  0x00000001u
 #define HLE_CLEAR_STENCIL  0x00000002u

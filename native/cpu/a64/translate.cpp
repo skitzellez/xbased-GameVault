@@ -19,6 +19,7 @@
  * after its last access that may fault.
  */
 #include "native/cpu/a64/translate.h"
+#include "native/cpu/code_read.h"
 #include "native/cpu/spin.h"
 
 #include <algorithm>
@@ -659,7 +660,8 @@ static void flag_use(const Insn &i, uint32_t &rd, uint32_t &wr)
  * direct jumps and calls, both ways of a conditional one (depth deep),
  * at most budget instructions; what it can't see the end of (a return, an
  * indirect jump, a system op, a hook) reads all it hasn't written. The
- * pages it decodes are the block's too: its code changed, the block goes. */
+ * pages it decodes are the block's too: its code changed, the block goes.
+ * Code that changes unwatched (page_checked) can't be told from here. */
 uint32_t Translator::flags_read_from(uint32_t at, int depth, unsigned &budget)
 {
     uint32_t needed = 0, written = 0;
@@ -688,6 +690,9 @@ uint32_t Translator::flags_read_from(uint32_t at, int depth, unsigned &budget)
             ins.in.length++;
         }
         for (uint32_t p : {at >> 12, (at + ins.in.length - 1) >> 12}) {
+            if (page_checked(cpu, p)) {
+                return needed | (FL_ALL & ~written);
+            }
             if (std::find(b->extra_pages.begin(), b->extra_pages.end(), p) == b->extra_pages.end()) {
                 b->extra_pages.push_back(p);
             }
@@ -2666,10 +2671,15 @@ bool Translator::run()
 {
     decode();
     const Decoded dec = g_dec;
+    if (dec.tail != TAIL_PROBE) {
+        for (uint64_t p = b->eip >> 12; p <= ((dec.dep_end - 1) >> 12) && p <= 0xFFFFFu; p++) {
+            own_check |= page_checked(cpu, (uint32_t)p);
+        }
+    }
     live_out = 0;
     liveness();
     self_in = insns.empty() ? FL_ALL : block_live_in();
-    live_out = block_live_out(dec.tail == TAIL_NONE ? 0 : dec.tail == TAIL_EXIT ? 1 : 2, dec.tail_eip);
+    live_out = own_check ? FL_ALL : block_live_out(dec.tail == TAIL_NONE ? 0 : dec.tail == TAIL_EXIT ? 1 : 2, dec.tail_eip);
     liveness();
     for (int attempt = 0; attempt < 2; attempt++) {
         uint32_t *const start = a.p;
@@ -2897,6 +2907,76 @@ bool Translator::run()
     return !a.failed;
 }
 
+/* The way into a block on a page the core can't watch: the guest bytes it
+ * depends on against a copy of them, then its code; to the lookup, which
+ * makes it again, when they differ. The guest's flags are live. */
+bool Translator::self_check()
+{
+    b->entry = b->code;
+    const uint64_t len = g_dec.dep_end - b->eip;
+    if (!own_check || !guest_readable(b->eip, (uint32_t)len)) {
+        return true;
+    }
+    const std::vector<CodeRead> reads = code_reads(b->eip, (uint32_t)len);
+    while ((uintptr_t)a.p & 15) {
+        a.brk(0);
+    }
+    uint32_t *const copy = a.p;
+    auto put = [this](const uint8_t *from) {
+        uint32_t v[4];
+        memcpy(v, from, sizeof(v));
+        for (uint32_t w : v) {
+            a.w(w);
+        }
+    };
+    for (const CodeRead &r : reads) {
+        put(rt.cfg->membase + r.va);
+    }
+    int32_t other = (int32_t)(16 * reads.size());
+    for (const CodeRead &r : reads) {
+        if (r.part) {
+            put(r.other);
+        }
+    }
+    b->map.push_back({(uint32_t)((a.p - b->code) * 4), b->eip});
+    b->entry = a.p;
+    a.addr(17, copy);
+    int64_t base = INT64_MIN;       /* x16's guest address */
+    for (size_t i = 0; i < reads.size(); i++) {
+        const CodeRead &r = reads[i];
+        /* (a page whose host page isn't one block of RAM: through its window view) */
+        const uint32_t win = rt.cfg->grp_win ? rt.cfg->grp_win[r.va >> 12] : 0;
+        const int64_t at = win ? win + (r.va & 0xFFF) : r.va;
+        if (base < 0 || at < base || !Asm::ldst_fits(4, (int32_t)(at - base))) {
+            a.movi(16, (uint32_t)at);
+            a.add(16, RM, 16, true);
+            base = at;
+        }
+        const unsigned v = i ? 0 : 2;
+        b->faults.push_back({(uint32_t)((a.p - b->code) * 4), b->eip, 0, 0, x87_state_index(X87State())});
+        a.fldst(4, true, v, 16, (int32_t)(at - base));
+        a.fldst(4, true, 1, 17, (int32_t)(16 * i));
+        a.v3(0x2E201C00u, true, 0, v, v, 1);        /* EOR */
+        if (r.part) {
+            a.fldst(4, true, 1, 17, other);
+            a.v3(0x0E201C00u, true, 1, v, v, 1);    /* BIC */
+            other += 16;
+        }
+        if (i) {
+            a.v3(0x0E201C00u, true, 2, 2, 2, v);    /* ORR */
+        }
+    }
+    a.fmov_to_gp(1, 16, 2);
+    a.fmov_to_gp_hi(17, 2);
+    a.orr(16, 16, 17, true);
+    a.cbz(16, b->code, true);
+    a.movi(16, b->bypass ? EXIT_STALE_BYPASS : EXIT_STALE);
+    a.str(16, RS, JS_EXIT);
+    a.movi(0, b->eip);
+    a.b(rt.stubs->lookup);
+    return !a.failed;
+}
+
 Block *translate_block(NcCpu *cpu, uint32_t eip, bool bypass)
 {
     Runtime rt = runtime_of(cpu);
@@ -2908,7 +2988,7 @@ Block *translate_block(NcCpu *cpu, uint32_t eip, bool bypass)
     b->bypass = bypass;
     Translator t(cpu, b, rt.code_p, rt.code_end - 1024);
     t.checked = b->checked = grp_checked(cpu, eip);
-    if (!t.run()) {
+    if (!t.run() || !t.self_check()) {
         delete b;
         return nullptr;
     }

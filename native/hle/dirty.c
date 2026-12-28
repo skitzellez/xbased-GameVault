@@ -200,7 +200,7 @@ static void make_dirty(uint32_t pa)
  * another view faults once more and opens that one. */
 static void open_view(uint32_t pa, void *at)
 {
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
     if (g_nc_grp > 1) {
         /* (its host page opens once its neighbours allow it: vm.c) */
         const uint64_t va = nc_vm_guest_of(g_vm, at);
@@ -254,6 +254,17 @@ static void dev_watch(uint32_t start, uint32_t length, void *ra0, void *ra1)
            (unsigned long)((uintptr_t)ra1 - base));
 }
 
+/* The host writes [pa, pa + len): code translated from there goes, as with a
+ * guest's store (nc_hle_dirty_fault), whose fault never comes once the pages
+ * are open */
+static void code_written(uint32_t pa, uint32_t len)
+{
+    const uint64_t end = ram_end(pa, len);
+    for (uint64_t a = pa & ~(uint64_t)(NC_PAGE - 1); a < end; a += NC_PAGE) {
+        nc_core_code_written((uint32_t)a);
+    }
+}
+
 void hle_host_mem_set_dirty(uint32_t pa, uint32_t len)
 {
     if (dev_watch_on()) {
@@ -263,6 +274,7 @@ void hle_host_mem_set_dirty(uint32_t pa, uint32_t len)
         return;
     }
     hle_mem_host_wrote(pa, len);        /* counted as its pages' writes */
+    code_written(pa, len);
     unguard_written(pa, len);
     protect_runs(pa, len, false);
     nc_irq_ram_written(pa, len);        /* (a spin-wait reading it ends its wait) */
@@ -305,6 +317,7 @@ static void first_write(uint32_t pa, uint32_t len)
  * (an emulated one, nc_ram_emulate): counted as the guest's would be */
 static void guest_stored(uint32_t pa, uint32_t len)
 {
+    nc_core_code_written(pa);
     if (g_vm->wp[pa / NC_PAGE] == NC_WP_CLEAN) {
         first_write(pa, len);
     } else if (g_vm->wp[pa / NC_PAGE] == NC_WP_WRITTEN) {
@@ -312,10 +325,19 @@ static void guest_stored(uint32_t pa, uint32_t len)
     }
 }
 
-#if defined(__aarch64__)
+#ifdef NC_VM_GROUPS
 void nc_hle_guest_stored(uint32_t pa, uint32_t len)
 {
     guest_stored(pa, len);
+}
+
+void nc_hle_beside_stored(uint32_t pa, uint32_t len)
+{
+    /* (a texture counted so has its memory read again; a target's would go
+     * over its image, the newer) */
+    if (!hle_mem_inner_page(pa)) {
+        guest_stored(pa, len);
+    }
 }
 #endif
 
@@ -423,6 +445,7 @@ void hle_va_store(uint32_t va, uint32_t len)
          * reads failed and its scope reticle sampled the frame buffer's
          * leftover bytes. */
         stale_open(pa, true);
+        nc_core_code_written(pa);
         if (g_vm->wp[pa / NC_PAGE] == NC_WP_CLEAN) {
             first_write(pa, len);
         } else if (g_vm->wp[pa / NC_PAGE] == NC_WP_WRITTEN) {

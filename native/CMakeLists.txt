@@ -1,6 +1,6 @@
 # xbased native core (QEMU-free): its own x86 translator + reimplemented Xbox
-# kernel, for Windows x64, Linux x86-64 and aarch64, Android and macOS on
-# Apple silicon.
+# kernel, for Windows x64 and ARM64, Linux x86-64 and aarch64, Android and
+# macOS on Apple silicon.
 #
 # xbased_native is the core library, the xbased executable runs it
 # (cmake/app_win.cmake).
@@ -66,8 +66,13 @@ if(APPLE)
   endif()
   set(NC_MACOS ON)
 endif()
-# aarch64 hosts (Linux, Android, macOS)
-if(NC_LINUX_A64 OR NC_MACOS)
+if(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|arm64|aarch64")
+  # Windows on ARM: aarch64's code (the translator) on Windows' own
+  # (core/vm_win.cpp, core/fault_win.c, compat/win)
+  set(NC_WIN_A64 ON)
+endif()
+# aarch64 hosts (Linux, Android, macOS, Windows)
+if(NC_LINUX_A64 OR NC_MACOS OR NC_WIN_A64)
   set(NC_A64 ON)
 endif()
 # The guest CPU: x86jit, the x86-32 -> x86-64 translator (cpu/cpu_x86.cpp,
@@ -84,6 +89,8 @@ set(XBASED_CPU_BACKEND "${NC_CPU_BACKEND_DEFAULT}" CACHE STRING "the guest CPU: 
 set_property(CACHE XBASED_CPU_BACKEND PROPERTY STRINGS x86jit a64jit interp stub)
 if(NC_A64 AND XBASED_CPU_BACKEND STREQUAL "x86jit")
   message(FATAL_ERROR "XBASED_CPU_BACKEND=x86jit needs an x86-64 host")
+elseif(NC_WIN_A64 AND NOT XBASED_CPU_BACKEND STREQUAL "a64jit")
+  message(FATAL_ERROR "XBASED_CPU_BACKEND on Windows ARM64: a64jit")
 elseif(NOT NC_A64 AND (XBASED_CPU_BACKEND STREQUAL "a64jit" OR XBASED_CPU_BACKEND STREQUAL "stub"))
   # (the host side of a fault, core/fault_a64.c, is aarch64's alone)
   message(FATAL_ERROR "XBASED_CPU_BACKEND=${XBASED_CPU_BACKEND} needs an aarch64 host")
@@ -93,12 +100,14 @@ if(NC_LINUX)
 elseif(NC_MACOS)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/macos.cmake")
 elseif(WIN32)
-  # Windows x64: the guest CPU is the core's own x86-32 -> x86-64 translator
-  # (cpu/cpu_x86.cpp, on Zydis); cmake/win.cmake.
+  # Windows x64 and ARM64; cmake/win.cmake.
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/win.cmake")
 else()
-  message(FATAL_ERROR "xbased builds for Windows x64, Linux x86-64 or aarch64, Android and macOS on Apple silicon")
+  message(FATAL_ERROR "xbased builds for Windows x64 or ARM64, Linux x86-64 or aarch64, Android and macOS on Apple silicon")
 endif()
+# The file names an assert carries, without the folder of the machine it was built on
+get_filename_component(nc_deps_abs "${NC_DEPS}" ABSOLUTE)
+add_compile_options("-fmacro-prefix-map=${nc_deps_abs}/=" "-fmacro-prefix-map=${NC_REPO}/=")
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/hle.cmake")
 
 # libslirp (NC_DEPS/libslirp, 4.7.0, unmodified): the NAT backend's TCP/IP
@@ -148,6 +157,10 @@ endif()
 # interp_backend.cpp makes it the CPU itself.
 set(NC_INTERP_SOURCES cpu/interp/interp.cpp cpu/interp/interp_int.cpp cpu/interp/interp_x87.cpp
     cpu/interp/interp_simd.cpp cpu/interp/interp_mem.c)
+# (they compute in the guest's rounding mode: a compiler that leaves out their
+# STDC FENV_ACCESS, as clang before 16 does on ARM64, rounds some results wrong)
+set_source_files_properties(cpu/interp/interp_x87.cpp cpu/interp/interp_simd.cpp PROPERTIES
+    COMPILE_OPTIONS -Werror=ignored-pragmas)
 if(XBASED_CPU_BACKEND STREQUAL "x86jit")
   set(NC_CPU_SOURCES cpu/cpu_x86.cpp cpu/spin.c)
 elseif(XBASED_CPU_BACKEND STREQUAL "a64jit")
@@ -164,16 +177,22 @@ endif()
 # (core/mmio.c replays a faulting host instruction with cpu/x64emu.cpp on x86-64)
 if(NC_LINUX_X64)
   set(NC_PLATFORM_SOURCES core/vm.c core/fault_win.c core/jmp_x64.c cpu/x64emu.cpp compat/linux/seh.c
-      compat/linux/linux.c)
+      core/crash_posix.c compat/linux/linux.c)
   set(NC_SYS_LIBS pthread dl m)
 elseif(NC_LINUX_A64)
-  set(NC_PLATFORM_SOURCES core/vm.c core/fault_a64.c core/jmp_a64.c compat/linux/linux.c)
+  set(NC_PLATFORM_SOURCES core/vm.c core/fault_a64.c core/crash_posix.c core/jmp_a64.c compat/linux/linux.c)
   set(NC_SYS_LIBS pthread dl m)
 elseif(NC_MACOS)
-  set(NC_PLATFORM_SOURCES core/vm.c core/fault_a64.c core/jmp_a64.c compat/linux/linux.c compat/macos/macos.c)
+  set(NC_PLATFORM_SOURCES core/vm.c core/fault_a64.c core/crash_posix.c core/jmp_a64.c compat/linux/linux.c
+      compat/macos/macos.c)
   set(NC_SYS_LIBS pthread m resolv)   # (resolv: libslirp's DNS servers, res_ninit)
 else()
-  set(NC_PLATFORM_SOURCES core/vm.c core/vm_win.cpp core/fault_win.c core/jmp_x64.c cpu/x64emu.cpp compat/win/win.c)
+  set(NC_PLATFORM_SOURCES core/vm.c core/vm_win.cpp core/fault_win.c compat/win/win.c)
+  if(NC_WIN_A64)
+    list(APPEND NC_PLATFORM_SOURCES core/jmp_a64.c)
+  else()
+    list(APPEND NC_PLATFORM_SOURCES core/jmp_x64.c cpu/x64emu.cpp)
+  endif()
   if(XBASED_UWP)
     # the translated code's pages one view written, one run (core/jit_mem.c)
     list(APPEND NC_PLATFORM_SOURCES core/jit_mem.c)
@@ -202,6 +221,8 @@ add_library(xbased_native STATIC
   core/cheats.c
   core/xcheat.c
   core/memscan.c
+  core/hostmem.c
+  core/memfs.c
   core/core.c
   core/mmio.c
   core/irq.c
@@ -217,6 +238,7 @@ add_library(xbased_native STATIC
   dev/nvnet.c
   net/net.c
   net/lan.c
+  net/share.c
   net/kai.c
   net/nat.c
   kernel/kernel.c
@@ -238,6 +260,7 @@ add_library(xbased_native STATIC
   kernel/xc.c
   kernel/xc_crypto.c
   kernel/save_mac.c
+  kernel/save_sig.c
   kernel/kstate.c
   state/state.c
   state/vm_state.c
@@ -253,7 +276,8 @@ target_compile_definitions(xbased_native PRIVATE HLE_HOST_TEST)
 # Zydis: the translator's, and the guest code the mods fit (app/mod_fit.c) on every host
 target_link_libraries(xbased_native PUBLIC nc_zydis xbased_hle xbased_apu nc_slirp ${NC_SYS_LIBS} z)
 target_compile_options(xbased_native PRIVATE -Wall -Wno-unused-parameter)
-target_sources(xbased_native PRIVATE core/cci_image.c core/chd_image.c core/fold_image.c core/nbd_image.c core/ram_image.c)
+target_sources(xbased_native PRIVATE core/cci_image.c core/chd_image.c core/fold_image.c core/nbd_image.c core/ram_image.c
+  core/disc_cache.c)
 
 # libchdr (NC_DEPS/libchdr, BSD-3, unmodified): CHD disc images
 # (core/chd_image.c), with its own LZMA, Zstandard and FLAC decoders and the
@@ -327,11 +351,37 @@ if(EXISTS "${NC_GDOX}/include/gdox/optical.h" AND NOT XBASED_UWP AND NOT NC_ANDR
 endif()
 target_sources(xbased_native PRIVATE core/gdox_image.c core/xiso_copy.c)
 
+# Network folders (net/share.c): Windows and the Xbox open them as any path;
+# elsewhere through libsmb2 (NC_DEPS/libsmb2, LGPL-2.1-or-later, unmodified),
+# built here, static and with its own login alone (third_party/libsmb2).
+set(NC_SMB "${NC_DEPS}/libsmb2/lib")
+if(NOT WIN32 AND EXISTS "${NC_SMB}/libsmb2.c")
+  set(nc_smb_src
+    aes aes_apple aes_reference aes128ccm alloc asn1-ber compat errors hmac hmac-md5 init libsmb2 md4c md5 ntlmssp
+    pdu quic smbdirect sha1 sha224-256 sha384-512 smb2-cmd-cancel smb2-cmd-close smb2-cmd-create smb2-cmd-echo
+    smb2-cmd-error smb2-cmd-flush smb2-cmd-ioctl smb2-cmd-lock smb2-cmd-logoff smb2-cmd-negotiate
+    smb2-cmd-notify-change smb2-cmd-oplock-break smb2-cmd-query-directory smb2-cmd-query-info smb2-cmd-read
+    smb2-cmd-session-setup smb2-cmd-set-info smb2-cmd-tree-connect smb2-cmd-tree-disconnect smb2-cmd-write
+    smb2-data-file-info smb2-data-filesystem-info smb2-data-security-descriptor smb2-data-reparse-point
+    smb2-share-enum smb3-seal smb2-signing socket spnego-wrapper sync timestamps unicode usha)
+  list(TRANSFORM nc_smb_src PREPEND "${NC_SMB}/")
+  list(TRANSFORM nc_smb_src APPEND ".c")
+  add_library(nc_smb STATIC ${nc_smb_src})
+  target_include_directories(nc_smb PUBLIC "${NC_DEPS}/libsmb2/include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libsmb2" "${NC_DEPS}/libsmb2/include/smb2" "${NC_SMB}")
+  target_compile_definitions(nc_smb PRIVATE HAVE_CONFIG_H)
+  target_compile_options(nc_smb PRIVATE -w -fvisibility=hidden)
+  target_link_libraries(xbased_native PRIVATE nc_smb)
+  target_compile_definitions(xbased_native PUBLIC NC_HAVE_SMB)
+elseif(NOT WIN32)
+  message(STATUS "no libsmb2 in NC_DEPS (tools/fetch_deps.sh): no network folders")
+endif()
+
 # Sega Chihiro (native/arcade): its GD-ROMs (Redump's .cue, .gdi, MAME's
 # .chd through core/chd_image.c), the key from MAME's dump of the game's
 # security chip beside them, the image decrypted as it's read.
 target_sources(xbased_native PRIVATE arcade/gdrom.c arcade/des.c arcade/pic.c arcade/dimm.c arcade/fatx.c arcade/profiles.c
-                                     arcade/chihiro.c arcade/baseboard.c arcade/card.c arcade/jvs.c
+                                     arcade/chihiro.c arcade/baseboard.c arcade/card.c arcade/iccard.c arcade/jvs.c
                                      arcade/arcstate.c)
 
 target_link_libraries(xbased_hle PUBLIC xbased_native)
@@ -344,7 +394,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/app_win.cmake")
 #   cputest: the translator (cpu/cpu_x86.cpp) against the host processor,
 #   32-bit code run in compatibility mode and translated, results compared
 #   (tests/native/cpu/cputest.cpp)
-if(WIN32 OR NC_LINUX_X64)
+if((WIN32 AND NOT NC_WIN_A64) OR NC_LINUX_X64)
   add_executable(cputest EXCLUDE_FROM_ALL "${NC_REPO}/tests/native/cpu/cputest.cpp" cpu/cpu_x86.cpp cpu/spin.c)
   target_include_directories(cputest PRIVATE "${NC_REPO}")
   target_link_libraries(cputest PRIVATE nc_zydis)
@@ -373,7 +423,13 @@ if(NC_A64)
   add_executable(a64diff EXCLUDE_FROM_ALL "${NC_REPO}/tests/native/cpu/a64diff.cpp" cpu/cpu_common.c cpu/spin.c
                  ${NC_INTERP_SOURCES} cpu/a64/jit.cpp cpu/a64/translate.cpp cpu/a64/translate_fp.cpp)
   target_include_directories(a64diff PRIVATE "${NC_REPO}")
-  target_link_libraries(a64diff PRIVATE nc_zydis m)
+  target_link_libraries(a64diff PRIVATE nc_zydis)
+  if(WIN32)
+    target_sources(a64diff PRIVATE compat/win/win.c)
+    target_link_libraries(a64diff PRIVATE ws2_32 iphlpapi winmm bcrypt synchronization)
+  else()
+    target_link_libraries(a64diff PRIVATE m)
+  endif()
   if(NOT NC_ANDROID)
     target_link_libraries(a64diff PRIVATE pthread)   # (bionic's libc has it)
   endif()
@@ -415,6 +471,9 @@ if(WIN32)
   nc_win_compat(xbased_native xbased_hle xbased_apu nc_glib nc_slirp nettest dsptest)
   if(TARGET xbased)
     nc_win_compat(xbased)
+  endif()
+  if(TARGET a64diff)
+    nc_win_compat(a64diff)
   endif()
 elseif(NC_LINUX)
   nc_linux_compat(xbased_native xbased_hle xbased_apu nc_glib nc_slirp xbased nettest dsptest)

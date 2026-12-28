@@ -1,0 +1,384 @@
+# Every package of a release but the Xbox's, each built on a machine of its
+# own system with BUILDING.md's commands. It runs when a branch named
+# release-<version> is pushed, or by hand from the Actions tab, and the
+# packages end up in the run's artifacts. The APK is built with a debug key
+# and signed with the release's in a job of its own.
+
+name: Packages
+
+on:
+  push:
+    branches: ['release-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: windows-2022, msystem: CLANG64 }
+          - { arch: arm64, runner: windows-11-arm, msystem: CLANGARM64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: xbased
+
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: ${{ matrix.msystem }}
+          path-type: inherit # (cargo, powershell)
+          install: git unzip
+
+      - name: Tools
+        run: |
+          pacman -S --needed --noconfirm $MINGW_PACKAGE_PREFIX-{clang,lld,cmake,ninja,python,zlib}
+          clang --version | sed -n 1,2p
+          cmake --version | sed -n 1p
+          cargo --version
+
+      - name: Dependencies kept from an earlier run
+        id: deps
+        uses: actions/cache/restore@v6
+        with:
+          path: deps
+          key: deps-windows-${{ matrix.arch }}-${{ hashFiles('xbased/tools/fetch_deps.sh') }}
+
+      - name: Fetch the dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          bash xbased/tools/fetch_deps.sh "$PWD/deps"
+          rm -rf deps/librashader-src/target
+          test -f deps/librashader*/librashader.dll
+
+      - name: Keep the dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: deps
+          key: deps-windows-${{ matrix.arch }}-${{ hashFiles('xbased/tools/fetch_deps.sh') }}
+
+      - name: Build
+        run: |
+          cmake -S xbased/native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          grep -E '^(CMAKE_BUILD_TYPE|XBASED_LTO|XBASED_DEVCTL|XBASED_DIAG|XBASED_CPU_DIAG)[:=]' build/CMakeCache.txt
+          ninja -C build xbased
+
+      # x64's translator against the processor itself, ARM64's against the interpreter
+      - name: Check the translator
+        run: |
+          if [ ${{ matrix.arch }} = x64 ]; then
+            ninja -C build cputest && build/cputest | tail -3
+          else
+            ninja -C build a64diff && build/a64diff -n 40000
+          fi
+
+      - name: Package
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File xbased/tools/release/package_windows.ps1 -Build build -Out dist
+          llvm-readobj --coff-imports dist/*/xbased.exe | sed -n 's/^  Name: //p' | sort -f | tr '\n' ' '
+          sha256sum dist/*.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist/*.zip
+          retention-days: 7
+          if-no-files-found: error
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-22.04, llvm: 15 }
+          - { arch: aarch64, runner: ubuntu-22.04-arm, llvm: 18 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: xbased
+
+      # LLVM's own packages for clang 18: Ubuntu 22.04's newest, 15, doesn't keep
+      # the rounding modes on ARM64 (native/CMakeLists.txt)
+      - name: LLVM's packages
+        if: matrix.arch == 'aarch64'
+        run: |
+          curl -fsSL -o llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+          gpg --show-keys --with-colons llvm.asc | grep -q '^fpr:*6084F3CF814B57C1CF12EFD515CF4D18AF4F7421:'
+          sudo install -m 644 llvm.asc /etc/apt/trusted.gpg.d/llvm.asc
+          echo "deb https://apt.llvm.org/jammy/ llvm-toolchain-jammy-${{ matrix.llvm }} main" | sudo tee /etc/apt/sources.list.d/llvm.list
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends clang-${{ matrix.llvm }} lld-${{ matrix.llvm }} llvm-${{ matrix.llvm }} ninja-build pkg-config python3 zlib1g-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev libxfixes-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libgl-dev libdecor-0-dev \
+            libdrm-dev libgbm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev \
+            libdbus-1-dev libibus-1.0-dev
+          clang-${{ matrix.llvm }} --version | sed -n 1p
+          cmake --version | sed -n 1p
+          cargo --version
+
+      - name: Dependencies kept from an earlier run
+        id: deps
+        uses: actions/cache/restore@v6
+        with:
+          path: deps
+          key: deps-linux-${{ matrix.arch }}-${{ hashFiles('xbased/tools/fetch_deps.sh') }}
+
+      - name: Fetch the dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          bash xbased/tools/fetch_deps.sh "$PWD/deps"
+          rm -rf deps/librashader-src/target
+          test -f deps/librashader/librashader.so
+
+      - name: Keep the dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: deps
+          key: deps-linux-${{ matrix.arch }}-${{ hashFiles('xbased/tools/fetch_deps.sh') }}
+
+      - name: Build
+        run: |
+          cmake -S xbased/native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-${{ matrix.llvm }} -DCMAKE_CXX_COMPILER=clang++-${{ matrix.llvm }} -DCMAKE_LINKER_TYPE=LLD
+          grep -E '^(CMAKE_BUILD_TYPE|XBASED_LTO|XBASED_DEVCTL|XBASED_DIAG|XBASED_CPU_DIAG)[:=]' build/CMakeCache.txt
+          ninja -C build xbased
+          objdump -T build/xbased | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1
+
+      - name: Check the translator
+        run: |
+          if [ ${{ matrix.arch }} = x86_64 ]; then
+            ninja -C build cputest && setarch -R build/cputest | tail -3
+          else
+            ninja -C build a64diff && build/a64diff -n 40000
+          fi
+
+      - name: Package
+        run: |
+          bash xbased/tools/release/package_linux.sh "$PWD/build" "$PWD/dist" "" ${{ matrix.arch }}
+          sha256sum dist/xbased-*.AppImage
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/xbased-*.AppImage
+          retention-days: 7
+          if-no-files-found: error
+
+  android:
+    name: Android
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      NDK_VERSION: 29.0.14206865
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: xbased
+
+      - name: Tools
+        run: |
+          sudo apt-get install -y -q --no-install-recommends ninja-build
+          if [ ! -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" < <(yes) > /dev/null
+          fi
+          curl -fsSL -o gradle.zip https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
+          echo "bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  gradle.zip" | sha256sum -c -
+          unzip -q gradle.zip && rm gradle.zip
+
+      - name: Dependencies kept from an earlier run
+        id: deps
+        uses: actions/cache/restore@v6
+        with:
+          path: deps
+          key: deps-android-${{ hashFiles('xbased/tools/fetch_deps.sh', 'xbased/.github/workflows/packages.yml') }}
+
+      - name: Fetch the dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          bash xbased/tools/fetch_deps.sh "$PWD/deps"
+          rustup target add aarch64-linux-android
+          TC=$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CC_aarch64_linux_android=$TC/aarch64-linux-android29-clang
+          export CXX_aarch64_linux_android=$TC/aarch64-linux-android29-clang++
+          export AR_aarch64_linux_android=$TC/llvm-ar CXXSTDLIB_aarch64_linux_android=c++_static
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TC/aarch64-linux-android29-clang
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-lc++abi \
+            -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-soname,librashader.so"
+          cd deps/librashader-src
+          cargo run -q -p librashader-build-script -- --profile optimized --target aarch64-linux-android
+          mkdir -p ../librashader-android
+          "$TC/llvm-strip" --strip-unneeded -o ../librashader-android/librashader.so \
+            target/aarch64-linux-android/optimized/librashader.so
+          rm -rf target
+
+      - name: Keep the dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: deps
+          key: deps-android-${{ hashFiles('xbased/tools/fetch_deps.sh', 'xbased/.github/workflows/packages.yml') }}
+
+      - name: Build and package
+        run: |
+          JAVA_HOME=$JAVA_HOME_21_X64 GRADLE=$PWD/gradle-8.14.3/bin/gradle \
+            bash xbased/tools/release/package_android.sh "$PWD/dist"
+          grep -E '^(CMAKE_BUILD_TYPE|XBASED_LTO|XBASED_DEVCTL|XBASED_DIAG|XBASED_CPU_DIAG)[:=]' dist/android-build/CMakeCache.txt
+          unzip -l dist/*.apk | grep -E '\.so$'
+          sha256sum dist/*.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-arm64-debug-key
+          path: dist/*.apk
+          retention-days: 7
+          if-no-files-found: error
+
+  # The key of the releases is in the environment android-signing, which only
+  # the release-* branches can use, and only this job asks for it: nothing the
+  # build downloads runs beside it.
+  android-sign:
+    name: Android, signed
+    needs: android
+    if: github.repository == 'crazyriddler/xbased' && startsWith(github.ref, 'refs/heads/release-')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    environment:
+      name: android-signing
+      deployment: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-arm64-debug-key
+          path: in
+
+      - name: Sign
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          CERTIFICATE: a7931fe486f414eb20bf841fffe0e561a15da673b9d118c32d54d56c6aa4b9f1
+        run: |
+          BT=$ANDROID_HOME/build-tools/36.1.0
+          if [ ! -d "$BT" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.1.0" < <(yes) > /dev/null
+          fi
+          apksigner() { "$JAVA_HOME_21_X64/bin/java" -jar "$BT/lib/apksigner.jar" "$@"; }
+          APK=$(basename in/*.apk)
+          KEY=$RUNNER_TEMP/release.p12
+          trap 'rm -f "$KEY"' EXIT
+          (umask 077 && base64 -d <<< "$KEYSTORE" > "$KEY")
+          mkdir dist
+          apksigner sign --ks "$KEY" --ks-key-alias xbased --ks-pass env:KEYSTORE_PASSWORD \
+            --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
+            --v4-signing-enabled false --out "dist/$APK" "in/$APK"
+          apksigner verify --print-certs "dist/$APK" | tee certs.txt
+          grep -q "certificate SHA-256 digest: $CERTIFICATE" certs.txt
+          "$BT/zipalign" -c -P 16 4 "dist/$APK"
+          sha256sum "dist/$APK"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-arm64
+          path: dist/*.apk
+          retention-days: 7
+          if-no-files-found: error
+
+  macos:
+    name: Mac
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: xbased
+
+      - name: Tools
+        run: |
+          brew install ninja
+          clang --version | sed -n 1p
+          cmake --version | sed -n 1p
+          cargo --version
+
+      - name: Dependencies kept from an earlier run
+        id: deps
+        uses: actions/cache/restore@v6
+        with:
+          path: deps
+          key: deps-macos-${{ hashFiles('xbased/tools/fetch_deps.sh') }}
+
+      - name: Fetch the dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          bash xbased/tools/fetch_deps.sh "$PWD/deps"
+          rm -rf deps/librashader-src/target
+          test -f deps/librashader/librashader.dylib
+
+      - name: Keep the dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: deps
+          key: deps-macos-${{ hashFiles('xbased/tools/fetch_deps.sh') }}
+
+      - name: Build
+        run: |
+          cmake -S xbased/native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          grep -E '^(CMAKE_BUILD_TYPE|XBASED_LTO|XBASED_DEVCTL|XBASED_DIAG|XBASED_CPU_DIAG)[:=]' build/CMakeCache.txt
+          ninja -C build xbased
+
+      - name: Check the translator
+        run: ninja -C build a64diff && build/a64diff -n 40000
+
+      - name: Package
+        run: |
+          bash xbased/tools/release/package_macos.sh "$PWD/build" "$PWD/dist"
+          cd dist
+          unzip -q ./*.zip -d check
+          codesign --verify --deep --strict -v check/*/xbased.app
+          for f in check/*/xbased.app/Contents/MacOS/* check/*/xbased.app/Contents/Frameworks/*.dylib; do
+            echo "$f: $(lipo -archs "$f"), macOS $(otool -l "$f" | awk '/minos|^ *version /{print $2; exit}')"
+          done
+          shasum -a 256 ./*.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64
+          path: dist/*.zip
+          retention-days: 7
+          if-no-files-found: error

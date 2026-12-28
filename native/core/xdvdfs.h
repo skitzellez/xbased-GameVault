@@ -26,6 +26,7 @@ extern "C" {
 #define NC_DISC_OVERLAY 0xF0000000u
 
 typedef struct NcDiscOverlay NcDiscOverlay;
+typedef struct NcDiscFolders NcDiscFolders;
 
 typedef struct NcDisc {
     int fd;
@@ -33,6 +34,7 @@ typedef struct NcDisc {
     uint32_t root_sector;
     uint32_t root_size;
     NcDiscOverlay *ov;     /* NULL: the disc as it is */
+    NcDiscFolders *folders; /* the folders' tables read so far (NULL: none kept) */
 } NcDisc;
 
 typedef struct NcDiscFile {
@@ -45,10 +47,16 @@ bool nc_disc_open(NcDisc *d, int fd);
 /* The image let go: its layers (memory, CHD, CCI, NBD, drive, folder), its
  * descriptor, and the overlay with the mods' files. */
 void nc_disc_close(NcDisc *d);
-/* The run's stop, before the threads that read the disc are joined: a read
- * waiting on an NBD server or for a drive's disc to come back lets go,
- * failed (nc_nbd_abort, nc_gdox_abort_wait). */
+/* The calling thread reads for the run (its guest's, its drives'): once the
+ * run is over its reads of the disc fail at once. The library's go on. */
+void nc_disc_run_thread(void);
+/* The run's stop, before the threads that read the disc are joined: what
+ * they read from here on (until nc_disc_end) is nobody's, and a read under
+ * way lets go, failed (one on a network folder may take long, or never end
+ * with its computer gone; an NBD server's; a drive's whose disc went). */
 void nc_disc_abort(void);
+/* the calling thread is the run's, and the run is over */
+bool nc_disc_over(void);
 /* The run's end, after its disc closed: the image in memory let go, nothing
  * wanted (nc_ram_image_end), the disc's logs as before the first run. A
  * drive's disc is given back by nc_gdox_shutdown. */
@@ -56,6 +64,16 @@ void nc_disc_end(void);
 /* The image into memory before the title runs (#696, ram_image.h): the
  * parts the disc's files and folders take, when the app wants it. */
 void nc_disc_load_ram(NcDisc *d);
+/* The title's reads kept in memory from here on, until the disc is closed,
+ * and what comes next read ahead (disc_cache.h); nothing to do if all of it
+ * is there already. One disc at a time: the run's. */
+void nc_disc_keep(const NcDisc *d);
+/* These bytes of a file of the disc are in memory: read at once. */
+bool nc_disc_in_memory(const NcDisc *d, const NcDiscFile *f, uint64_t off, size_t len);
+
+/* For a thread with nothing to do: the next folder's table nobody has read
+ * yet, read and kept for the title's opens. False when none is left. */
+bool nc_disc_folder_ahead(const NcDisc *d);
 
 /* Finds a path such as "\\default.xbe" or "media/x.bin" (either slash,
  * case-insensitive). */

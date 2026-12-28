@@ -28,6 +28,13 @@ void hle_pbd_run(uint32_t m, bool noninc, const uint32_t *w, uint32_t n);
  * takes (kelvin: the 3D object's), which draws what was joined unless the
  * method continues it; hle_pbd_join_flush draws it. */
 extern bool g_pbd_join_on;
+/* The next draw of the join begins there in the push buffer (GET; 0: next):
+ * the methods up to it change nothing, not checked */
+extern uint32_t g_pbd_join_to;
+/* Whether method m, value v, leaves everything as it is: a register, a
+ * matrix or a constant written the value it has; *cload: the constant the
+ * next SET_TRANSFORM_CONSTANT words are. */
+bool hle_pbd_same(uint32_t m, uint32_t v, uint32_t *cload);
 void hle_pbd_join_check(uint32_t m, uint32_t v, bool kelvin);
 void hle_pbd_join_flush(void);
 /* A strip begun: its indices, its end and the next one's begin at once
@@ -46,6 +53,9 @@ bool hle_pbd_flip_due(void);
  * (buffer 0: YUY2 / UYVY at BASE + OFFSET, SIZE_IN onto POINT_OUT /
  * SIZE_OUT) goes over each presented frame, or none when stopped. */
 void hle_pbd_overlay(bool show);
+/* Before a run: its movies looked for, their frames marked for the presenter
+ * (HleCmdSwap.movie, vk/swapchain.h hle_present_frame_movie). */
+void hle_pbd_movies(bool on);
 /* debug: the skipped draws by reason, " reason=n ..." */
 void hle_pbd_skip_reasons(char *buf, size_t len);
 /* debug: overlay updates sent to the back end */
@@ -66,9 +76,10 @@ void hle_pbd_boundary(uint64_t value);
 /* Decode thread: the display's gamma ramp (R / G / B planes), at once. */
 void hle_pbd_gamma(const uint8_t rgb[3][256]);
 /* The host: D3D's vblank handler flipped (the flip read counter moved), the
- * display starting at start (PCRTC_START): the oldest frame swapped and not
- * yet shown goes on screen. At the target being drawn (hle_pbd_trap), the
- * swap that comes is one flipped (hle_pbd_scanout). Any thread. */
+ * display starting at start (PCRTC_START): the newest frame swapped there and
+ * not yet shown goes on screen (flipq.h). At the target being drawn
+ * (hle_pbd_trap), the swap that comes is one flipped (hle_pbd_scanout). The
+ * guest's thread. */
 void hle_pb_flipped(uint32_t start);
 /* Decode thread, at a software trap (its handler may flip): the bound
  * target, if drawn since the last swap, is a frame whose flip can come
@@ -87,11 +98,13 @@ void hle_pbd_counts(uint64_t *clears, uint64_t *swaps, unsigned *objects,
 /* A 2D blit (surfaces at sbase / dbase, pitches sp / dp, bpp bytes a pixel;
  * w x h from (ix, iy) to (ox, oy)), decode thread: true if it was a copy
  * of render targets' images (a linear one's into another, or into memory
- * with none: the GPU's, at their scale, the memory left alone); false: the
+ * with none: the GPU's, at their scale, the memory left alone; mix:
+ * HleCmdCopy's); false: the
  * caller copies the memory (hle_pbd_copy_begin, _done), then the images
  * follow (hle_pbd_blit). */
 bool hle_pbd_blit_images(uint32_t sbase, uint32_t sp, uint32_t dbase, uint32_t dp, uint32_t bpp,
-                         uint32_t ix, uint32_t iy, uint32_t ox, uint32_t oy, uint32_t w, uint32_t h);
+                         uint32_t ix, uint32_t iy, uint32_t ox, uint32_t oy, uint32_t w, uint32_t h,
+                         uint32_t mix);
 /* The rows of the linear colour target at pa whose rows are pitch bytes
  * apart (the one bound last), 0 if there is none (decode thread). */
 uint32_t hle_pbd_target_rows(uint32_t pa, uint32_t pitch);
@@ -101,11 +114,11 @@ uint32_t hle_pbd_target_rows(uint32_t pa, uint32_t pitch);
  * queued at on the timeline (vk/timeline.c hle_tl_land_copy: behind the
  * landings of the targets over the source whose images are newer, and the
  * copies queued over either range before it; dbase: a blit's destination
- * surface, 0 for M2MF); then hle_pbd_copy_done: a queued one's destination
+ * surface, 0 for M2MF; mix: it reads its destination too, made now); then hle_pbd_copy_done: a queued one's destination
  * closed to the guest till it lands, the targets over it with their memory
  * newer than their images. */
 uint64_t hle_pbd_copy_begin(uint32_t slo, uint32_t sp, uint32_t dlo, uint32_t dp, uint32_t row,
-                            uint32_t rows, uint32_t dbase);
+                            uint32_t rows, uint32_t dbase, bool mix);
 void hle_pbd_copy_done(uint32_t dlo, uint32_t dp, uint32_t row, uint32_t rows, uint64_t dep);
 /* Counters: targets' images landed, copies queued, decoder waits for them */
 void hle_pbd_coh_counts(uint64_t *lands, uint64_t *copies, uint64_t *waits);
@@ -129,6 +142,9 @@ bool hle_pbd_vis_report(uint32_t pa);
 /* Decode thread: the push buffer is consumed up to PUT (or stalled): reports
  * still unsubmitted go to the GPU now, kept memory goes back (hle_pbd_keep). */
 void hle_pbd_idle(void);
+/* Vertex ranges the title wrote over between two draws of one frame, as the
+ * decoder found them (any thread). */
+uint32_t hle_pbd_rewritten(void);
 /* Any thread: the guest saw the GPU idle (NV_PGRAPH_STATUS read, the FIFO
  * consumed to PUT): the next program vertex takes the first of the places
  * its fog is left in (pbdraw.c g_fogc). */
@@ -158,6 +174,7 @@ void hle_pbd_cpu_display(uint32_t pa);
  * AV_OPTION_BLANK_SCREEN): the frame on screen presented again, black while
  * blanked, as every frame presented meanwhile. */
 void hle_pbd_blank(bool on);
+bool hle_pbd_blanked(void);             /* (parked: a savestate keeps it) */
 /* Any thread: guest memory [pa, pa + len) is kept for the next title (a quick
  * reboot): the decode thread writes the images over it back into it when it
  * is next idle. hle_pbd_keep_wait: until those copies are in memory (false:
