@@ -2,10 +2,10 @@
   <img src="https://raw.githubusercontent.com/skitzellez/xbox-game-vault/main/GameVault/art/logo-banner.png" alt="Game Vault" width="720">
 </p>
 
-<h3 align="center">Game Vault · Xbox (xbased) · Beta</h3>
+<h3 align="center">Game Vault · Xbox (xbased)</h3>
 
 <p align="center">
-  <b>Another way to play original Xbox games in Game Vault.</b><br>
+  <b>The emulator Game Vault plays original Xbox games in.</b><br>
   <a href="https://github.com/crazyriddler/xbased">xbased</a> by crazyriddler, built for <a href="https://github.com/skitzellez/xbox-game-vault">Game Vault</a> on <b>Xbox Series X|S</b> in Dev Mode.
 </p>
 
@@ -27,22 +27,23 @@
 
 ## 🎮 What it is
 
-Game Vault plays original Xbox games with xemu. This app adds a second choice, xbased, as a beta. It is off until you pick it, and you can switch back any time.
+[xbased](https://github.com/crazyriddler/xbased) by crazyriddler plays original Xbox games. This is our build of it for Game Vault, and Game Vault
+starts your Xbox games in it by itself. Our [xemu](https://github.com/skitzellez/xemu-uwp) stays installed as the backup for games that need it.
 
-**No games or Xbox system files are included.** Only play games you own.
+**No games or Xbox system files are included.** Only play games you own. A free BIOS is built in, so games start without files of your own.
 
-## 1️⃣ 2️⃣ 3️⃣ How to try it
+## 1️⃣ 2️⃣ 3️⃣ How to play
 
 | | |
 |---|---|
-| **1** | In [Game Vault](https://github.com/skitzellez/xbox-game-vault), open **Options > Systems > Xbox Emulator** and pick **Xbased**. |
-| **2** | Press **RT** to add this app, or install the `.appx` from [Releases](https://github.com/skitzellez/xbased-GameVault/releases/latest) with the Device Portal. |
-| **3** | Start an Xbox game. When it ends you are back in Game Vault. |
+| **1** | Install [Game Vault](https://github.com/skitzellez/xbox-game-vault). Its setup adds this app, or press **RT** in Game Vault to add it with your phone. |
+| **2** | Put your Xbox games on a USB drive: `.iso`, `.xiso`, a folder with `default.xbe` in it, or a `.7z` or `.rar`. |
+| **3** | Open the **XBOX** tab in Game Vault and press **A**. When the game ends you are back in Game Vault. |
 
-- The first time you start a game here, its xemu saves come along.
+- Hold **Menu + LB + RB** for 2 seconds to go back to Game Vault from a game.
 - Games on a network share are copied to the console first.
 - Low on console space? In xbased, open **Settings > System > Saves and game cache** and pick a folder on your USB drive. A USB hard drive or SSD works best. Keep it plugged in to play.
-- Pick **Xemu** again to go back.
+- One game runs better in xemu? On the game's page, open **Game Settings > Emulator**. To change it for every Xbox game, use **Options > Systems > Xbox Emulator**.
 
 ## 🕹️ Sega Chihiro arcade games
 
@@ -53,6 +54,64 @@ xbased plays the Chihiro games crazyriddler added in xbased 1.3.0: Ghost Squad, 
 | **1** | Put the game's MAME zip on your USB drive, for example `ghostsqu.zip`. It holds the game's key. |
 | **2** | Next to it, make a folder with the same name (`ghostsqu`) and put the disc image in it (`.chd`, `.gdi` or `.cue`). Unzip it first if it came zipped. |
 | **3** | Start it from the ARCADE tab. Back puts in a coin, the right stick aims and RT fires. |
+
+<!-- gv-family:start -->
+## 🎮 The Game Vault family
+
+Game Vault is one launcher plus emulators built to work with it. **Install [Game Vault](https://github.com/skitzellez/xbox-game-vault) and its setup adds the emulators for you**; for anything it leaves out, press **RT** in Game Vault.
+
+**Apps**
+
+| Project | What it is | Runs on |
+|---|---|---|
+| [Game Vault](https://github.com/skitzellez/xbox-game-vault) | The launcher: plug in a USB drive, pick a game, play. | Xbox Series X&#124;S |
+| [Game Vault for Android](https://github.com/skitzellez/game-vault-android) | The same game library for phones, tablets and Android TV (beta). | Android |
+| Game Vault for iPhone | The Game Vault look on iPhone (early test, not out yet). | iPhone |
+
+**Emulators built for Game Vault**
+
+| Project | What it is | Runs on |
+|---|---|---|
+| [**Game Vault · Xbox (xbased)**](https://github.com/skitzellez/xbased-GameVault) 📍 *you are here* | Original Xbox and Sega Chihiro arcade | Xbox Series X&#124;S |
+| [xemu for Xbox Dev Mode](https://github.com/skitzellez/xemu-uwp) | Original Xbox (the backup for games that need it) | Xbox Series X&#124;S |
+| [Xenia for Game Vault](https://github.com/skitzellez/Xenia-GameVault) | Xbox 360 | Xbox Series X&#124;S |
+| [DuckStation for Game Vault](https://github.com/skitzellez/PS1-GameVault) | PlayStation | Xbox Series X&#124;S |
+| [XBSX2 for Game Vault](https://github.com/skitzellez/XBSX2-GameVault) | PlayStation 2 | Xbox Series X&#124;S |
+| [RPCS3 for Game Vault](https://github.com/skitzellez/RPCS3-GameVault) | PlayStation 3 (early) | Xbox Series X&#124;S |
+| [PPSSPP for Game Vault](https://github.com/skitzellez/PPSSPP-GameVault) | PSP | Xbox Series X&#124;S |
+| [Game Vault · PS Vita](https://github.com/skitzellez/Vita-GameVault) | PlayStation Vita (early) | Xbox Series X&#124;S |
+| [Dolphin for Game Vault](https://github.com/skitzellez/Dolphin-GameVault) | GameCube, Wii and Triforce arcade | Xbox Series X&#124;S |
+| [Game Vault · Wii U (Cemu)](https://github.com/skitzellez/Cemu-GameVault) | Wii U | Xbox Series X&#124;S |
+| [Game Vault · Azahar](https://github.com/skitzellez/Azahar-GameVault) | Nintendo 3DS | Xbox Series X&#124;S |
+| [Game Vault · Ymir](https://github.com/skitzellez/Ymir-GameVault) | Sega Saturn | Xbox Series X&#124;S |
+| [Flycast for Game Vault](https://github.com/skitzellez/Flycast-GameVault) | Dreamcast, and NAOMI, NAOMI 2 and Atomiswave arcade | Xbox Series X&#124;S |
+| [RetroArch for Game Vault](https://github.com/skitzellez/RetroArch-GameVault) | Classic consoles, handhelds, computers and arcade (180+ systems) | Xbox Series X&#124;S, Android |
+| [Supermodel for Game Vault](https://github.com/skitzellez/Supermodel-GameVault) | Sega Model 3 arcade (inside RetroArch) | Xbox Series X&#124;S |
+| [Gambatte for Game Vault](https://github.com/skitzellez/Gambatte-GameVault) | Game Boy link cable in online rooms (inside RetroArch) | Xbox Series X&#124;S, Android |
+| [Game Vault · Ikemen GO](https://github.com/skitzellez/IkemenGO-GameVault) | MUGEN fighting games | Xbox Series X&#124;S |
+| [Game Vault · OpenBOR](https://github.com/skitzellez/OpenBOR-GameVault) | OpenBOR beat 'em up games | Xbox Series X&#124;S |
+| [Game Vault · Visual Pinball](https://github.com/skitzellez/VPinball-GameVault) | Pinball tables | Xbox Series X&#124;S |
+| [Game Vault · Flash](https://github.com/skitzellez/Flash-GameVault) | Flash games | Xbox Series X&#124;S |
+| [Game Vault · Arcade](https://github.com/skitzellez/Arcade-GameVault) | Windows arcade games (early) | Xbox Series X&#124;S |
+| [X1 BOX for Game Vault](https://github.com/skitzellez/x1box-gamevault) | Original Xbox | Android |
+
+**Extras**
+
+| Project | What it is | Runs on |
+|---|---|---|
+| [gamevault.fyi](https://gamevault.fyi) | The Game Vault website, with a page for every system | Any browser |
+| [Install guide](https://gamevault.fyi/guide/) | From a new Xbox to your first game, step by step | Any browser |
+| [Compatibility list](https://skitzellez.github.io/game-vault-compatibility/) | How games run, from real player reports | Any browser |
+| [Free games](https://github.com/skitzellez/game-vault-free-games) | Freeware and shareware for the FREE GAMES tab | Game Vault |
+| [Game Vault · Web](https://github.com/skitzellez/Web-GameVault) | Websites from the WEB menu, with the controller | Xbox Series X&#124;S |
+| [Game Vault · Java](https://github.com/skitzellez/Java-GameVault) | Java phone games, and Old School RuneScape through RuneLite (beta) | Xbox Series X&#124;S |
+| [Visual Pinball for Xbox](https://github.com/skitzellez/VisualPinball-Xbox) | Visual Pinball X as its own app, without Game Vault | Xbox Series X&#124;S |
+| [Fallout 1in2 for Xbox](https://github.com/skitzellez/Fallout1in2-Xbox) | The original Fallout, made for the controller | Xbox Series X&#124;S |
+| [Game Vault updates](https://github.com/skitzellez/game-vault-updates) | Data Game Vault reads when it starts | Game Vault |
+
+**💬 Help, news and bug reports:** [gamevault.fyi](https://gamevault.fyi), the [Game Vault Discord](https://discord.gg/RmhhWgguvw) (or this repo's Issues).
+Please don't take problems with these builds to the original emulator teams: they don't make or support them.
+<!-- gv-family:end -->
 
 ## 🙏 Credits
 
